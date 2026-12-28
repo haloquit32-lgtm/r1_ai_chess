@@ -310,7 +310,7 @@ def explain_engine(board: chess.Board, info: dict, my_turn: bool | None = None) 
     if var:
         lines.append(f"Line: {var}.")
     if my_turn is True:
-        lines.append("It is my turn — the arrow is green.")
+        lines.append("It is my turn — the arrow is blue.")
     elif my_turn is False:
-        lines.append("It is the opponent's move — the arrow is blue.")
+        lines.append("It is the opponent's move — the arrow is light blue.")
     return "\n".join(lines)

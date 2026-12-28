@@ -114,8 +114,8 @@ def test_review_toast_launcher_removed():
     for gone in ("--no-review", "--review-ms", "--no-notify", "--notify-sec", "--no-anim", "--ctl"):
         assert gone not in out, gone
     assert "--bind-play" in out, "--bind-play is missing from live.py --help"
-    assert abs(live.ARROW_SCALE - 0.70) < 1e-9
-    print("   modules/flags/state keys gone; --bind-play present; ARROW_SCALE = 0.70")
+    assert abs(live.ARROW_SCALE - 1.0) < 1e-9        # v3.7: the reference size by default
+    print("   modules/flags/state keys gone; --bind-play present; ARROW_SCALE = 1.0")
 
 
 # --------------------------------------------------------------------------- 2. arrow geometry
@@ -145,7 +145,7 @@ def test_arrow_points_to_square_centre():
 
 # --------------------------------------------------------------------------- 3. thin eval bar
 def test_thin_eval_bar_like_rochess():
-    print("\n[v3.3] the eval bar is very thin (like RoChess), no text and no wide frame")
+    print("\n[v3.3/v3.7] the eval bar: 3x wider than the thin v3.3 bar, the score inside it")
     frame = np.full((900, 1400, 3), 35, np.uint8)
     quad = np.array([[380, 50], [1180, 50], [1180, 850], [380, 850]], np.float32)
     for mode in ("left", "auto", "right"):
@@ -154,38 +154,55 @@ def test_thin_eval_bar_like_rochess():
         x0, y0, x1, y1 = pl["rect"]
         w = x1 - x0
         cell = 800 / 8.0
-        assert 3 <= w <= 10, w
-        assert w <= 0.10 * cell, w                           # very thin: ~6 % of a square
+        assert 9 <= w <= 30, w
+        assert w <= 0.20 * cell, w                           # 0.18 cell = 3x the old 0.06 cell bar
         assert abs(w - max(live.EVAL_BAR_MIN_PX, min(live.EVAL_BAR_MAX_PX, cell * live.EVAL_BAR_WIDTH_FRAC))) <= 1, w
-    # cv2: painted columns are only the thin bar
+    # cv2: the bar is painted inside its rect and the score glyphs are inside the white part
     img = np.full((900, 1400, 3), 30, np.uint8)
-    bar = {"side": "left", "rect": (371, 50, 377, 850), "share": 0.7, "text": "+1.50", "free": True}
+    bar = {"side": "left", "rect": (360, 50, 378, 850), "share": 0.7, "text": "+1.50", "free": True}
     live.Cv2Overlay._draw_bar(img, bar, (0, 0), False)
     cols = [x for x in range(1400) if img[:, x].max() > 40]
-    assert len(cols) <= 8, cols
-    white = int((img[:, 374].mean(axis=1) > 200).sum())
-    assert 500 < white < 620, white
-    # Tk: only rectangles, no big frame polygon, no text
+    assert 360 <= min(cols) and max(cols) <= 377, (min(cols), max(cols))
+    white = int((img[:, 363].mean(axis=1) > 200).sum())
+    assert 500 < white < 620, white                          # 70% of 800 px is white
+    # the digits sit INSIDE the white (leading) part of the bar, near its middle
+    cy, colour = live.bar_label_anchor((360, 50, 378, 850), 0.7, False)
+    assert colour == "#111111" and 550 < cy < 700, (cy, colour)
+    glyph = int((img[int(cy) - 40:int(cy) + 40, 361:377].max(axis=2) < 90).sum())
+    assert glyph > 15, glyph                                 # dark digits inside the white part
+    # Tk: rectangles + one rotated text item inside the bar
     class FakeCanvas:
         def __init__(self):
             self.items = []
 
         def create_rectangle(self, *a, **k):
-            self.items.append(("rect", k.get("fill")))
+            self.items.append(("rect", k.get("fill"), k, a))
 
         def create_polygon(self, *a, **k):
-            self.items.append(("poly", k.get("fill")))
+            self.items.append(("poly", k.get("fill"), k, a))
 
         def create_text(self, *a, **k):
-            self.items.append(("text", None))
+            self.items.append(("text", k.get("fill"), k, a))
 
     ov = object.__new__(live.TkOverlay)
     c = FakeCanvas()
     ov._draw_eval_bar(c, bar, False)
-    assert not any(k == "poly" for k, _ in c.items), c.items
-    assert not any(k == "text" for k, _ in c.items), c.items
-    assert any(k == "rect" and f == "#f5f5f5" for k, f in c.items)
-    print("   bar width:", w, "px at a 800 px board; cv2 painted columns:", len(cols))
+    assert not any(kind == "poly" for kind, _f, _kw, _a in c.items), c.items
+    assert any(kind == "rect" and f == "#f5f5f5" for kind, f, _kw, _a in c.items)
+    texts = [(f, kw, a) for kind, f, kw, a in c.items if kind == "text"]
+    assert len(texts) == 1, texts
+    tf, tkw, ta = texts[0]
+    assert tkw.get("text") == "+1.50" and tkw.get("angle") == 90, tkw
+    assert tf == "#111111"                           # dark text on the white (leading) side
+    assert (360 + 378) / 2.0 - 1 <= ta[0] <= (360 + 378) / 2.0 + 1, ta
+    assert 550 < ta[1] < 700, ta                     # inside the white part (bottom 70 %)
+    # black is better: the text moves to the black (top) part and becomes white
+    c2 = FakeCanvas()
+    ov._draw_eval_bar(c2, dict(bar, share=0.25, text="-1.50"), False)
+    bf, _bkw, ba = [(f, kw, a) for kind, f, kw, a in c2.items if kind == "text"][0]
+    assert bf == "#ffffff" and ba[1] < 450, (bf, ba)
+    print("   bar width:", w, "px at a 800 px board; cv2 painted columns:", len(cols),
+          "| glyph px:", glyph)
 
 
 # --------------------------------------------------------------------------- 4. not in a game

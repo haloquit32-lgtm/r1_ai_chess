@@ -499,16 +499,17 @@ def test_grade_colours_and_boxes():
     print("\n[cnn] square outlines: green best move, colour follows the eval drop")
     from boardvlm import live
 
-    assert live.grade_colour(0) == (0x3c, 0xbe, 0x3c), "best move must be green"
-    g = [live.grade_colour(d) for d in (0, 25, 60, 120, 250, 900)]
-    # from green to red: red grows, green falls; the far end is clamped (250 == 900)
-    assert g[-1][0] > g[0][0] and g[-1][1] < g[0][1], g
-    assert g[2][0] > g[0][0] and g[-1][1] < g[2][1], g
-    assert g[4] == g[5], "the scale must saturate past the last anchor"
-    mid = live.grade_colour(12.5)                # interpolated between the anchors
+    # v3.7: the palette is blue (the arrow style), not green/orange
+    assert live.grade_colour(0) == (0x2f, 0x7d, 0xf6), "best move must be the vivid blue"
+    g = [live.grade_colour(d) for d in (0, 40, 120, 250, 900)]
+    # from the vivid blue to grey: red grows, blue falls; the far end is clamped (250 == 900)
+    assert g[-1][0] > g[0][0] and g[-1][2] < g[0][2], g
+    assert g[2][0] > g[0][0] and g[-1][2] < g[2][2], g
+    assert g[3] == g[4], "the scale must saturate past the last anchor"
+    mid = live.grade_colour(20.0)                # interpolated between the anchors
     assert g[0][0] < mid[0] < g[1][0], mid
-    assert min(g[0][1], g[1][1]) <= mid[1] <= max(g[0][1], g[1][1]), mid
-    assert live.grade_colour(0, opponent=True) == (0x3c, 0x96, 0xc8), "opponent palette is blue"
+    assert min(g[0][2], g[1][2]) <= mid[2] <= max(g[0][2], g[1][2]), mid
+    assert live.grade_colour(0, opponent=True) == (0x46, 0xa6, 0xdd), "opponent palette: lighter blue"
     assert live.grade_colour(-50) == live.grade_colour(0), "negative delta = best move"
 
     class Rec:
@@ -533,10 +534,10 @@ def test_grade_colours_and_boxes():
         st = sess.state()
         b = st["boxes"]
         assert len(b) == 2 and b[0]["delta_cp"] == 0 and b[1]["delta_cp"] == 25, b
-        assert b[0]["hex"] == "#3cbe3c", b[0]
+        assert b[0]["hex"] == "#2f7df6", b[0]
         assert b[1]["hex"] != b[0]["hex"], "a worse move must have a different colour"
         # smoothing: the colour drifts, then settles on the target
-        sess.engine[2]["score"] = -120                 # second line drops to orange (delta 150)
+        sess.engine[2]["score"] = -120                 # second line drops to grey-blue (delta 150)
         target = live.rgb_to_hex(live.grade_colour(150))
         st2 = sess.state()
         assert st2["boxes"][1]["hex"] != target, "the colour should drift, not jump"

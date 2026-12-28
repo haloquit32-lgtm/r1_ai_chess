@@ -259,7 +259,9 @@ def test_castling_tracker_and_text():
     t = live.BoardTracker()
     b = chess.Board()
     _, st = t.update(_rec(b))
-    assert st == "first frame" and t.board.castling_rights == 0
+    assert st == "first frame"
+    # v3.7: the rights are guessed from the placement (king and rook on their home squares)
+    assert t.board.castling_xfen() == "KQkq", t.board.castling_xfen()
     ruy = ["e2e4", "e7e5", "g1f3", "b8c6", "f1b5", "a7a6", "b5a4", "g8f6"]
     for mv in ruy:
         b.push_uci(mv)

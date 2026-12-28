@@ -39,7 +39,9 @@ SHAFT_MIN_COV = 0.85         # the shaft centre line must be covered this well
 HEAD_MIN_COV = 0.80          # the axis of the head must be covered this well
 HEAD_AXIS_FROM = 0.16        # head axis samples: from this far (cells) behind the target centre
 HEAD_AXIS_STEP = 0.10        # ... to HEAD_AXIS_FROM + 3 * HEAD_AXIS_STEP = 0.46 cell
-TIP_BACK = 0.05              # the drawn tip stops ~0.05 cell before the square centre (k=0.85)
+TIP_BACK = 0.105             # the drawn tip stops 0.105 cell before the square centre (v3.7)
+TAIL_FROM = 0.30             # sample along the shaft: the round tail cap centre is 0.315 cell
+                             # after the from-square centre, so the tail end is 0.21 cell away (v3.7)
 SHAFT_MAX_W = 0.42           # a shaft wider than this (with its outline) is a tinted square
 HEAD_MIN_W = 0.22            # the head cross-section must be at least this wide (cells)
 HEAD_RATIO = 1.45            # ... and at least this much wider than the shaft
@@ -90,15 +92,14 @@ def _lookup(mask: np.ndarray, xs: np.ndarray, ys: np.ndarray) -> np.ndarray:
 
 # --------------------------------------------------------------------------- knight L path
 def _canonical_l(cell: float, n_arc: int = 10):
-    """Local L path of a knight move: x along the long leg (2 cells), y along the short leg (1 cell)."""
+    """Local L path of a knight move: x along the long leg (2 cells), y along the short leg (1 cell).
+
+    v3.7: the reference arrow turns with a sharp 90-degree corner (a square joint), so the
+    template is a plain polyline; a rounded corner from another overlay still fits within the
+    tolerance of the coverage test.
+    """
     L1, L2 = 2.0 * cell, 1.0 * cell
-    r = min(0.42 * cell, 0.45 * L1, 0.45 * L2)
-    pts = [(0.0, 0.0), (L1 - r, 0.0)]
-    cx0, cy0 = L1 - r, r
-    for t in np.linspace(0.0, np.pi / 2.0, n_arc + 1):
-        pts.append((cx0 + r * np.sin(t), cy0 - r * np.cos(t)))
-    pts.append((L1, L2))
-    P = np.array(pts, dtype=np.float64)
+    P = np.array([(0.0, 0.0), (L1, 0.0), (L1, L2)], dtype=np.float64)
     d = np.hypot(*np.diff(P, axis=0).T)
     s = np.concatenate([[0.0], np.cumsum(d)])
     return P, s
@@ -151,7 +152,8 @@ def _rank_knight_l(mask: np.ndarray, wide: np.ndarray, geo: dict, cell: float,
         return A[:, None, :] + x * u1[:, None, :] + y * u2[:, None, :]
 
     # 1. shaft centre line along the L
-    q_s = np.arange(0.12 * cell, max(S - SHAFT_END * cell, 0.13 * cell), SHAFT_STEP * cell)
+    q_s = np.arange(TAIL_FROM * cell, max(S - SHAFT_END * cell, (TAIL_FROM + 0.01) * cell),
+                    SHAFT_STEP * cell)
     wp = to_world(at(q_s))
     hit = _lookup(mask, wp[..., 0], wp[..., 1]).astype(np.float32)
     shaft_cov = hit.mean(axis=1)
@@ -180,9 +182,9 @@ def _rank_knight_l(mask: np.ndarray, wide: np.ndarray, geo: dict, cell: float,
         centre = _lookup(wide, cpt[:, 0], cpt[:, 1])
         return w * centre
 
-    s_end = max(S - SHAFT_END * cell, 0.25 * cell + 1.0)
-    span = max(s_end - 0.25 * cell, 1.0)
-    sw = np.stack([width_at(0.25 * cell + span * f) for f in (0.15, 0.5, 0.85)], axis=1)
+    s_end = max(S - SHAFT_END * cell, TAIL_FROM * cell + 1.0)
+    span = max(s_end - TAIL_FROM * cell, 1.0)
+    sw = np.stack([width_at(TAIL_FROM * cell + span * f) for f in (0.15, 0.5, 0.85)], axis=1)
     shaft_w = np.median(sw, axis=1)
     head_w = np.zeros(n, np.float32)
     for f in (0.25, 0.38, 0.50, 0.62):
@@ -211,7 +213,22 @@ def _rank_candidates(mask: np.ndarray, geo: dict, cell: float,
     cx, cy = geo["cx"], geo["cy"]
     all_i, all_j = geo["i"], geo["j"]
     score = np.full(len(all_i), -1.0, np.float32)
-    idx = np.flatnonzero(_lookup(mask, cx[all_i], cy[all_i]) > 0)
+    # v3.7: an arrow is drawn from the centre of its square (chess.com / RoChess) or a little
+    # after it (our overlay: the round tail cap is inset by TAIL_FROM cells). A knight move
+    # leaves along its long leg, so a pair is a candidate when ANY of those three points is
+    # on the changed pixels (an arrow that is not there at all is still rejected).
+    dcol = np.abs(geo["dx"]) / cell
+    drow = np.abs(geo["dy"]) / cell
+    kn = (((np.rint(dcol) == 1) & (np.rint(drow) == 2))
+          | ((np.rint(dcol) == 2) & (np.rint(drow) == 1)))
+    u1x = np.where(kn, np.where(dcol > drow, np.sign(geo["ux"]), 0.0), geo["ux"])
+    u1y = np.where(kn, np.where(drow > dcol, np.sign(geo["uy"]), 0.0), geo["uy"])
+    hit = ((_lookup(mask, cx[all_i], cy[all_i]) > 0)
+           | (_lookup(mask, cx[all_i] + geo["ux"] * TAIL_FROM * cell,
+                      cy[all_i] + geo["uy"] * TAIL_FROM * cell) > 0)
+           | (_lookup(mask, cx[all_i] + u1x * TAIL_FROM * cell,
+                      cy[all_i] + u1y * TAIL_FROM * cell) > 0))
+    idx = np.flatnonzero(hit)
     if len(idx) == 0:
         return score
     i, j = all_i[idx], all_j[idx]
@@ -224,7 +241,7 @@ def _rank_candidates(mask: np.ndarray, geo: dict, cell: float,
 
     # --- 1. shaft centre line: samples from 0.12 cell after the tail up to the head base
     n_s = int(np.ceil((float(L.max()) / cell) / SHAFT_STEP)) + 1
-    s = (0.12 + SHAFT_STEP * np.arange(n_s)) * cell                       # (n_s,)
+    s = (TAIL_FROM + SHAFT_STEP * np.arange(n_s)) * cell                  # (n_s,)
     s_end = L - SHAFT_END * cell                                          # (n,)
     sx = ax[:, None] + ux[:, None] * s[None, :]
     sy = ay[:, None] + uy[:, None] * s[None, :]
@@ -256,8 +273,8 @@ def _rank_candidates(mask: np.ndarray, geo: dict, cell: float,
         return w * centre
 
     # shaft cross-sections: 3 of them between the tail and the head base
-    span = np.maximum(s_end - 0.25 * cell, 1.0)
-    swidths = np.stack([width_at(0.25 * cell + span * f) for f in (0.15, 0.5, 0.85)], axis=1)
+    span = np.maximum(s_end - TAIL_FROM * cell, 1.0)
+    swidths = np.stack([width_at(TAIL_FROM * cell + span * f) for f in (0.15, 0.5, 0.85)], axis=1)
     shaft_w = np.median(swidths, axis=1)
 
     # head cross-section: the widest of several section lines near the tip. The exact head

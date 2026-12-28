@@ -1,9 +1,20 @@
-CHESS-VLM 3.6.1 — what is in the archive
+CHESS-VLM 3.7.0 — what is in the archive
 
 Unpack the archive (for example into C:\Users\<you>\Desktop\chess-vlm) and open PowerShell
 in that folder, or just double-click chessvlm-live.exe in the release zip.
 
-WHAT IS NEW IN 3.6.1 (rollback to the 3.6 Python build + three fixes)
+WHAT IS NEW IN 3.7.0 (reference arrows in blue, castling fixed, 3x eval bar)
+  * The arrows are the reference overlay arrows (measured on the screenshot and copied 1:1:
+    0.21-square shaft, 0.63 x 0.47 triangular head, round tail cap, sharp 90-degree knight
+    corner, flat 80 % fill) -- in blue (#2f7df6, opponent #46a6dd) instead of orange.
+  * Castling: the rights are guessed from the placement (king and rook on their home
+    squares), so the engine suggests O-O / O-O-O and the king's arrow crosses two squares
+    (e1 -> g1 / e1 -> c1 / e8 -> g8 / e8 -> c8). --castling KQkq still overrides the guess.
+  * The evaluation bar is 3x wider (0.18 of a square), uses the Lichess logistic curve,
+    eases the depth-by-depth score of one position and writes the score inside the bar on
+    the side that leads (dark digits in the white part, white digits in the black part).
+
+WHAT WAS NEW IN 3.6.1 (rollback to the 3.6 Python build + three fixes)
   * The v4.x C++ rewrite is dropped: the project is the 3.6 Python code base again
     (live.py + the boardvlm/ package, the local CNN reader, Stockfish arrows).
   * Auto-update works again: apply_update.bat waits for the app's PID to exit before it
@@ -38,7 +49,7 @@ FILES
     data/                 cnn.npz, human_policy.npz, sprites.npz, styles.npz
   assets/                 program icon
   bin/stockfish/          Stockfish binaries (downloaded by CI / setup_windows.ps1)
-  tests/                  test_v28 .. test_v36, test_live, test_pipeline, test_cnn + screenshots
+  tests/                  test_v28 .. test_v37, test_live, test_pipeline, test_cnn + screenshots
   tools/                  fetch_styles.py, make_sprites.py, train_cnn.py, train_human.py, eval_*
   data/human/             eval_report.json, titles.json (human policy training metadata)
   .github/workflows/      release.yml: build the exe on a tag, publish ChessVLM-win64.zip
@@ -53,7 +64,7 @@ FILES
 
 HOW TO RUN FROM THE ARCHIVE (release zip)
   chessvlm-live.exe                    live mode, windowed (no console)
-  chessvlm-live.exe --version          chess-vlm 3.6.1
+  chessvlm-live.exe --version          chess-vlm 3.7.0
   chessvlm-live.exe --update-now       check and stage an update right now
   chessvlm-live.exe --diagnose         one frame, prints what the detector sees
 

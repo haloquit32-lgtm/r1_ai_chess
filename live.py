@@ -157,7 +157,7 @@ def main() -> int:
                    help="show a move only after Stockfish reaches this depth (default 12: "
                         "the first arrow is already the right move)")
     p.add_argument("--side", choices=["w", "b"], default=None,
-                   help="your colour: arrows for the opponent's move are drawn blue and labelled "
+                   help="your colour: arrows for the opponent's move are drawn light blue and labelled "
                         "'opponent:' (default: auto - black when the board is flipped)")
     p.add_argument("--settle-ms", type=int, default=50,
                    help="a board change must stay on screen this long before it is analysed "
@@ -180,12 +180,12 @@ def main() -> int:
     p.add_argument("--no-think", action="store_true",
                    help="do not print the thought stream to the log (it is printed by default)")
     p.add_argument("--no-opponent-arrows", dest="opponent_arrows", action="store_false", default=True,
-                   help="show nothing while it is the opponent's move (instead of his blue arrow)")
-    p.add_argument("--arrow-scale", type=float, default=0.70,
-                   help="arrow size relative to the v2.x look: 0.70 = 70%% arrows (default), "
-                        "1.0 = the old size")
+                   help="show nothing while it is the opponent's move (instead of his light-blue arrow)")
+    p.add_argument("--arrow-scale", type=float, default=1.0,
+                   help="arrow size relative to the reference look: 1.0 = reference size "
+                        "(default), 0.7 = 70%% of it")
     p.add_argument("--eval-bar", choices=["auto", "left", "right", "off"], default="auto",
-                   help="thin vertical evaluation bar left of the board (like RoChess): "
+                   help="vertical evaluation bar left of the board with the score inside it: "
                         "auto/left/right all mean left, off = no bar (default: auto)")
     p.add_argument("--bind-play", default="F8",
                    help="global hotkey: drag the best move once per press (default F8; "
@@ -193,7 +193,9 @@ def main() -> int:
     p.add_argument("--hide-arrows", action="store_true",
                    help="start with the hint arrows hidden")
     p.add_argument("--turn", choices=["w", "b"], default=None, help="side to move on the FIRST frame")
-    p.add_argument("--castling", default="-", help="castling rights for the first frame, e.g. KQkq")
+    p.add_argument("--castling", default="-",
+                   help="castling rights for the first frame, e.g. KQkq; '-' (default) = guess "
+                        "them from the position (king and rook on their home squares)")
     p.add_argument("--en-passant", default="-")
     p.add_argument("--num-ctx", type=int, default=4096,
                    help="Ollama context window (default 4096; lower it on 8 GB GPUs if the model spills to CPU)")
@@ -413,7 +415,7 @@ def main() -> int:
                   "Move the window, or pass --bbox x0,y0,x1,y1 (screen coordinates).")
     except Exception as _e:  # noqa: BLE001
         print(f"  [check] could not check the screen: {_e}")
-    print("  one big arrow = the best move (green = your move, blue = the opponent's move);")
+    print("  one big arrow = the best move (blue = your move, light blue = the opponent's move);")
     print("  the arrow is shown from depth %d and updates at once as the search deepens." % a.min_depth)
     print("  arrow size: %.2f of the old look; thin eval bar: %s; drawn-arrow review: removed (v3.3)" % (
         a.arrow_scale, a.eval_bar))

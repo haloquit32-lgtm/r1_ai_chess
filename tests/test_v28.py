@@ -122,7 +122,8 @@ def test_sleek_arrow():
     green = (row[:, 1] - np.maximum(row[:, 0], row[:, 2])) > 25
     assert 8 <= int(green.sum()) <= 3 * int(2 * g.sw) + 12, int(green.sum())
 
-    # the Tk path: a fake canvas records the polygons and the tail circle
+    # the Tk path: a fake canvas records the shaft polygon, the tail circle and the head
+    # (v3.7: the arrow is a flat solid shape - one colour, no gradient slices)
     class FakeCanvas:
         def __init__(self):
             self.items = []
@@ -135,10 +136,9 @@ def test_sleek_arrow():
 
     c = FakeCanvas()
     live.draw_sleek_arrow_tk(c, QUAD, (0, 0), "e2e4", (60, 190, 60))
-    assert len(c.items) > 10 and c.items[0][0] == "poly", len(c.items)
-    assert any(it[0] == "oval" for it in c.items)
+    assert [it[0] for it in c.items] == ["poly", "oval", "poly"], c.items
     fills = [it[2] for it in c.items if it[2]]
-    assert len(set(fills)) > 3, "the Tk arrow is not a gradient"
+    assert set(fills) == {"#3cbe3c"}, fills               # one flat colour
     print(f"   {n} px drawn, tail at {tuple(int(v) for v in g.p0)}, tip at {tuple(int(v) for v in g.p1)}, "
           f"{len(c.items)} Tk items")
 

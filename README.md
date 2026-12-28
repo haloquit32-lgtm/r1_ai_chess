@@ -3,6 +3,32 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.7.0 — reference arrows in blue, castling fixed, 3x eval bar with the score inside
+
+Three things from the v3.7 brief:
+
+* **The arrows look like the reference overlay, in blue.** Measured on the reference
+  screenshot and copied 1:1 (`boardvlm/arrow_style.py`): a constant-width shaft (0.21 of a
+  square), a plain triangular head (0.63 wide, 0.47 long), a round tail cap that starts
+  0.315 of a square after the piece, the tip stopping 0.085 of a square before the target
+  centre, a sharp 90-degree corner for a knight move and a flat fill at 80 % opacity — no
+  gradient, no glow. The colour is blue (`#2f7df6`, opponent `#46a6dd`) instead of orange.
+  `--arrow-scale` is now 1.0 by default (the reference size).
+* **Castling works.** A screenshot never shows the castling rights, so the tracked game had
+  none: Stockfish could not suggest O-O / O-O-O and the king's arrow was never drawn. The
+  rights are now inferred from the position (king and rook still on their home squares) and
+  dropped by python-chess as soon as one of them moves; `--castling KQkq` still overrides
+  the guess. The king's arrow crosses **two** squares (e1 -> g1, e1 -> c1, e8 -> g8,
+  e8 -> c8), and the "last move" highlight of the site (only the king's two squares) no
+  longer rejects the detected castle.
+* **The evaluation bar is 3x wider and way more accurate.** 0.18 of a square (18 px on an
+  800 px board) instead of 0.06; the share comes from the Lichess logistic curve
+  (`1 / (1 + exp(-0.00368 * cp))`) instead of a tanh that saturated around +4; a new score
+  of the same position (the search went deeper) is eased in, so the bar stops jumping
+  between +0.2 and -0.2. The score itself is written inside the bar, rotated 90 degrees, on
+  the side that leads: dark digits in the white part when white is better, white digits in
+  the black part when black is better (flipped board: the same rule, white at the top).
+
 ## v3.6.1 — rollback to the 3.6 Python build, auto-update fixed, English only, no console
 
 This release is the v3.6 code base (the C++ rewrite of v4.x is dropped) with three fixes:
@@ -53,14 +79,14 @@ python live.py --backend mock --mock-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB
 | `--tiles 1\|2\|4` | VLM only: 1 = whole board per request, 2 = 4 quadrants (default), 4 = 16 tiles |
 | `--bbox x0,y0,x1,y1` | manual board box in screen coordinates (when auto-detect fails: 3D board, cut edge) |
 | `--region x0,y0,x1,y1` | watch only part of the screen |
-| `--turn w\|b`, `--castling KQkq`, `--en-passant e3` | position details that are not visible on a screenshot |
+| `--turn w\|b`, `--castling KQkq`, `--en-passant e3` | position details that are not visible on a screenshot (`--castling -`, the default, guesses the rights from the placement) |
 | `--movetime MS`, `--depth N` | Stockfish search time / fixed depth |
 | `--multipv N` | how many best lines to show (default 1 — one arrow) |
 | `--min-depth N` | live mode: draw the arrow only after this Stockfish depth (default 12) |
 | `--play` | auto-play: on your turn the mouse drags the best move itself |
 | `--play-depth N`, `--play-delay MS`, `--play-dry-run` | auto-play depth, pause before dragging, print-only mode |
-| `--arrow-scale F` | arrow size relative to the old look (default 0.70) |
-| `--eval-bar auto\|left\|right\|off` | thin vertical evaluation bar next to the board |
+| `--arrow-scale F` | arrow size relative to the reference arrow (default 1.0) |
+| `--eval-bar auto\|left\|right\|off` | vertical evaluation bar next to the board, the score is written inside it |
 | `--bind-play F8` | global hotkey: one press drags the best move once (Windows) |
 | `--hide-arrows` | start with the arrows hidden |
 | `--bot human` | pick the move with the human-policy network (two arrows, `--human-guard off` to disable the blunder guard) |
@@ -91,9 +117,10 @@ python live.py
   own highlight head as a fallback; every next position is matched as one legal move.
 * While the left mouse button is held (a piece is being dragged) the position is not
   accepted: the frame is not a finished move yet.
-* The arrow is drawn from square centre to square centre (a knight arrow is L-shaped),
-  green for your move, blue for the opponent's move. The thin evaluation bar sits left of
-  the board.
+* The arrow is the reference arrow in blue: constant-width shaft, plain triangular head,
+  round tail cap, L-shaped for a knight move (`#2f7df6` for your move, `#46a6dd` for the
+  opponent's). Castling is drawn as the king's two-square arrow (e1 -> g1). The evaluation
+  bar sits left of the board, its score is written inside it on the leading side.
 * `--play` drags the best move for you; `--bind-play F8` does one move per key press.
 * `--bot human` shows two candidate moves from the human-policy network (`boardvlm/data/human_policy.npz`).
 
@@ -118,7 +145,7 @@ re-read from scratch) — see `--once` / `--diagnose` for a quick check.
 See [AUTO_UPDATE.md](AUTO_UPDATE.md). In short:
 
 ```powershell
-chessvlm-live.exe --version         # chess-vlm 3.6.1
+chessvlm-live.exe --version         # chess-vlm 3.7.0
 chessvlm-live.exe --update-now      # check, download, stage, exit
 chessvlm-live.exe --update-check off
 ```
@@ -159,6 +186,7 @@ python tests/test_v33.py       # arrows, hotkey parsing
 python tests/test_v34.py       # human policy, guard, score conversion
 python tests/test_v35.py       # arrow look, knight arrow, arrow reader
 python tests/test_v36.py       # auto-update: version, release parsing, HTTP round-trip, staging, .bat
+python tests/test_v37.py       # reference arrows in blue, castling 2-square arrow, 3x eval bar with the score inside
 ```
 
 `tests/test_v36.py` runs without the network (a local HTTP server) and checks the update

@@ -1,16 +1,17 @@
-"""v3.5 arrows: glowing gradient arrows (the reference look).
+"""v3.7 arrows: solid flat arrows that match the RoChess reference look, in blue.
 
-Look:
-    * the shaft tapers: thin at the tail, wider at the head base;
-    * the tail is translucent and fades in, the tip is bright and solid;
-    * soft bloom (glow) around the whole arrow, stronger near the head;
-    * swept-back arrowhead with a concave back edge and a white-hot core;
-    * a KNIGHT move is drawn as an L-shaped path (the long leg first, then the short leg)
-      with a rounded 90-degree bend -- the reference "L-SHAPED ARROW";
-      every other move is a straight arrow -- the reference "STRAIGHT ARROW".
+Measured on the reference screenshot (sizes are fractions of a board square):
+    * the shaft has a constant width: 0.21 squares (half-width 0.105);
+    * the head is a plain triangle: base 0.63 squares wide (half-width 0.315), 0.47 long;
+    * the tail is a round cap (radius = shaft half-width); the cap centre sits 0.315 squares
+      after the centre of the from-square and the tip stops 0.085 squares before the centre
+      of the to-square, so the piece on the target square stays visible;
+    * a knight move is an L: the long leg first, the corner is a sharp 90-degree joint that
+      sits exactly on the centre of the corner square (no fillet);
+    * a flat colour at ~80% opacity: no gradient, no glow, no outline.
 
 Geometry lives here. live.py keeps the old `arrow_geo` / `arrow_outline` helpers (tests and
-diagnostics use them); `draw_sleek_arrow` and `draw_sleek_arrow_tk` now call this module.
+diagnostics use them); `draw_sleek_arrow` and `draw_sleek_arrow_tk` call this module.
 """
 from __future__ import annotations
 
@@ -23,8 +24,15 @@ import numpy as np
 from . import cv_board
 
 WARP = 800
-DEFAULT_SCALE = 0.70
-BEND_FRAC = 0.42          # fillet radius of the L-shaped knight arrow, in squares
+DEFAULT_SCALE = 1.0            # 1.0 = the reference size
+
+# Reference proportions, in squares (board cell = 1.0)
+SHAFT_HALF = 0.105             # half-width of the shaft
+HEAD_HALF = 0.315              # half-width of the head base
+HEAD_LEN = 0.470               # length of the head (tip -> base)
+TAIL_INSET = 0.315             # the tail cap centre sits this far after the from-square centre
+TIP_INSET = 0.085              # the tip stops this far before the to-square centre
+ARROW_ALPHA = 0.80             # opacity of the flat fill
 
 
 # --------------------------------------------------------------------------- geometry
@@ -64,7 +72,11 @@ def knight_bend_square(from_sq: int, to_sq: int) -> int | None:
 
 def arrow_path_screen(uci: str, quad_screen, origin=(0, 0), warped_size: int = WARP,
                       flipped: bool = False, anchors=None):
-    """Screen polyline of the arrow: [tail, tip] or [tail, corner, tip] for a knight move."""
+    """Screen polyline of the arrow: [tail, tip] or [tail, corner, tip] for a knight move.
+
+    The points are the centres of the from-square / corner-square / to-square (or the piece
+    anchors). `arrow_shape` trims the ends and expands the polyline into the arrow itself.
+    """
     try:
         a = chess.parse_square(uci[:2])
         b = chess.parse_square(uci[2:4])
@@ -89,28 +101,6 @@ def arrow_path_screen(uci: str, quad_screen, origin=(0, 0), warped_size: int = W
     return [(float(x + origin[0]), float(y + origin[1])) for x, y in out]
 
 
-def rounded_path(pts, radius: float, n_arc: int = 10) -> np.ndarray:
-    """Polyline with the corners rounded by a circular fillet (90-degree bend)."""
-    P = [np.asarray(p, dtype=np.float64) for p in pts]
-    if len(P) < 3:
-        return np.array(P, dtype=np.float64)
-    out = [P[0]]
-    for i in range(1, len(P) - 1):
-        a, b, c = P[i - 1], P[i], P[i + 1]
-        v1, v2 = b - a, c - b
-        l1, l2 = float(np.hypot(*v1)), float(np.hypot(*v2))
-        if l1 < 1e-6 or l2 < 1e-6:
-            out.append(b)
-            continue
-        u1, u2 = v1 / l1, v2 / l2
-        r = min(radius, 0.45 * l1, 0.45 * l2)
-        center = b - u1 * r + u2 * r
-        for t in np.linspace(0.0, math.pi / 2.0, n_arc + 1):
-            out.append(center - u2 * r * math.cos(t) + u1 * r * math.sin(t))
-    out.append(P[-1])
-    return np.array(out, dtype=np.float64)
-
-
 def resample(pts: np.ndarray, step: float) -> tuple[np.ndarray, np.ndarray]:
     """Resample the polyline every `step` px; returns (points, arc length at each point)."""
     d = np.hypot(*np.diff(pts, axis=0).T)
@@ -123,46 +113,114 @@ def resample(pts: np.ndarray, step: float) -> tuple[np.ndarray, np.ndarray]:
     return np.stack([x, y], axis=1), q
 
 
+def _trim_polyline(pts, head_trim: float, tail_trim: float, min_len: float = 1e-6):
+    """Drop `tail_trim` px from the start and `head_trim` px from the end of a polyline."""
+    P = [np.asarray(p, dtype=np.float64) for p in pts]
+    if len(P) < 2:
+        return None
+    # 1) cut the tail
+    while tail_trim > 1e-9 and len(P) >= 2:
+        a, b = P[0], P[1]
+        L = float(np.hypot(*(b - a)))
+        if L <= 1e-9:
+            P.pop(0)
+            continue
+        if tail_trim >= L - 1e-9:
+            tail_trim -= L
+            P.pop(0)
+            continue
+        P[0] = a + (b - a) * (tail_trim / L)
+        tail_trim = 0.0
+    # 2) cut the head
+    while head_trim > 1e-9 and len(P) >= 2:
+        a, b = P[-2], P[-1]
+        L = float(np.hypot(*(b - a)))
+        if L <= 1e-9:
+            P.pop()
+            continue
+        if head_trim >= L - 1e-9:
+            head_trim -= L
+            P.pop()
+            continue
+        P[-1] = b - (b - a) * (head_trim / L)
+        head_trim = 0.0
+    if len(P) < 2:
+        return None
+    total = sum(float(np.hypot(*(P[i + 1] - P[i]))) for i in range(len(P) - 1))
+    if total < min_len:
+        return None
+    return np.array(P, dtype=np.float64)
+
+
 def arrow_shape(path_pts, cell: float, k: float = DEFAULT_SCALE):
-    """All polygons of the arrow (screen coordinates): tapered shaft + swept head."""
-    path = rounded_path(path_pts, BEND_FRAC * cell)
-    pts, s = resample(path, max(2.0, cell * 0.05))
-    S = float(s[-1])
+    """Polygons of the reference arrow (screen coordinates).
+
+    Returns a dict with:
+        rects     list of shaft rectangles (one per straight leg; a knight move has two, the
+                  joint is a sharp square corner)
+        head      the triangular head (tip, left wing, right wing)
+        tail_cap  (centre, radius) of the round tail cap
+        tip       the tip point
+        S         length of the arrow centre line (after trimming), px
+        hl, hw    head length / half-width, w shaft half-width (px)
+        w0, w1    alias of w kept for the old callers (the shaft does not taper any more)
+    """
+    k = max(0.05, float(k))
+    P = _trim_polyline(path_pts, TIP_INSET * cell * k, TAIL_INSET * cell * k)
+    if P is None:
+        return None
+    legs = []
+    acc = 0.0
+    for i in range(len(P) - 1):
+        a, b = P[i], P[i + 1]
+        L = float(np.hypot(*(b - a)))
+        if L < 1e-6:
+            continue
+        legs.append((a, b, acc, acc + L))
+        acc += L
+    S = acc
     if S < 4.0:
         return None
-    d = np.gradient(pts, axis=0)
-    ln = np.maximum(np.hypot(d[:, 0], d[:, 1]), 1e-9)
-    tang = d / ln[:, None]
-    nrm = np.stack([-tang[:, 1], tang[:, 0]], axis=1)
 
-    hl = min(cell * 0.62 * k, 0.55 * S)          # head length
-    hw = cell * 0.30 * k                         # head half-width
-    w0 = cell * 0.028 * k                        # half-width at the tail (thin)
-    w1 = cell * 0.090 * k                        # half-width at the head base (wider)
-    s_head = max(S - hl * 0.78, 1e-3)            # the shaft runs into the head
+    w = SHAFT_HALF * cell * k
+    hw = HEAD_HALF * cell * k
+    hl = min(HEAD_LEN * cell * k, 0.90 * S)
 
-    idx = np.flatnonzero(s <= s_head)
-    if len(idx) == 0:
-        idx = np.array([0])
-    sp, sn, ss = pts[idx], nrm[idx], s[idx]
-    w = w0 + (w1 - w0) * np.clip(ss / max(s_head, 1e-6), 0.0, 1.0)
-    left = sp + sn * w[:, None]
-    right = sp - sn * w[:, None]
-    shaft = np.concatenate([left, right[::-1]], axis=0)
+    end_a, end_b = legs[-1][0], legs[-1][1]
+    u = (end_b - end_a) / max(1e-9, float(np.hypot(*(end_b - end_a))))
+    n = np.array([-u[1], u[0]], dtype=np.float64)
+    tip = end_b.copy()
+    head = np.array([tip,
+                     tip - u * hl + n * hw,
+                     tip - u * hl - n * hw], dtype=np.float64)
 
-    tip = pts[-1]
-    u, nn = tang[-1], nrm[-1]
-    wing_l = tip - u * hl + nn * hw
-    wing_r = tip - u * hl - nn * hw
-    ctrl = tip - u * hl * 0.32                   # concave back edge (the "swallow" notch)
-    arc = []
-    for q in np.linspace(0.0, 1.0, 12)[1:-1]:
-        arc.append((1 - q) ** 2 * wing_l + 2 * (1 - q) * q * ctrl + q ** 2 * wing_r)
-    head = np.array([tip, wing_l, *arc, wing_r], dtype=np.float64)
-
-    return {"path": pts, "s": s, "S": S, "tang": tang, "nrm": nrm,
-            "shaft": shaft, "head": head, "tip": tip, "hl": hl, "hw": hw,
-            "w0": w0, "w1": w1, "s_head": s_head}
+    s_head = max(S - hl, 0.0)
+    rects = []
+    n_legs = len(legs)
+    reached_head = False
+    for i, (a, b, s0, s1) in enumerate(legs):
+        if reached_head:
+            break
+        d = (b - a) / max(1e-9, s1 - s0)
+        nn = np.array([-d[1], d[0]], dtype=np.float64)
+        start = s0
+        end = min(s1, s_head)
+        if end <= start + 1e-6:
+            continue
+        p0 = a + d * (start - s0)
+        p1 = a + d * (end - s0)
+        ext0 = w if i > 0 else 0.0                 # sharp joint: the leg reaches w past it
+        ext1 = w if (i < n_legs - 1 and abs(end - s1) < 1e-6) else 0.0
+        p0e, p1e = p0 - d * ext0, p1 + d * ext1
+        rects.append(np.array([p0e - nn * w, p1e - nn * w, p1e + nn * w, p0e + nn * w],
+                              dtype=np.float64))
+        if end >= s_head - 1e-6:
+            reached_head = True
+    if not rects:
+        return None
+    return {"rects": rects, "head": head, "tail_cap": (P[0].copy(), float(w)),
+            "tip": tip, "S": S, "hl": hl, "hw": hw, "w": w, "w0": w, "w1": w,
+            "s_head": s_head, "path": P}
 
 
 # --------------------------------------------------------------------------- colours
@@ -171,12 +229,8 @@ def _bgr(rgb) -> np.ndarray:
 
 
 def colour_at(rgb, t: float) -> tuple[int, int, int]:
-    """Arrow colour at t (0 = tail, 1 = tip): deep at the tail, light at the tip."""
-    c = np.array([float(rgb[2]), float(rgb[1]), float(rgb[0])], dtype=np.float32)   # BGR
-    tail = c * 0.72
-    tip = c + (255.0 - c) * 0.42
-    v = tail + (tip - tail) * float(np.clip(t, 0.0, 1.0))
-    return int(round(v[2])), int(round(v[1])), int(round(v[0]))    # -> RGB
+    """The arrow is a flat colour now: kept for old callers, ignores `t`."""
+    return int(round(float(rgb[0]))), int(round(float(rgb[1]))), int(round(float(rgb[2])))
 
 
 def _hex(rgb_bgr) -> str:
@@ -184,113 +238,77 @@ def _hex(rgb_bgr) -> str:
 
 
 # --------------------------------------------------------------------------- OpenCV
-def draw_glow_arrow(frame_bgr: np.ndarray, quad_region, uci: str, rgb,
-                    origin=(0, 0), flipped: bool = False, alpha: float = 0.95,
-                    anchors=None, scale: float | None = None) -> np.ndarray:
-    """One glowing arrow on a copy of the frame (straight or L-shaped for a knight)."""
+def _bbox(polys, cap, margin: int, shape) -> tuple[int, int, int, int] | None:
+    xs = [p[:, 0] for p in polys] + [np.array([cap[0][0] - cap[1], cap[0][0] + cap[1]])]
+    ys = [p[:, 1] for p in polys] + [np.array([cap[0][1] - cap[1], cap[0][1] + cap[1]])]
+    allx, ally = np.concatenate(xs), np.concatenate(ys)
+    h, w = shape[:2]
+    x0 = max(0, int(math.floor(float(allx.min()))) - margin)
+    x1 = min(w, int(math.ceil(float(allx.max()))) + margin + 1)
+    y0 = max(0, int(math.floor(float(ally.min()))) - margin)
+    y1 = min(h, int(math.ceil(float(ally.max()))) + margin + 1)
+    if x1 <= x0 or y1 <= y0:
+        return None
+    return x0, y0, x1, y1
+
+
+def draw_solid_arrow(frame_bgr: np.ndarray, quad_region, uci: str, rgb,
+                     origin=(0, 0), flipped: bool = False, alpha: float = ARROW_ALPHA,
+                     anchors=None, scale: float | None = None) -> np.ndarray:
+    """One flat arrow (straight, or L-shaped for a knight) on a copy of the frame."""
     out = frame_bgr.copy()
     path = arrow_path_screen(uci, quad_region, origin=origin, flipped=flipped, anchors=anchors)
     if path is None:
         return out
-    k = DEFAULT_SCALE if scale is None else max(0.2, float(scale))
+    k = DEFAULT_SCALE if scale is None else max(0.05, float(scale))
     cell = _cell_size(quad_region)
     shp = arrow_shape(path, cell, k)
     if shp is None:
         return out
-    pts, s, S = shp["path"], shp["s"], shp["S"]
-    h, w = out.shape[:2]
-    margin = int(round(cell * 0.60 * k + 10))
-    x0 = max(0, int(math.floor(float(pts[:, 0].min()))) - margin)
-    x1 = min(w, int(math.ceil(float(pts[:, 0].max()))) + margin + 1)
-    y0 = max(0, int(math.floor(float(pts[:, 1].min()))) - margin)
-    y1 = min(h, int(math.ceil(float(pts[:, 1].max()))) + margin + 1)
-    if x1 <= x0 or y1 <= y0:
+    cap_c, cap_r = shp["tail_cap"]
+    box = _bbox([*shp["rects"], shp["head"]], shp["tail_cap"], 2, out.shape)
+    if box is None:
         return out
+    x0, y0, x1, y1 = box
     H, W = y1 - y0, x1 - x0
     off = np.array([x0, y0], dtype=np.float64)
 
     mask = np.zeros((H, W), np.uint8)
-    cv2.fillPoly(mask, [np.round(shp["shaft"] - off).astype(np.int32)], 255, cv2.LINE_AA)
+    for poly in shp["rects"]:
+        cv2.fillPoly(mask, [np.round(poly - off).astype(np.int32)], 255, cv2.LINE_AA)
     cv2.fillPoly(mask, [np.round(shp["head"] - off).astype(np.int32)], 255, cv2.LINE_AA)
-    m = mask.astype(np.float32) / 255.0
+    cv2.circle(mask, (int(round(cap_c[0] - x0)), int(round(cap_c[1] - y0))),
+               max(1, int(round(cap_r))), 255, -1, cv2.LINE_AA)
 
-    # t (0 = tail, 1 = tip) for the mask pixels only: nearest point of the path
-    ty, tx = np.nonzero(m > 0.004)
-    t = np.zeros((H, W), np.float32)
-    if len(tx):
-        px = tx.astype(np.float32) + x0
-        py = ty.astype(np.float32) + y0
-        xs = pts[:, 0].astype(np.float32)
-        ys = pts[:, 1].astype(np.float32)
-        d2 = (px[:, None] - xs[None, :]) ** 2 + (py[:, None] - ys[None, :]) ** 2
-        j = np.argmin(d2, axis=1)
-        t[ty, tx] = (s[j] / S).astype(np.float32)
-
-    c = _bgr(rgb)
-    c_tail = c * 0.72
-    c_tip = c + (255.0 - c) * 0.42
-    col = c_tail[None, None, :] + (c_tip - c_tail)[None, None, :] * t[..., None]
-    hot = np.clip((t - 0.78) / 0.22, 0.0, 1.0)[..., None] * 0.35     # white-hot core near the tip
-    col = col * (1.0 - hot) + 255.0 * hot
-
+    a = (mask.astype(np.float32) / 255.0 * float(alpha))[..., None]
+    col = _bgr(rgb)                                       # BGR
     sub = out[y0:y1, x0:x1].astype(np.float32)
-    # 1) bloom: two blurred copies, stronger towards the head
-    src = (m * (0.10 + 0.90 * t)).astype(np.float32)
-    sig1 = max(1.0, cell * 0.055 * k)
-    sig2 = max(2.0, cell * 0.16 * k)
-    glow = cv2.GaussianBlur(src, (0, 0), sig1) * 0.85 + cv2.GaussianBlur(src, (0, 0), sig2) * 0.75
-    sub = sub + glow[..., None] * (c_tip * 0.9)[None, None, :] * (0.62 * alpha)
-    # 2) translucent gradient fill (the tail fades in)
-    a = (m * alpha * (0.45 + 0.55 * np.clip(t, 0.0, 1.0) ** 1.10))[..., None]
-    sub = sub * (1.0 - a) + col * a
-    out[y0:y1, x0:x1] = np.clip(sub, 0.0, 255.0).astype(np.uint8)
+    out[y0:y1, x0:x1] = np.clip(sub * (1.0 - a) + col[None, None, :] * a, 0.0, 255.0).astype(np.uint8)
     return out
 
 
 # --------------------------------------------------------------------------- Tk canvas
-def draw_glow_arrow_tk(canvas, quad, origin, uci: str, rgb, flipped: bool = False,
-                       anchors=None, scale: float | None = None, tags=None) -> None:
-    """The same arrow on a Tk canvas (Tk has no alpha: gradient slices + bright head)."""
+def draw_solid_arrow_tk(canvas, quad, origin, uci: str, rgb, flipped: bool = False,
+                        anchors=None, scale: float | None = None, tags=None) -> None:
+    """The same flat arrow on a Tk canvas: shaft rectangles + tail oval + head polygon."""
     path = arrow_path_screen(uci, quad, origin=origin, flipped=flipped, anchors=anchors)
     if path is None:
         return
-    k = DEFAULT_SCALE if scale is None else max(0.2, float(scale))
+    k = DEFAULT_SCALE if scale is None else max(0.05, float(scale))
     cell = _cell_size(np.asarray(quad, dtype=np.float32))
     shp = arrow_shape(path, cell, k)
     if shp is None:
         return
-    pts, s, S = shp["path"], shp["s"], shp["S"]
-    nrm = shp["nrm"]
-    s_head = shp["s_head"]
-    w0, w1 = shp["w0"], shp["w1"]
+    fill = _hex(_bgr(rgb))
+    t = tags or ()
+    for poly in shp["rects"]:
+        canvas.create_polygon(*[float(v) for p in poly for v in p], fill=fill, outline=fill, tags=t)
+    c0, r = shp["tail_cap"]
+    canvas.create_oval(float(c0[0] - r), float(c0[1] - r), float(c0[0] + r), float(c0[1] + r),
+                       fill=fill, outline=fill, tags=t)
+    canvas.create_polygon(*[float(v) for p in shp["head"] for v in p], fill=fill, outline=fill, tags=t)
 
-    def col_at(t: float) -> str:
-        v = _bgr(rgb)
-        tail = v * 0.72
-        tip = v + (255.0 - v) * 0.42
-        return _hex(tail + (tip - tail) * float(np.clip(t, 0.0, 1.0)))
 
-    n_slices = 14
-    for i in range(n_slices):
-        sa = s_head * i / n_slices
-        sb = s_head * (i + 1) / n_slices
-        pa = np.array([np.interp(sa, s, pts[:, 0]), np.interp(sa, s, pts[:, 1])])
-        pb = np.array([np.interp(sb, s, pts[:, 0]), np.interp(sb, s, pts[:, 1])])
-        na = np.array([np.interp(sa, s, nrm[:, 0]), np.interp(sa, s, nrm[:, 1])])
-        nb = np.array([np.interp(sb, s, nrm[:, 0]), np.interp(sb, s, nrm[:, 1])])
-        na = na / max(1e-9, float(np.hypot(*na)))
-        nb = nb / max(1e-9, float(np.hypot(*nb)))
-        wa = w0 + (w1 - w0) * (sa / max(s_head, 1e-6))
-        wb = w0 + (w1 - w0) * (sb / max(s_head, 1e-6))
-        poly = [pa - na * wa, pb - nb * wb, pb + nb * wb, pa + na * wa]
-        fill = col_at(((sa + sb) / 2.0) / S)
-        canvas.create_polygon(*[float(v) for p in poly for v in p], fill=fill, outline=fill,
-                              tags=tags or ())
-    # tail cap (a small circle: Tk tests look for an oval, and it rounds the tail)
-    r = max(1.0, float(w0))
-    p0 = pts[0]
-    canvas.create_oval(p0[0] - r, p0[1] - r, p0[0] + r, p0[1] + r, fill=col_at(0.0), outline=col_at(0.0),
-                       tags=tags or ())
-    fill = col_at(1.0)
-    canvas.create_polygon(*[float(v) for p in shp["head"] for v in p], fill=fill, outline=fill,
-                          tags=tags or ())
+# Old names (live.py's draw_sleek_arrow* wrappers call these; v3.5 tests import them by name)
+draw_glow_arrow = draw_solid_arrow
+draw_glow_arrow_tk = draw_solid_arrow_tk

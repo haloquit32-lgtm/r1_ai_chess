@@ -104,7 +104,7 @@ def test_thought_texts():
     eng = think.explain_engine(after, info, my_turn=False)
     assert "Thinking: depth 16" in eng and "evaluation -0.20" in eng, eng
     assert "Best move: e5" in eng and "Line: e5 Nf3 Nc6" in eng, eng
-    assert "opponent's move — the arrow is blue" in eng, eng
+    assert "opponent's move — the arrow is light blue" in eng, eng
     print("   ", eng.splitlines()[0])
 
     mate = {"multipv": 1, "depth": 20, "pv": ["e7e5"], "score_kind": "mate", "score": -2}

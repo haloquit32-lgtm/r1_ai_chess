@@ -84,11 +84,11 @@ def _wait_engine(sess, timeout=25.0):
 # --------------------------------------------------------------------------- 1. arrow scale
 def test_arrow_scale():
     print("\n[v3.3] arrows are 0.70 of the old size (and the scale is adjustable)")
-    assert abs(live.ARROW_SCALE - 0.70) < 1e-9
+    assert abs(live.ARROW_SCALE - 1.0) < 1e-9          # v3.7: the reference size by default
     g_old = live.arrow_geo("e2e4", QUAD, scale=1.0)
     g_def = live.arrow_geo("e2e4", QUAD)
     g_new = live.arrow_geo("e2e4", QUAD, scale=0.70)
-    assert abs(g_def.sw - g_new.sw) < 1e-9 and abs(g_def.hw - g_new.hw) < 1e-9
+    assert abs(g_def.sw - g_old.sw) < 1e-9 and abs(g_def.hw - g_old.hw) < 1e-9   # v3.7: default = 1.0
     assert abs(g_new.sw / g_old.sw - 0.70) < 1e-6, (g_new.sw, g_old.sw)
     assert abs(g_new.hw / g_old.hw - 0.70) < 1e-6
     assert abs(g_new.hl / g_old.hl - 0.70) < 1e-6
@@ -116,13 +116,14 @@ def test_arrow_scale():
     def width_of(scale):
         c = FakeCanvas()
         live.draw_sleek_arrow_tk(c, QUAD, (0, 0), "e2e4", (60, 190, 60), scale=scale)
-        return max(max(p[0::2]) - min(p[0::2]) for p in c.polys if len(p) > 8)
+        xs = [v for p in c.polys for v in p[0::2]]       # v3.7: several polygons, one arrow
+        return max(xs) - min(xs)
 
     assert width_of(0.70) < width_of(1.0)
-    # the session setting reaches the state (default 0.70)
+    # the session setting reaches the state (v3.7: the reference size by default)
     sess = live.LiveSession(live.SequenceGrabber([np.zeros((64, 64, 3), np.uint8)]),
                             CnnVision(), ENGINE, log=lambda *a: None)
-    assert abs(sess.state()["arrow_scale"] - 0.70) < 1e-9
+    assert abs(sess.state()["arrow_scale"] - 1.0) < 1e-9
     sess.close()
     sess = live.LiveSession(live.SequenceGrabber([np.zeros((64, 64, 3), np.uint8)]),
                             CnnVision(), ENGINE, arrow_scale=1.0, log=lambda *a: None)
@@ -261,8 +262,8 @@ def test_eval_bar_placement():
         x0, y0, x1, y1 = pl["rect"]
         assert x1 <= 380 and x0 >= 0, pl["rect"]
         assert abs((x1 - x0) - 100 * live.EVAL_BAR_WIDTH_FRAC) <= 1, pl["rect"]
-        assert (x1 - x0) <= live.EVAL_BAR_MAX_PX, "v3.3: the bar is very thin (like RoChess)"
-        assert 3 <= (x1 - x0) <= 10, (x1 - x0)
+        assert (x1 - x0) <= live.EVAL_BAR_MAX_PX, "the bar is never wider than EVAL_BAR_MAX_PX"
+        assert 9 <= (x1 - x0) <= 30, (x1 - x0)               # v3.7: 3x the thin v3.3 bar
         assert y0 == 50 and y1 == 850
     # the left strip is busy (text / panels): the bar stays LEFT - the right side is not used
     busy = frame.copy()
@@ -373,7 +374,8 @@ def test_eval_bar_in_state_and_overlay_draw():
     ov._draw_eval_bar(c, bar, False)
     assert any(k == "rect" and f == "#f5f5f5" for k, f in c.items), c.items
     assert any(k == "rect" and f == "#1c1c1c" for k, f in c.items)
-    assert not any(k == "text" for k, _ in c.items), "v3.3: no text on the thin bar"
+    # v3.7: the score is written inside the bar (rotated 90 degrees)
+    assert sum(1 for k, _ in c.items if k == "text") == 1, c.items
     print("   cv2 bar white rows:", white_rows, "| painted columns:", len(painted_cols))
 
 

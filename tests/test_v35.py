@@ -59,69 +59,75 @@ def test_knight_l_geometry():
     print("   g1f3 ->", p)
 
 
-def test_shape_taper_and_head():
-    print("\n[v3.5] shape: tapering tail, wide head base, bevelled tip")
+def test_reference_solid_shape():
+    print("\n[v3.7] shape: constant-width shaft, plain triangular head, sharp L corner (reference)")
     cell = 100.0
-    shp = arrow_style.arrow_shape(arrow_style.arrow_path_screen("e2e4", QUAD_WARP), cell, 0.70)
+    shp = arrow_style.arrow_shape(arrow_style.arrow_path_screen("e2e4", QUAD_WARP), cell, 1.0)
     assert shp is not None
-    S = shp["S"]
-    assert 195 < S < 205, S                                  # two squares
-    # the shaft starts thin and ends wide
-    shaft = shp["shaft"]
-    n = len(shaft) // 2
-    left, right = shaft[:n], shaft[n:][::-1]
-    w = np.hypot(*(left - right).T)
-    assert w[0] < w[n // 2] < w[-1], (w[0], w[n // 2], w[-1])
-    assert w[-1] / w[0] > 2.5, (w[0], w[-1])
-    # the head: the tip is exactly the square centre and the head is wider than the shaft base
-    tip = shp["tip"]
-    assert abs(tip[0] - 450.0) < 1e-6 and abs(tip[1] - 450.0) < 1e-6, tip
+    assert 158 < shp["S"] < 162, shp["S"]                # 2 cells minus the tip / tail insets
+    # one shaft rectangle, constant width = 0.21 cell (the reference arrow does not taper)
+    assert len(shp["rects"]) == 1, shp["rects"]
+    rect = shp["rects"][0]
+    sides = [float(np.hypot(*(rect[(i + 1) % 4] - rect[i]))) for i in range(4)]
+    shaft_w = min(sides)
+    assert abs(shaft_w - 2 * arrow_style.SHAFT_HALF * cell) < 1e-6, shaft_w
+    assert abs(shaft_w / cell - 0.21) < 1e-6, shaft_w
+    assert abs(max(sides) / cell - (2 - arrow_style.TAIL_INSET - arrow_style.TIP_INSET
+                                    - arrow_style.HEAD_LEN)) < 1e-6, max(sides)
+    # head: plain triangle, base 0.63 cell wide, 0.47 long, the tip stops short of the centre
     head = shp["head"]
-    span = float(np.hypot(*(head.max(axis=0) - head.min(axis=0))))
-    assert span > 0.5 * cell, span
-    assert shp["hw"] > shp["w1"], (shp["hw"], shp["w1"])
-    # the L path is longer than the straight line (2 + 1 cells minus the rounded corner)
-    l_shp = arrow_style.arrow_shape(arrow_style.arrow_path_screen("g1f3", QUAD_WARP), cell, 0.70)
-    assert 280 < l_shp["S"] < 300, l_shp["S"]
-    # the corner is rounded: no point of the path sits exactly on the sharp corner (650, 550)
+    assert len(head) == 3, head
+    assert abs(head[0][0] - 450.0) < 1e-6 and abs(head[0][1] - (450.0 + arrow_style.TIP_INSET * cell)) < 1e-6, head[0]
+    assert abs((head[1][0] - head[2][0]) / cell - 0.63) < 1e-6, head
+    assert abs(abs(head[0][1] - head[1][1]) / cell - 0.47) < 1e-6, head
+    assert shp["hw"] > shp["w"], (shp["hw"], shp["w"])
+    # tail cap: round, radius = shaft half-width, centre 0.315 cell after the from-square
+    cap, r = shp["tail_cap"]
+    assert abs(r - arrow_style.SHAFT_HALF * cell) < 1e-6
+    assert abs(cap[1] - (650.0 - arrow_style.TAIL_INSET * cell)) < 1e-6, cap
+    # the L: two shaft rectangles and a sharp 90-degree corner exactly on the corner square (g3)
+    l_shp = arrow_style.arrow_shape(arrow_style.arrow_path_screen("g1f3", QUAD_WARP), cell, 1.0)
+    assert len(l_shp["rects"]) == 2, l_shp["rects"]
+    assert 258 < l_shp["S"] < 262, l_shp["S"]
     P = l_shp["path"]
     d = np.hypot(P[:, 0] - 650.0, P[:, 1] - 550.0)
-    assert d.min() > 5.0, d.min()
-    print(f"   shaft width {w[0]:.1f} -> {w[-1]:.1f} px, L path {l_shp['S']:.0f} px, corner gap {d.min():.1f} px")
+    assert d.min() < 1e-6, d.min()                      # sharp corner: no fillet
+    v, h = l_shp["rects"]
+    assert abs(v[:, 1].min() - (550.0 - arrow_style.SHAFT_HALF * cell)) < 1e-6   # joint is square
+    assert abs(h[:, 0].max() - (650.0 + arrow_style.SHAFT_HALF * cell)) < 1e-6
+    print(f"   shaft {shaft_w:.1f} px, head base {(head[1][0] - head[2][0]):.1f} px, "
+          f"head len {abs(head[0][1] - head[1][1]):.1f} px, L path {l_shp['S']:.0f} px")
 
 
-def test_glow_look():
-    print("\n[v3.5] look: the semi-transparent tail is visible on a dark square, gradient, glow around")
+def test_flat_blue_look():
+    print("\n[v3.7] look: one flat blue colour, no gradient, no glow (the reference arrow)")
     warp = _board_warp()
-    img = live.draw_sleek_arrow(warp, QUAD_WARP, "e2e4", (60, 190, 60), alpha=0.9)
+    blue = live.hex_to_rgb(live.ARROW_HEX[0])
+    img = live.draw_sleek_arrow(warp, QUAD_WARP, "e2e4", blue)
     diff = np.abs(img.astype(np.int32) - warp.astype(np.int32)).sum(2).astype(np.float32)
-    # tail centre (e2 = 450, 650) is on a dark square: the tail must still be visible
-    tail = diff[645:656, 440:460]
-    assert tail.max() > 30, tail.max()
-    # the arrow itself gets brighter towards the head (compare the painted pixels' luminance)
-    def lum_where(region):
-        px = img[region][diff[region] > 60].astype(np.float32)
-        assert len(px), "no arrow pixels in the region"
-        return float((0.114 * px[:, 0] + 0.587 * px[:, 1] + 0.299 * px[:, 2]).mean())
-
-    l_tail = lum_where((slice(640, 660), slice(440, 460)))
-    l_head = lum_where((slice(452, 500), slice(410, 490)))   # the widest part of the head
-    assert l_head > l_tail + 40, (l_tail, l_head)
-    head = diff[450:505, 405:495]
-    # bloom: pixels change a good distance away from the arrow centre line
-    off = diff[500, 480:495]                                  # ~30-45 px to the right of the shaft
-    assert off.max() > 3, off.max()
-    # the shaft centre is solid, the far corner of the frame is untouched
-    assert diff[550, 450] > 60, diff[550, 450]
+    pts = [(610, 450), (550, 450), (490, 450)]                  # tail, shaft middle, head
+    px = [img[y, x].astype(np.float64) for y, x in pts]
+    bg = [warp[y, x].astype(np.float64) for y, x in pts]
+    # 80% opacity: the pixel is the blend of the flat colour and the square under it
+    c_bgr = np.array([blue[2], blue[1], blue[0]], float)
+    rec = [(p - 0.20 * b) / 0.80 for p, b in zip(px, bg)]       # the colour the arrow was drawn in
+    for p, b in zip(px, bg):
+        exp = 0.80 * c_bgr + 0.20 * b
+        assert np.abs(p - exp).max() <= 6, (p, exp)
+    assert np.abs(rec[0] - rec[1]).max() <= 3 and np.abs(rec[1] - rec[2]).max() <= 3, rec  # no gradient
+    assert px[1][0] > px[1][2] + 60, px[1]                       # blue: B is the dominant channel
+    # no glow: 8 px outside the shaft nothing changed (shaft half-width is 10.5 px)
+    assert diff[550, 450 + 18] == 0.0 and diff[550, 450 - 18] == 0.0
     assert diff[790, 40] == 0.0
-    # a knight arrow paints the corner square too (the L, not a diagonal)
-    img2 = live.draw_sleek_arrow(warp, QUAD_WARP, "g1f3", (60, 190, 60), alpha=0.9)
+    # knight arrow: both legs and the sharp corner square, no diagonal
+    img2 = live.draw_sleek_arrow(warp, QUAD_WARP, "g1f3", blue)
     d2 = np.abs(img2.astype(np.int32) - warp.astype(np.int32)).sum(2).astype(np.float32)
-    assert d2[560:640, 640:660].max() > 30                    # the vertical leg g1 -> g3
-    assert d2[540:560, 560:640].max() > 30                    # the horizontal leg g3 -> f3
-    # the straight diagonal g1-f3 is NOT painted (it would cross (600, 650) mid-way)
-    assert d2[640:660, 590:610].max() < 20, d2[640:660, 590:610].max()
-    print(f"   tail {tail.max():.0f}, head {head.max():.0f}, glow {off.max():.0f}")
+    assert d2[600:700, 640:660].max() > 30                       # vertical leg g1 -> g3
+    assert d2[540:560, 600:640].max() > 30                       # horizontal leg g3 -> f3
+    assert d2[640:660, 590:610].max() < 20, d2[640:660, 590:610].max()   # no diagonal
+    # the tail cap starts 0.315 cell after the centre: the centre pixel itself is untouched
+    assert d2[755, 650] == 0.0
+    print(f"   flat {live.ARROW_HEX[0]}, 80% opacity, no glow, blue channel dominant")
 
 
 def test_reader_roundtrip():
@@ -151,7 +157,7 @@ def test_reader_roundtrip():
 
 
 def test_tk_arrow():
-    print("\n[v3.5] Tk arrow: gradient slices along the path + the head + the tail oval")
+    print("\n[v3.7] Tk arrow: shaft polygons + tail oval + head triangle, one flat colour")
     class FakeCanvas:
         def __init__(self):
             self.items = []
@@ -163,19 +169,18 @@ def test_tk_arrow():
             self.items.append(("oval", list(a), k.get("fill")))
 
     c = FakeCanvas()
-    live.draw_sleek_arrow_tk(c, QUAD_WARP, (0, 0), "e2e4", (60, 190, 60))
-    assert len(c.items) > 10 and c.items[0][0] == "poly"
-    assert any(it[0] == "oval" for it in c.items)
-    fills = [it[2] for it in c.items if it[2]]
-    assert len(set(fills)) > 3, "the Tk arrow is not a gradient"
+    live.draw_sleek_arrow_tk(c, QUAD_WARP, (0, 0), "e2e4", (47, 125, 246))
+    assert [it[0] for it in c.items] == ["poly", "oval", "poly"], c.items   # shaft, cap, head
+    fills = {it[2] for it in c.items}
+    assert fills == {"#2f7df6"}, fills                                     # ARROW_HEX[0]
     c2 = FakeCanvas()
-    live.draw_sleek_arrow_tk(c2, QUAD_WARP, (0, 0), "g1f3", (60, 190, 60))
-    assert len(c2.items) > 10
-    # the L arrow is drawn through the corner square g3, not across the diagonal
+    live.draw_sleek_arrow_tk(c2, QUAD_WARP, (0, 0), "g1f3", (47, 125, 246))
+    assert [it[0] for it in c2.items] == ["poly", "poly", "oval", "poly"], c2.items
     pts = [v for it in c2.items if it[0] == "poly" for v in it[1]]
     xs, ys = pts[0::2], pts[1::2]
-    assert min(ys) < 600 and max(xs) > 600
-    print(f"   {len(c.items)} items straight, {len(c2.items)} items knight, {len(set(fills))} colours")
+    assert min(ys) < 560 and max(xs) > 600                    # through the corner square g3
+    assert max(ys) < 760 and min(xs) > 540                    # from g1 to f3 only
+    print(f"   straight: {len(c.items)} items; knight: {len(c2.items)} items; colour {fills}")
 
 
 def test_live_human_arrows():
@@ -222,8 +227,8 @@ def test_live_human_arrows():
 
 if __name__ == "__main__":
     test_knight_l_geometry()
-    test_shape_taper_and_head()
-    test_glow_look()
+    test_reference_solid_shape()
+    test_flat_blue_look()
     test_reader_roundtrip()
     test_tk_arrow()
     test_live_human_arrows()

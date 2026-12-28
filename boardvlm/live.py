@@ -38,44 +38,48 @@ except ImportError:  # pragma: no cover
 
 WARP = cv_board.BOARD  # 800
 
-# How big the move arrows are relative to the square (1.0 = the v2.x look).
-# v3.3: 0.70 -- the user asked for 70% arrows (same shape, 30% slimmer everywhere).
-ARROW_SCALE = 0.70
+# How big the move arrows are relative to the reference look of arrow_style.py.
+# v3.7: 1.0 -- the arrows are drawn exactly like the reference (solid blue, see arrow_style).
+ARROW_SCALE = 1.0
 
 # an arrow must stay on the board this long before the move is rated (it is still growing
 # while the player drags the mouse)
 ARROW_CONFIRM_S = 0.12
 
 # Eval bar geometry: bar width and the gap to the board (fractions of a square).
-# v3.3: very thin, like the RoChess analysis bar (~6 px at an 800 px board).
-EVAL_BAR_WIDTH_FRAC = 0.06
-EVAL_BAR_GAP_FRAC = 0.03
-EVAL_BAR_MIN_PX = 3.0
-EVAL_BAR_MAX_PX = 10.0
-# white share of the bar: 50% at 0.00, ~62% at +1.00, ~86% at +5.00, full at mate
-EVAL_BAR_TANH = 450.0
+# v3.7: 3x wider than the thin v3.3 bar (0.18 squares = ~18 px at an 800 px board) and the
+# evaluation number is written inside the bar, on the side that leads.
+EVAL_BAR_WIDTH_FRAC = 0.18
+EVAL_BAR_GAP_FRAC = 0.08
+EVAL_BAR_MIN_PX = 9.0
+EVAL_BAR_MAX_PX = 30.0
+# white share = 1 / (1 + exp(-K * cp)): the Lichess curve -- 50% at 0.00, 59% at +1.00,
+# 75% at +3.00, 86% at +5.00, 98% at +10.00; mate is 100% / 0%
+EVAL_BAR_K = 0.00368208
+# a new score of the SAME position is eased in (the deepening search used to make the bar
+# jump on every depth); a move to another position jumps at once
+EVAL_BAR_SMOOTH = 0.45
 
-# BGR for OpenCV, hex for Tk
-ARROW_BGR = [(60, 190, 60), (240, 140, 40), (160, 160, 160)]
-ARROW_HEX = ["#3cbe3c", "#f08c28", "#a0a0a0"]
-# the same, but for the OPPONENT's move: blue tones, so it is visible at once that the arrow is
-# not "your" move (Stockfish always answers for the side to move)
-ARROW_BGR_OPP = [(200, 150, 60), (170, 135, 90), (140, 140, 140)]
-ARROW_HEX_OPP = ["#3c96c8", "#5a87aa", "#8c8c8c"]
+# BGR for OpenCV, hex for Tk: v3.7 blue arrows (the reference shape, our colour)
+ARROW_BGR = [(246, 125, 47), (247, 147, 77), (140, 140, 140)]
+ARROW_HEX = ["#2f7df6", "#4d93f7", "#8c8c8c"]
+# the same, but for the OPPONENT's move: a lighter cyan-blue, so it is visible at once that
+# the arrow is not "your" move (Stockfish always answers for the side to move)
+ARROW_BGR_OPP = [(221, 166, 70), (196, 164, 102), (140, 140, 140)]
+ARROW_HEX_OPP = ["#46a6dd", "#66a4c4", "#8c8c8c"]
 
-# Colour scale for square outlines: the best move is green, then the colour drifts towards
-# yellow / orange / red as the evaluation drops (in centipawns) compared to the best line.
+# Colour scale of the candidate arrows: the best move is the vivid blue, a worse move fades
+# out towards grey as the evaluation drops (in centipawns) compared to the best line.
 # (delta_cp, (R, G, B))
 GRADE_SCALE = [
-    (0.0, (0x3c, 0xbe, 0x3c)),     # best move - pleasant green
-    (25.0, (0x8f, 0xd1, 0x3c)),    # ~equal, a bit yellowish
-    (60.0, (0xe8, 0xc8, 0x1e)),    # yellow
-    (120.0, (0xf0, 0x8c, 0x28)),   # orange
-    (250.0, (0xe0, 0x3a, 0x3a)),   # red: the move loses a lot
+    (0.0, (0x2f, 0x7d, 0xf6)),     # best move - vivid blue
+    (40.0, (0x4d, 0x93, 0xf7)),    # a bit lighter blue
+    (120.0, (0x7f, 0x9c, 0xc9)),   # washed out
+    (250.0, (0x8c, 0x8c, 0x8c)),   # grey: the move loses a lot
 ]
-GRADE_SCALE_OPP = [                # the opponent's move: blue tones
-    (0.0, (0x3c, 0x96, 0xc8)),
-    (60.0, (0x5a, 0x87, 0xaa)),
+GRADE_SCALE_OPP = [                # the opponent's move: lighter, colder blue
+    (0.0, (0x46, 0xa6, 0xdd)),
+    (60.0, (0x66, 0xa4, 0xc4)),
     (200.0, (0x8c, 0x8c, 0x8c)),
 ]
 
@@ -251,7 +255,7 @@ def draw_move_boxes(frame_bgr: np.ndarray, quad_region, boxes, origin=(0, 0),
 
     `boxes` items: (uci, bgr_colour, rank) or dicts with "uci" / "bgr" / "rank".
     The destination square gets a thicker outline than the piece's square, so a glance is
-    enough: "this piece goes there". Best move is green, worse moves drift to red.
+    enough: "this piece goes there". Best move is the vivid blue, worse moves fade to grey.
     """
     out = frame_bgr.copy()
     quad = np.asarray(quad_region, dtype=np.float32) + np.array(origin, dtype=np.float32)
@@ -370,13 +374,13 @@ def arrow_colours(rgb, t: float) -> tuple[int, int, int]:
 
 
 def draw_sleek_arrow(frame_bgr: np.ndarray, quad_region, uci: str, rgb,
-                     origin=(0, 0), flipped: bool = False, alpha: float = 0.94,
+                     origin=(0, 0), flipped: bool = False, alpha: float = arrow_style.ARROW_ALPHA,
                      anchors=None, scale: float | None = None) -> np.ndarray:
-    """v3.5: glowing gradient arrow (straight, or L-shaped for a knight move).
+    """v3.7: solid flat blue arrow (straight, or L-shaped for a knight move).
 
-    The look is the reference "L-SHAPED / STRAIGHT ARROW": tapered translucent shaft that
-    fades in from the tail, soft bloom, swept-back arrowhead. Geometry + painting live in
-    boardvlm/arrow_style.py.
+    The look is the reference "L-SHAPED / STRAIGHT ARROW": a constant-width shaft, a plain
+    triangular head, a round tail cap and a sharp 90-degree corner for a knight move.
+    Geometry + painting live in boardvlm/arrow_style.py.
     """
     k = ARROW_SCALE if scale is None else max(0.2, float(scale))
     return arrow_style.draw_glow_arrow(frame_bgr, quad_region, uci, rgb, origin=origin,
@@ -385,7 +389,7 @@ def draw_sleek_arrow(frame_bgr: np.ndarray, quad_region, uci: str, rgb,
 
 def draw_sleek_arrow_tk(canvas, quad, origin, uci: str, rgb, flipped: bool = False,
                         anchors=None, scale: float | None = None, tags=None) -> None:
-    """The same arrow on a Tk canvas: gradient slices along the path + bright head."""
+    """The same flat arrow on a Tk canvas: shaft polygons + tail oval + head triangle."""
     k = ARROW_SCALE if scale is None else max(0.2, float(scale))
     arrow_style.draw_glow_arrow_tk(canvas, quad, origin, uci, rgb, flipped=flipped,
                                    anchors=anchors, scale=k, tags=tags)
@@ -454,6 +458,24 @@ def board_problems(board: chess.Board | None) -> list[str]:
 
 
 # ------------------------------------------------------------------ eval bar
+def bar_label_anchor(rect, share: float, flipped: bool) -> tuple[float, str]:
+    """(y centre, text colour) of the evaluation number inside the bar (v3.7).
+
+    The number sits in the part of the bar that belongs to the side that leads: in the white
+    part when white is better, in the black part when black is better. `flipped` = the board
+    is rotated (white at the top of the bar).
+    """
+    x0, y0, x1, y1 = rect
+    h = float(y1 - y0)
+    share = float(min(1.0, max(0.0, share)))
+    white = share >= 0.5
+    if white:
+        cy = (y0 + share * h / 2.0) if flipped else (y1 - share * h / 2.0)
+    else:
+        cy = (y1 - (1.0 - share) * h / 2.0) if flipped else (y0 + (1.0 - share) * h / 2.0)
+    return cy, ("#111111" if white else "#ffffff")
+
+
 def eval_share(info: dict | None, white_to_move: bool) -> tuple[float, str] | None:
     """(share of white 0..1, label) from a Stockfish info line: 0.5 = equal, 1.0 = white mates."""
     if not info or "score" not in info:
@@ -462,7 +484,8 @@ def eval_share(info: dict | None, white_to_move: bool) -> tuple[float, str] | No
     if kind == "mate":
         share = 1.0 if val > 0 else 0.0
     else:
-        share = 0.5 + 0.5 * math.tanh(val / EVAL_BAR_TANH)
+        cp = max(-8000.0, min(8000.0, float(val)))
+        share = 1.0 / (1.0 + math.exp(-EVAL_BAR_K * cp))
     return float(min(1.0, max(0.0, share))), format_score(kind, val)
 
 
@@ -541,6 +564,29 @@ def eval_bar_place(frame: np.ndarray | None, quad_screen, origin=(0, 0),
 # ------------------------------------------------------------------ game state
 _START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 
+# home squares of the kings and rooks -> the castling right they allow
+_HOME_CASTLING = ((chess.E1, chess.H1, chess.A1, "K", "Q"),
+                  (chess.E8, chess.H8, chess.A8, "k", "q"))
+
+
+def infer_castling_rights(board: chess.Board) -> str:
+    """Castling rights the position allows: king and rook still on their home squares.
+
+    A screenshot never shows the rights, but the placement usually tells them. Only a real
+    king and a real rook of the same colour give a right, so a bare-king position (and any
+    position after the king or the rook moved) gets none.
+    """
+    out = ""
+    for king_sq, k_sq, q_sq, kc, qc in _HOME_CASTLING:
+        kp = board.piece_at(king_sq)
+        if kp is None or kp.piece_type != chess.KING:
+            continue
+        for rook_sq, ch in ((k_sq, kc), (q_sq, qc)):
+            rp = board.piece_at(rook_sq)
+            if rp is not None and rp.piece_type == chess.ROOK and rp.color == kp.color:
+                out += ch
+    return out or "-"
+
 
 class BoardTracker:
     """Keeps the game between frames so the side to move is known without reading it from the image.
@@ -557,10 +603,19 @@ class BoardTracker:
         self.last_move_san: str | None = None
 
     def _apply_rights(self, b: chess.Board) -> chess.Board:
-        if self.castling in ("", "-"):
+        """Castling rights of a board read from the screen (v3.7: guessed from the placement).
+
+        `--castling` wins when it is given explicitly; the default "-" now means "guess":
+        king and rook on their home squares -> the right is granted. Without it the tracked
+        game never had castling rights, so Stockfish could not suggest O-O / O-O-O and the
+        king's two-square arrow never appeared. python-chess drops a right by itself as soon
+        as the king or the rook moves (or the rook is captured), so the guess stays correct.
+        """
+        rights = infer_castling_rights(b) if self.castling in ("", "-") else self.castling
+        if rights in ("", "-"):
             return b
         try:
-            cand = chess.Board(f"{b.board_fen()} {'w' if b.turn else 'b'} {self.castling} {self.ep} 0 1")
+            cand = chess.Board(f"{b.board_fen()} {'w' if b.turn else 'b'} {rights} {self.ep} 0 1")
             if cand.is_valid():
                 return cand
         except ValueError:
@@ -587,7 +642,8 @@ class BoardTracker:
         hit = self._single_move(self.board, rec_board.board_fen())
         if hit is not None:
             self.board, self.last_move_san = hit
-            return self.board, f"move {self.last_move_san}"
+            tag = " (castling)" if self.last_move_san in ("O-O", "O-O-O") else ""
+            return self.board, f"move {self.last_move_san}{tag}"
 
         # v3.2: castling -- O-O / O-O-O needs the castling right, which a screenshot does not
         # show; the king's two-square move used to look like "the position jumped" (reset)
@@ -947,8 +1003,46 @@ class Cv2Overlay:
         self.closed = False
 
     @staticmethod
+    @staticmethod
+    def _draw_bar_text(img: np.ndarray, rect, share: float, text: str, flipped: bool) -> None:
+        """The evaluation number inside the bar, rotated 90 degrees (it reads bottom-to-top)."""
+        if not text:
+            return
+        x0, y0, x1, y1 = (int(v) for v in rect)
+        w, h = x1 - x0, y1 - y0
+        if w < 5 or h < 40:
+            return
+        cy, hexcol = bar_label_anchor((x0, y0, x1, y1), share, flipped)
+        scale = max(0.3, (w * 0.62) / 22.0)
+        thick = max(1, int(round(scale * 1.5)))
+        (tw, th), _base = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thick)
+        pad = 2
+        canvas = np.zeros((th + 2 * pad, tw + 2 * pad), np.uint8)
+        cv2.putText(canvas, text, (pad, th + pad - 1), cv2.FONT_HERSHEY_SIMPLEX, scale, 255,
+                    thick, cv2.LINE_AA)
+        rot = cv2.rotate(canvas, cv2.ROTATE_90_COUNTERCLOCKWISE)
+        rh, rw = rot.shape[:2]
+        if rw > w - 2:                    # too wide for the bar: shrink it to fit
+            f = (w - 2) / float(rw)
+            rot = cv2.resize(rot, (max(1, int(rw * f)), max(1, int(rh * f))),
+                             interpolation=cv2.INTER_AREA)
+            rh, rw = rot.shape[:2]
+        tx = int(round((x0 + x1) / 2.0 - rw / 2.0))
+        ty = int(round(cy - rh / 2.0))
+        tx = max(x0, min(tx, x1 - rw))
+        ty = max(y0, min(ty, y1 - rh))
+        if tx < 0 or ty < 0 or rw < 1 or rh < 1 or tx + rw > img.shape[1] or ty + rh > img.shape[0]:
+            return
+        a = rot.astype(np.float32)[..., None] / 255.0
+        rgb = hex_to_rgb(hexcol)
+        col = np.array([float(rgb[2]), float(rgb[1]), float(rgb[0])], dtype=np.float32)
+        sub = img[ty:ty + rh, tx:tx + rw].astype(np.float32)
+        img[ty:ty + rh, tx:tx + rw] = np.clip(sub * (1.0 - a) + col[None, None, :] * a,
+                                              0.0, 255.0).astype(np.uint8)
+
+    @staticmethod
     def _draw_bar(img: np.ndarray, bar: dict, origin, flipped: bool) -> None:
-        """Thin vertical evaluation bar (v3.3, like RoChess): just the white share and the dark one."""
+        """Vertical evaluation bar (v3.7: wider, with the score written inside it)."""
         rect = bar.get("rect")
         if not rect:
             return
@@ -968,6 +1062,7 @@ class Cv2Overlay:
             cv2.rectangle(img, (x0, ys), (x1 - 1, y1 - 1), (245, 245, 245), -1)
             cv2.rectangle(img, (x0, y0), (x1 - 1, ys - 1), (28, 28, 28), -1)
         cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (60, 60, 60), 1)
+        Cv2Overlay._draw_bar_text(img, (x0, y0, x1, y1), share, str(bar.get("text") or ""), flipped)
 
     def update(self, state: dict) -> None:
         frame = state.get("frame")
@@ -1107,7 +1202,7 @@ class TkOverlay:
 
     # -- drawing ---------------------------------------------------------
     def _draw_eval_bar(self, c, bar: dict, flipped: bool) -> None:
-        """Thin vertical evaluation bar (v3.3, like RoChess): white share from the white side."""
+        """Vertical evaluation bar (v3.7: wider, with the score written inside it)."""
         rect = bar.get("rect")
         if not rect:
             return
@@ -1125,6 +1220,12 @@ class TkOverlay:
             c.create_rectangle(x0, ys, x1, y1, fill="#f5f5f5", outline="")
             c.create_rectangle(x0, y0, x1, ys, fill="#1c1c1c", outline="")
         c.create_rectangle(x0, y0, x1, y1, outline="#3c3c3c")
+        text = str(bar.get("text") or "")
+        if text and w >= 5 and h >= 40:
+            cy, colour = bar_label_anchor((x0, y0, x1, y1), share, flipped)
+            size = max(7, int(round(w * 0.62)))
+            c.create_text((x0 + x1) / 2.0, cy, text=text, angle=90, fill=colour,
+                          font=("Segoe UI", -size, "bold"), tags=("bar_text",))
 
     def _draw_label(self, c, label: str, quad, origin) -> None:
         if quad is not None:
@@ -1157,7 +1258,7 @@ class TkOverlay:
         # the overlay is redrawn 30-50 times a second, most of the time nothing has changed)
         key = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
                quad is not None, round(scale, 3),
-               (round(float(bar["share"]), 3), tuple(bar["rect"])) if bar else None)
+               (round(float(bar["share"]), 3), bar.get("text"), tuple(bar["rect"])) if bar else None)
         if key == self._sig:
             return
         self._sig = key
@@ -1557,6 +1658,7 @@ class LiveSession:
         else:
             self.eval_bar_mode = "left" if eval_bar else "off"
         self._bar_last: dict | None = None       # last known bar (sticky while the engine thinks)
+        self._bar_ema: dict | None = None        # v3.7: eased share within one position
         self._pos_warp = None            # the current position WITHOUT the player's arrows
         self._pos_hl = None              # its last-move tint squares (computed once per position)
         self._arrow_cand = None          # (ucis, time) of drawn arrows still being drawn
@@ -2041,6 +2143,7 @@ class LiveSession:
             share = 0.0 if self.board.turn else 1.0     # board.turn = the mated side
             self._bar_last = {"share": share, "text": "mate",
                               "at": time.time()}
+            self._bar_ema = None
             placement = self._bar_placement()
             if placement is None:
                 return None
@@ -2052,7 +2155,20 @@ class LiveSession:
         if sh is not None:
             # remember the value: while Stockfish thinks about the NEXT move the bar keeps
             # showing it instead of blinking away and back on every move
-            self._bar_last = {"share": round(float(sh[0]), 4), "text": sh[1], "at": time.time()}
+            share, label = float(sh[0]), sh[1]
+            fen = self.board.fen() if self.board is not None else None
+            ema = self._bar_ema
+            if ema is not None and ema.get("fen") == fen and 0.0 < share < 1.0:
+                prev = float(ema["share"])
+                if abs(share - float(ema.get("raw", -1.0))) < 1e-9:
+                    share = prev              # the same engine line again: nothing moves
+                else:
+                    # v3.7: a new score of the SAME position (the search went one depth
+                    # deeper) is eased in, so the bar stops jumping between +0.2 and -0.2
+                    share = prev + (share - prev) * EVAL_BAR_SMOOTH
+            self._bar_ema = {"fen": fen, "share": share, "raw": float(sh[0])}
+            sh = (share, label)              # the bar shows the eased share, the text the score
+            self._bar_last = {"share": round(share, 4), "text": label, "at": time.time()}
         elif self._bar_last is not None and (time.time() - self._bar_last.get("at", 0.0)) <= EVAL_BAR_STICKY_S:
             sh = (self._bar_last["share"], self._bar_last["text"])
         if sh is None:
@@ -2372,8 +2488,11 @@ class LiveSession:
                             # the site highlights the squares of the LAST move: if the detected
                             # move is not those squares, a frame was missed (two moves happened
                             # between polls) -> let the full reader restore the move from the
-                            # highlight instead of guessing a wrong (stale) position
-                            if not _move_cells(self.tracker.board, mv, self.flipped) <= hl_cur:
+                            # highlight instead of guessing a wrong (stale) position.
+                            # v3.7: castling moves 4 squares (king e1->g1, rook h1->f1) while
+                            # the site tints only the king's two squares - that is a match too
+                            cells = _move_cells(self.tracker.board, mv, self.flipped)
+                            if not (cells <= hl_cur or hl_cur <= cells):
                                 mv = None
                         if mv is None:
                             mv = self._detect_with_other_side(warp, noise, hl_cur)
