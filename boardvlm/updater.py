@@ -381,6 +381,9 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME) -> str:
         'move "%NEW%" "%INSTALL%" >nul 2>nul',
         "if errorlevel 1 goto restore",
         'if not exist "%INSTALL%\\%EXE%" goto restore',
+        # keep the Inno Setup uninstaller: the swap replaces the whole install dir
+        'if exist "%OLD%\\unins000.exe" copy /y "%OLD%\\unins000.exe" "%INSTALL%\\unins000.exe" >nul 2>nul',
+        'if exist "%OLD%\\unins000.dat" copy /y "%OLD%\\unins000.dat" "%INSTALL%\\unins000.dat" >nul 2>nul',
         'if "%RESTART%"=="1" start "" "%INSTALL%\\%EXE%"',
         'rmdir /s /q "%OLD%" >nul 2>nul',
         'rmdir /s /q "%~dp0" >nul 2>nul',

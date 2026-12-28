@@ -319,6 +319,9 @@ def test_bat_text_quoting():
     assert bat.count('move "%NEW%" "%INSTALL%"') == 1
     assert "ping -n 2 127.0.0.1" in bat
     assert "@echo off" in bat.splitlines()[0]
+    # the Inno Setup uninstaller survives an auto-update
+    assert 'if exist "%OLD%\\unins000.exe" copy /y' in bat
+    assert 'if exist "%OLD%\\unins000.dat" copy /y' in bat
     print("   bat text ok")
 
 
