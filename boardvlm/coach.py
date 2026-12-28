@@ -30,7 +30,9 @@ def threat_map(board: chess.Board | None, my_color=None, limit: int = 6) -> dict
 
     my_color: chess.WHITE / chess.BLACK (default: the side to move).
     Returns a dict:
-      squares  - sorted list of squares attacked by the opponent's pieces
+      squares  - sorted list of EMPTY or OUR squares attacked by the opponent (the squares
+                 where the opponent's own pieces stand are only defended, not threatened -
+                 tinting them red just fills half the board with red)
       hanging  - [{square, piece, value, attackers: [sq], defended: bool}] for our pieces
                  that are attacked and either undefended or attacked by a cheaper piece;
                  the most valuable first
@@ -49,12 +51,18 @@ def threat_map(board: chess.Board | None, my_color=None, limit: int = 6) -> dict
         pc = board.piece_at(sq)
         if pc is not None and pc.color == opp:
             attacked.update(board.attacks(sq))
+    # v3.10: a square occupied by the opponent's own piece is not threatened - it is defended.
+    # Tinting those squares made the map a red carpet (14 of 28 squares in the Italian game).
+    attacked = {s for s in attacked
+                if not (board.piece_at(s) is not None and board.piece_at(s).color == opp)}
 
     hanging: list[dict] = []
     for sq in chess.SQUARES:
         pc = board.piece_at(sq)
         if pc is None or pc.color != my_color or sq not in attacked:
             continue
+        if pc.piece_type == chess.KING:
+            continue                  # v3.10: the king in check is reported as "Шах!", not "под боем"
         attackers = sorted(board.attackers(opp, sq))
         defenders = sorted(board.attackers(my_color, sq))
         value = _piece_value(pc)
@@ -89,11 +97,13 @@ def threat_map(board: chess.Board | None, my_color=None, limit: int = 6) -> dict
 
 
 def coach_lines(board: chess.Board | None, info: dict | None = None,
-                my_color=None, limit: int = 4) -> list[str]:
+                my_color=None, limit: int = 4, opp_turn: bool = False) -> list[str]:
     """Short lines for the on-screen coach panel.
 
     info: the best Stockfish line (`{"pv": [...], "score_kind": "cp", "score": 20, "depth": 14}`).
     my_color: the user's colour (default: the side to move).
+    opp_turn: True when it is the opponent's move (v3.10: the panel then says
+              "Лучший ход соперника", so the user does not take the blue arrow for his own).
     """
     if board is None:
         return []
@@ -113,8 +123,9 @@ def coach_lines(board: chess.Board | None, info: dict | None = None,
         kind, val = score_to_white(info, "w" if board.turn else "b")
         ev = format_score(kind, val)
         tag = think._t("чел.", "human") if info.get("human") else f"d{info.get('depth', '?')}"
-        lines.append(think._t(f"Лучший ход: {best}   ({ev}, {tag})",
-                              f"Best move: {best}   ({ev}, {tag})"))
+        who = (think._t("Лучший ход соперника", "Opponent's best move") if opp_turn
+               else think._t("Лучший ход", "Best move"))
+        lines.append(f"{who}: {best}   ({ev}, {tag})")
         var = think.variation_ru(board, pv, limit=5)
         if var:
             lines.append(think._t("Вариант: ", "Line: ") + var)

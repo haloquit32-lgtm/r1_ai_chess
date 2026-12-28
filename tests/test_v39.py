@@ -108,7 +108,8 @@ def test_coach_lines():
     b2 = chess.Board("4k3/8/8/8/8/8/4r3/4K3 w - - 0 1")
     l2 = coach.coach_lines(b2, None, my_color=chess.WHITE)
     assert l2 and "Шах" in l2[0], l2
-    assert any("король e1" in x for x in l2), l2
+    # v3.10: the king in check is reported once ("Шах!"), not twice as "под боем: король"
+    assert not any("король" in x for x in l2), l2
 
     # nothing hangs and there is no info -> nothing to say about threats
     b3 = chess.Board("4k3/8/8/8/8/8/8/4K3 w - - 0 1")
@@ -212,7 +213,16 @@ def test_tk_overlay_draws():
     texts = [t for k, t in ov.canvas.items if k == "text"]
     assert "text" in kinds and any("ТРЕНЕР" in t for t in texts), texts
     assert any("Лучший ход: exd5" in t for t in texts), texts
-    assert any("Под боем" in t for t in texts), texts
+    # v3.10: with the coach panel on, the threat caption is not drawn (its "Под боем" line
+    # is in the panel); with the panel off the caption appears under the board
+    assert not any("Под боем" in t for t in texts), texts
+    ov3 = object.__new__(live.TkOverlay)
+    ov3.sw, ov3.sh = 1920, 1080
+    ov3.canvas = FakeCanvas()
+    ov3._sig = None
+    ov3.update(dict(st, coach=[]))
+    texts3 = [t for k, t in ov3.canvas.items if k == "text"]
+    assert any("Под боем" in t for t in texts3), texts3
     assert any(k == "poly" and d.get("stipple") == "gray25" for k, d in ov.canvas.items)
     assert any(k == "poly" and d.get("outline") == "#ff3c3c" for k, d in ov.canvas.items)
     # the same state again: the canvas is not redrawn

@@ -988,6 +988,33 @@ class Cv2Overlay:
             cv2.polylines(out, [np.array(pts, np.int32).reshape(-1, 1, 2)], True, (60, 60, 255), 3, cv2.LINE_AA)
         return out
 
+    @staticmethod
+    def _draw_coach(img: np.ndarray, lines) -> np.ndarray:
+        """v3.10: the coach panel in the OpenCV window.
+
+        cv2.putText knows no Cyrillic (it prints '?????'), so the text is painted with PIL
+        using the same chess font render.py picked for this system.
+        """
+        if not lines:
+            return img
+        from PIL import Image, ImageDraw
+        from .render import _font
+        out = img.copy()
+        pil = Image.fromarray(out[:, :, ::-1])
+        d = ImageDraw.Draw(pil)
+        f = _font(15)
+        head = think._t("ТРЕНЕР", "COACH")
+        texts = [head] + [str(x) for x in lines]
+        wmax = max(d.textlength(x, font=f) for x in texts)
+        x0, y0 = 10, 44
+        hline = 21
+        d.rectangle([x0, y0, x0 + wmax + 20, y0 + hline * len(texts) + 14], fill=(18, 26, 15))
+        d.rectangle([x0, y0, x0 + wmax + 20, y0 + hline * len(texts) + 14], outline=(90, 74, 42))
+        for i, line in enumerate(texts):
+            d.text((x0 + 10, y0 + 8 + i * hline), line, font=f,
+                   fill=(255, 224, 159) if i == 0 else (255, 255, 255))
+        return np.asarray(pil)[:, :, ::-1].copy()
+
     def update(self, state: dict) -> None:
         frame = state.get("frame")
         if frame is None:
@@ -995,8 +1022,18 @@ class Cv2Overlay:
         quad = state.get("quad")
         origin = state.get("origin", (0, 0))
         scale = state.get("arrow_scale", ARROW_SCALE)
+        threats = state.get("threats")
         if quad is not None:
             img = frame.copy()
+            if threats:
+                # v3.10: the threat tint goes UNDER the arrows (it used to be painted after
+                # them and the red tint dimmed the best-move arrow), plus the red arrows
+                # attacker -> target, as on the Tk overlay
+                img = self._draw_threats(img, threats, quad, bool(state.get("flipped")))
+                for frm, to in (threats.get("arrows") or [])[:6]:
+                    uci = chess.square_name(int(frm)) + chess.square_name(int(to))
+                    img = draw_sleek_arrow(img, quad, uci, (255, 70, 70),
+                                           flipped=bool(state.get("flipped")), scale=0.55)
             boxes = state.get("boxes") or []
             anchors = state.get("anchors") or {}
             for box in reversed(boxes):                            # best move drawn on top
@@ -1011,9 +1048,6 @@ class Cv2Overlay:
                                   flipped=bool(state.get("flipped")), scale=scale)
         else:
             img = frame.copy()
-        threats = state.get("threats")
-        if threats and quad is not None:
-            img = self._draw_threats(img, threats, quad, bool(state.get("flipped")))
         bar = state.get("eval_bar")
         if bar and quad is not None:
             self._draw_bar(img, bar, origin, bool(state.get("flipped")))
@@ -1021,6 +1055,9 @@ class Cv2Overlay:
         if label:
             cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+        coach = state.get("coach") or []
+        if coach:
+            img = self._draw_coach(img, coach)
         h, w = img.shape[:2]
         if w > self.max_width:
             img = cv2.resize(img, (self.max_width, int(h * self.max_width / w)))
@@ -1165,9 +1202,14 @@ class TkOverlay:
                                       fill="#111111", outline="")
             c.tag_lower(rect, text_id)
 
-    def _draw_threats(self, c, threats: dict, quad, origin, flipped: bool) -> None:
+    def _draw_threats(self, c, threats: dict, quad, origin, flipped: bool,
+                      caption: bool = True) -> None:
         """v3.9: threat map -- red tint on the squares the opponent attacks, a bright frame
-        around the pieces in danger, and a red arrow from the attacker to the target."""
+        around the pieces in danger, and a red arrow from the attacker to the target.
+
+        v3.10: `caption` is False when the coach panel is on (its "Под боем" line is the same
+        text; two boxes with the same words on a small screen just sat one on top of the other).
+        """
         for sq in threats.get("squares") or []:
             pts = square_corners_screen(int(sq), quad, origin=origin, flipped=flipped, inset=0.08)
             c.create_polygon(*[float(v) for p in pts for v in p], fill="#c83232",
@@ -1179,36 +1221,70 @@ class TkOverlay:
         for frm, to in (threats.get("arrows") or [])[:6]:
             uci = chess.square_name(int(frm)) + chess.square_name(int(to))
             draw_sleek_arrow_tk(c, quad, origin, uci, (255, 70, 70), flipped, scale=0.55)
-        text = "  ".join(threats.get("text") or [])
+        text = "  ".join(threats.get("text") or []) if caption else ""
         if text:
-            tx = int(quad[1][0] + origin[0]) + 12
-            ty = int(quad[1][1] + origin[1]) + 12
+            # v3.10: the caption used to be drawn at the board's top-right corner -- exactly
+            # where the coach panel is (they overlapped), and at the right screen edge it was
+            # cut off. Now: under the board, left-aligned, and pulled back onto the screen.
+            text = think._t("Карта угроз: ", "Threat map: ") + text
+            tx = int(quad[3][0] + origin[0]) + 12
+            ty = int(quad[3][1] + origin[1]) + 12
             tid = c.create_text(tx, ty, text=text, anchor="nw", fill="#ffffff",
                                 font=("Segoe UI", 11, "bold"))
             bbox = c.bbox(tid)
             if bbox:
+                dx = int((self.sw or 0) - 4 - (bbox[2] + 8)) if (self.sw and bbox[2] + 8 > self.sw) else 0
+                dy = int((self.sh or 0) - 4 - (bbox[3] + 4)) if (self.sh and bbox[3] + 4 > self.sh) else 0
+                if dx or dy:
+                    c.move(tid, min(0, dx), min(0, dy))
+                    bbox = c.bbox(tid)
                 rect = c.create_rectangle(bbox[0] - 6, bbox[1] - 3, bbox[2] + 6, bbox[3] + 3,
                                           fill="#7a1414", outline="#ff3c3c")
                 c.tag_lower(rect, tid)
 
     def _draw_coach(self, c, lines, quad, origin) -> None:
-        """v3.9: the coach panel -- a few lines of text next to the board."""
-        tx = int(quad[1][0] + origin[0]) + 14
-        ty = int(quad[1][1] + origin[1]) + 8
-        if tx > self.sw - 330:                 # no room on the right: put it under the board
-            tx = int(quad[3][0] + origin[0]) + 10
-            ty = int(quad[3][1] + origin[1]) + 10
+        """v3.9: the coach panel -- a few lines of text next to the board.
+
+        v3.10: the panel is placed where it fits on the screen. Candidates, in order:
+        right of the board -> under it -> above it -> left of it -> clamped inside the screen.
+        (v3.9 only tried "right" and "under", and "under" could fall off the bottom edge.)
+        """
+        sw, sh = getattr(self, "sw", 0), getattr(self, "sh", 0)
+        left = int(quad[0][0] + origin[0])
+        top = int(quad[0][1] + origin[1])
+        right = int(quad[1][0] + origin[0])
+        bottom = int(quad[3][1] + origin[1])
+        tx, ty = right + 14, top + 8
         head = c.create_text(tx, ty, text=think._t("ТРЕНЕР", "COACH"), anchor="nw",
                              fill="#9fe0ff", font=("Segoe UI", 11, "bold"))
         body = c.create_text(tx, ty + 22, text="\n".join(lines), anchor="nw", fill="#ffffff",
                              font=("Segoe UI", 11), width=300)
         b1, b2 = c.bbox(head), c.bbox(body)
         if b1 and b2:
-            rect = c.create_rectangle(min(b1[0], b2[0]) - 8, b1[1] - 6,
-                                      max(b1[2], b2[2]) + 8, b2[3] + 6,
-                                      fill="#0f1a22", outline="#2a4a5a")
-            c.tag_lower(rect, head)
-            c.tag_lower(rect, body)
+            w = max(b1[2], b2[2]) - min(b1[0], b2[0]) + 16
+            h = b2[3] - b1[1] + 12
+            chosen = (tx, ty)
+            if sw and sh:
+                cands = [(right + 14, top + 8), (left, bottom + 14),
+                         (left, top - h - 14), (left - w - 14, top + 8)]
+                chosen = None
+                for cx, cy in cands:
+                    if cx >= 0 and cy >= 0 and cx + w <= sw and cy + h <= sh:
+                        chosen = (cx, cy)
+                        break
+                if chosen is None:        # last resort: anywhere inside the screen
+                    chosen = (max(4, min(tx, sw - w - 4)), max(4, min(ty, sh - h - 4)))
+            if chosen != (tx, ty):
+                dx, dy = chosen[0] - tx, chosen[1] - ty
+                for item in (head, body):
+                    c.move(item, dx, dy)
+                b1, b2 = c.bbox(head), c.bbox(body)
+            if b1 and b2:
+                rect = c.create_rectangle(min(b1[0], b2[0]) - 8, b1[1] - 6,
+                                          max(b1[2], b2[2]) + 8, b2[3] + 6,
+                                          fill="#0f1a22", outline="#2a4a5a")
+                c.tag_lower(rect, head)
+                c.tag_lower(rect, body)
 
     def update(self, state: dict) -> None:
         c = self.canvas
@@ -1239,7 +1315,7 @@ class TkOverlay:
         self._sig = key
         c.delete("all")
         if threats and quad is not None:
-            self._draw_threats(c, threats, quad, origin, flipped)
+            self._draw_threats(c, threats, quad, origin, flipped, caption=not coach)
         if quad is not None:
             anchors = state.get("anchors") or {}
             for box in reversed(boxes):                       # best move drawn on top
@@ -2090,7 +2166,8 @@ class LiveSession:
         """Lines of the coach panel on screen (best move, eval, main line, warnings)."""
         if not self.coach_enabled or self.board is None or not self.in_game():
             return []
-        return coach_lines(self.board, self.engine.get(1), my_color=self._my_color())
+        return coach_lines(self.board, self.engine.get(1), my_color=self._my_color(),
+                           opp_turn=self._opp_turn())
 
     def _threats(self) -> dict | None:
         """Threat map while the threat key is held (default M); None otherwise."""
