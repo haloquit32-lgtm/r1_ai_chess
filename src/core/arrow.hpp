@@ -13,7 +13,7 @@ using geom::Pt;
 using geom::Quad;
 
 constexpr float DEFAULT_SCALE = 0.70f;
-constexpr float BEND_FRAC = 0.42f;       // fillet radius of the knight L-bend, in squares
+constexpr float BEND_FRAC = 0.30f;       // fillet radius of the knight L-bend, in squares (crisp "Г")
 
 struct Color {
     uint8_t r, g, b;

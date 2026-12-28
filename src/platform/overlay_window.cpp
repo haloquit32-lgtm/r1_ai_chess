@@ -43,7 +43,7 @@ bool OverlayWindow::create(HINSTANCE inst) {
     wc.lpszClassName = kOverlayClass;
     RegisterClassExW(&wc);
     hwnd_ = CreateWindowExW(WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
-                            kOverlayClass, L"ChessVLM Overlay", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
+                            kOverlayClass, L"r1chess AI Overlay", WS_POPUP, 0, 0, 10, 10, nullptr, nullptr, inst, nullptr);
     if (!hwnd_) return false;
     ShowWindow(hwnd_, SW_HIDE);
     return true;

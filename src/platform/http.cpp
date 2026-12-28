@@ -36,7 +36,7 @@ HINTERNET open_request(const std::string& url, std::string* err, bool& secure) {
         return nullptr;
     }
     Handle session, connect, request;
-    session.h = WinHttpOpen(L"ChessVLM/4.0", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
+    session.h = WinHttpOpen(L"r1chess-AI/4.1", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, WINHTTP_NO_PROXY_NAME,
                             WINHTTP_NO_PROXY_BYPASS, 0);
     if (!session.h) {
         if (err) *err = "WinHttpOpen failed";
@@ -53,7 +53,7 @@ HINTERNET open_request(const std::string& url, std::string* err, bool& secure) {
         if (err) *err = "WinHttpOpenRequest failed";
         return nullptr;
     }
-    WinHttpAddRequestHeaders(request.h, L"User-Agent: ChessVLM-Updater\r\nAccept: application/json, */*\r\n",
+    WinHttpAddRequestHeaders(request.h, L"User-Agent: r1chess-AI-Updater\r\nAccept: application/json, */*\r\n",
                              (ULONG)-1L, WINHTTP_ADDREQ_FLAG_ADD);
     if (!WinHttpSendRequest(request.h, WINHTTP_NO_ADDITIONAL_HEADERS, 0, WINHTTP_NO_REQUEST_DATA, 0, 0, 0) ||
         !WinHttpReceiveResponse(request.h, nullptr)) {

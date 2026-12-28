@@ -63,6 +63,7 @@ Settings load(const std::string& path) {
         } else if (section == "display") {
             if (k == "arrows") s.show_arrows = v != "0";
             else if (k == "bar") s.show_bar = v != "0";
+            else if (k == "gamecheck") s.game_check = v != "0";
         }
     }
     s.engine.threads = std::max(1, std::min(64, s.engine.threads));
@@ -77,7 +78,7 @@ Settings load(const std::string& path) {
 bool save(const std::string& path, const Settings& s) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
-    f << "; ChessVLM settings (NURSULTAN CLIENT)\n[engine]\n";
+    f << "; r1chess AI settings\n[engine]\n";
     f << "path=" << s.engine.path << "\n";
     f << "threads=" << s.engine.threads << "\n";
     f << "hash=" << s.engine.hash_mb << "\n";
@@ -93,7 +94,7 @@ bool save(const std::string& path, const Settings& s) {
     f << "reanalyze=" << s.hotkeys.reanalyze << "\n";
     f << "quit=" << s.hotkeys.quit_app << "\n";
     f << "[board]\nbbox=" << s.bbox[0] << "," << s.bbox[1] << "," << s.bbox[2] << "," << s.bbox[3] << "\n";
-    f << "[display]\narrows=" << (s.show_arrows ? 1 : 0) << "\nbar=" << (s.show_bar ? 1 : 0) << "\n";
+    f << "[display]\narrows=" << (s.show_arrows ? 1 : 0) << "\nbar=" << (s.show_bar ? 1 : 0) << "\ngamecheck=" << (s.game_check ? 1 : 0) << "\n";
     return (bool)f;
 }
 

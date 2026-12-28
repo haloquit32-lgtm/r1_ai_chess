@@ -8,11 +8,11 @@
 
 namespace app {
 
-inline constexpr const char* kAppVersion = "4.0";
-inline constexpr const char* kAppName = "ChessVLM";
-inline constexpr const char* kLauncherName = "NURSULTAN CLIENT";
+inline constexpr const char* kAppVersion = "4.1";
+inline constexpr const char* kAppName = "r1chess AI";
+inline constexpr const char* kLauncherName = "r1chess AI";
 inline constexpr const char* kRepo = "haloquit32-lgtm/r1_ai_chess";
-inline constexpr const char* kUserAgent = "ChessVLM-Updater";
+inline constexpr const char* kUserAgent = "r1chess-AI-Updater";
 
 // "v3.10" / "3.10" -> {3, 10}; false if not a version.
 bool parse_version(const std::string& text, std::vector<int>& out);

@@ -1,6 +1,7 @@
-// launcher.cpp — NURSULTAN CLIENT: the ChessVLM launcher (Win32 GDI, dark theme).
-// Pages: HOME (launch/stop + overlay switches), ENGINE (engine binds), HOTKEYS, UPDATES
-// (auto-update: check GitHub release, download the installer, verify SHA-256, run it).
+// launcher.cpp — r1chess AI launcher: Win32 + GDI+, dark blue custom-drawn UI.
+// Pages: HOME (artwork + version + LAUNCH/STOP + spinner), SETTINGS (switches: arrows,
+// eval bar, game check — no engine binds), HOTKEYS, UPDATES (GitHub release, SHA-256,
+// silent install). Custom title bar: drag to move, minimize, close, exit icon bottom-left.
 #ifndef WIN32_LEAN_AND_MEAN
 #define WIN32_LEAN_AND_MEAN
 #endif
@@ -11,9 +12,12 @@
 #include <commdlg.h>
 #include <commctrl.h>
 #include <windowsx.h>
+#include <objidl.h>
+#include <gdiplus.h>
 
 #include <atomic>
 #include <cctype>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <map>
@@ -31,34 +35,43 @@
 namespace {
 
 using std::wstring;
+using Gdiplus::Color;
+using Gdiplus::Graphics;
+using Gdiplus::GraphicsPath;
+using Gdiplus::RectF;
+using Gdiplus::SolidBrush;
+using Gdiplus::Pen;
+using Gdiplus::PointF;
 
-const COLORREF kBg = RGB(10, 13, 18);
-const COLORREF kSide = RGB(7, 10, 14);
-const COLORREF kPanel = RGB(17, 22, 30);
-const COLORREF kPanel2 = RGB(22, 28, 38);
-const COLORREF kEdge = RGB(34, 43, 56);
-const COLORREF kAccent = RGB(34, 211, 238);
-const COLORREF kAccent2 = RGB(37, 99, 235);
-const COLORREF kText = RGB(229, 235, 243);
-const COLORREF kDim = RGB(110, 122, 138);
-const COLORREF kGood = RGB(52, 211, 153);
+// ---------------------------------------------------------------- palette (dark blue)
+constexpr int kWinW = 940, kWinH = 620;
+constexpr int kTitleH = 44;
+constexpr int kSideW = 72;
+const COLORREF kBg = RGB(10, 14, 24);
+const COLORREF kSide = RGB(8, 11, 20);
+const COLORREF kPanel = RGB(17, 23, 39);
+const COLORREF kPanel2 = RGB(24, 32, 53);
+const COLORREF kEdge = RGB(35, 46, 72);
+const COLORREF kAccent = RGB(92, 143, 255);
+const COLORREF kAccentSoft = RGB(40, 62, 112);
+const COLORREF kText = RGB(231, 237, 250);
+const COLORREF kDim = RGB(120, 136, 164);
+const COLORREF kGood = RGB(74, 222, 128);
 const COLORREF kBad = RGB(248, 113, 113);
 
-enum Page { P_HOME, P_ENGINE, P_HOTKEYS, P_UPDATES };
+enum Page { P_HOME = 0, P_TOGGLES = 1, P_HOTKEYS = 2, P_UPDATES = 3 };
 enum Id {
     ID_NONE = 0,
-    ID_TAB_HOME = 100, ID_TAB_ENGINE, ID_TAB_HOTKEYS, ID_TAB_UPDATES,
-    ID_LAUNCH = 200, ID_STOP, ID_TOGGLE_ARROWS, ID_TOGGLE_BAR, ID_SELECT_BOARD,
-    ID_ENG_PATH = 300, ID_ENG_BROWSE, ID_ENG_THREADS, ID_ENG_HASH, ID_ENG_MULTIPV,
-    ID_ENG_DEPTH, ID_ENG_MOVETIME, ID_ENG_SKILL,
+    ID_TAB_HOME = 100, ID_TAB_TOGGLES, ID_TAB_HOTKEYS, ID_TAB_UPDATES,
+    ID_MIN = 120, ID_CLOSE, ID_EXIT,
+    ID_LAUNCH = 200, ID_STOP,
+    ID_TOGGLE_ARROWS = 210, ID_TOGGLE_BAR, ID_TOGGLE_GAME,
     ID_HK_OVERLAY = 400, ID_HK_ARROWS, ID_HK_BAR, ID_HK_SELECT, ID_HK_REANALYZE, ID_HK_QUIT,
     ID_CHECK = 500, ID_INSTALL, ID_AUTOCHECK,
 };
 const UINT WM_UPD = WM_APP + 1;
 const UINT WM_PROG = WM_APP + 2;
 const UINT WM_INSTALL_DONE = WM_APP + 3;
-const UINT WM_LAUNCH_EXIT = WM_APP + 4;
-const int kSidebar = 236;
 
 struct State {
     HWND hwnd = nullptr;
@@ -68,11 +81,15 @@ struct State {
     Page page = P_HOME;
     cfg::Settings cfg;
     std::map<int, RECT> hit;
+    int hover = 0;
 
-    HFONT f_small = nullptr, f_norm = nullptr, f_bold = nullptr, f_title = nullptr, f_logo = nullptr, f_sub = nullptr;
+    HFONT f_edit = nullptr;
 
     HANDLE proc = nullptr;
     bool running = false;
+    float spin = 0.0f;
+    wstring status_line = L"Ready";
+    wstring footer_msg;           // transient message at the bottom ("" -> repo url)
 
     // updater
     std::mutex mu;
@@ -81,362 +98,527 @@ struct State {
     bool update_found = false;
     bool installing = false;
     std::string upd_status;
-    int progress = -1;           // 0..1000, -1 = none
+    int progress = -1;            // 0..1000, -1 = none
     bool auto_check = true;
     bool checked_once = false;
-    wstring footer = L"Ready";
-} g;
+} S;
 
-// --------------------------------------------------------------------------- GDI helpers
-HFONT make_font(int px, bool bold, const wchar_t* face = L"Segoe UI") {
-    return CreateFontW(-px, 0, 0, 0, bold ? FW_SEMIBOLD : FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0,
-                       CLEARTYPE_QUALITY, 0, face);
-}
+std::string kAppVersion_();
 
-void text(HDC dc, int x, int y, int w, int h, const wstring& s, HFONT f, COLORREF col, UINT fmt) {
-    HGDIOBJ o = SelectObject(dc, f);
-    SetTextColor(dc, col);
-    SetBkMode(dc, TRANSPARENT);
-    RECT r{x, y, x + w, y + h};
-    DrawTextW(dc, s.c_str(), -1, &r, fmt);
-    SelectObject(dc, o);
-}
-
-void fill(HDC dc, RECT r, COLORREF c) {
-    HBRUSH b = CreateSolidBrush(c);
-    FillRect(dc, &r, b);
-    DeleteObject(b);
-}
-
-void round_rect(HDC dc, RECT r, int rad, COLORREF fillc, COLORREF edgec, int edge_w = 1) {
-    HBRUSH b = CreateSolidBrush(fillc);
-    HPEN p = CreatePen(PS_SOLID, edge_w, edgec);
-    HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
-    RoundRect(dc, r.left, r.top, r.right, r.bottom, rad, rad);
-    SelectObject(dc, ob);
-    SelectObject(dc, op);
-    DeleteObject(b);
-    DeleteObject(p);
-}
-
-void outline_rect(HDC dc, RECT r, COLORREF c, int w = 1) {
-    HPEN p = CreatePen(PS_SOLID, w, c);
-    HGDIOBJ op = SelectObject(dc, p), ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
-    Rectangle(dc, r.left, r.top, r.right, r.bottom);
-    SelectObject(dc, op);
-    SelectObject(dc, ob);
-    DeleteObject(p);
-}
-
-std::string kAppVersion_() { return app::kAppVersion; }
+Color col(COLORREF c, BYTE a = 255) { return Color(a, GetRValue(c), GetGValue(c), GetBValue(c)); }
 wstring ws(const std::string& s) { return win::widen(s); }
-wstring ws(const char* s) { return win::widen(std::string(s)); }
 
-// --------------------------------------------------------------------------- drawing
-bool button(HDC dc, RECT r, const wstring& label, bool primary, bool enabled, int id, HFONT f = nullptr) {
-    if (!f) f = g.f_bold;
-    if (primary) {
-        round_rect(dc, r, 10, enabled ? kAccent : RGB(30, 60, 68), enabled ? kAccent : kEdge);
-        text(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, label, f, RGB(6, 16, 22),
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+// ---------------------------------------------------------------- GDI+ helpers
+void add_round(GraphicsPath& p, float x, float y, float w, float h, float r) {
+    if (r > w * 0.5f) r = w * 0.5f;
+    if (r > h * 0.5f) r = h * 0.5f;
+    float d = r * 2.0f;
+    p.AddArc(x, y, d, d, 180, 90);
+    p.AddArc(x + w - d, y, d, d, 270, 90);
+    p.AddArc(x + w - d, y + h - d, d, d, 0, 90);
+    p.AddArc(x, y + h - d, d, d, 90, 90);
+    p.CloseFigure();
+}
+
+void round_fill(Graphics& g, float x, float y, float w, float h, float r, Color fill, Color edge = Color(0, 0, 0, 0),
+                float ew = 1.0f) {
+    GraphicsPath p;
+    add_round(p, x, y, w, h, r);
+    if (fill.GetA() > 0) {
+        SolidBrush b(fill);
+        g.FillPath(&b, &p);
+    }
+    if (edge.GetA() > 0) {
+        Pen pen(edge, ew);
+        g.DrawPath(&pen, &p);
+    }
+}
+
+void round_line(Graphics& g, float x0, float y0, float x1, float y1, Color c, float w = 2.0f) {
+    Pen pen(c, w);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&pen, x0, y0, x1, y1);
+}
+
+// Text: GDI+ DrawString adds ~1/6 em padding, compensate so the layout stays exact.
+void tx(Graphics& g, float x, float y, float w, float h, const wstring& s, float px, bool bold, Color c,
+        int align = 0 /*0 left, 1 center, 2 right*/, int valign = 1 /*0 top, 1 middle*/, bool wrap = false,
+        bool ellipsis = false) {
+    Gdiplus::FontFamily fam(L"Segoe UI");
+    Gdiplus::Font font(&fam, px, bold ? Gdiplus::FontStyleBold : Gdiplus::FontStyleRegular, Gdiplus::UnitPixel);
+    Gdiplus::StringFormat fmt;
+    fmt.SetAlignment(align == 1 ? Gdiplus::StringAlignmentCenter
+                                : (align == 2 ? Gdiplus::StringAlignmentFar : Gdiplus::StringAlignmentNear));
+    fmt.SetLineAlignment(valign == 1 ? Gdiplus::StringAlignmentCenter : Gdiplus::StringAlignmentNear);
+    fmt.SetFormatFlags(wrap ? Gdiplus::StringFormatFlagsLineLimit : Gdiplus::StringFormatFlagsNoWrap);
+    if (ellipsis) fmt.SetTrimming(Gdiplus::StringTrimmingEllipsisCharacter);
+    float padx = px * 0.1667f, pady = px * 0.10f;
+    RectF rc(x - padx, y - pady, w + padx * 2, h + pady * 2);
+    SolidBrush br(c);
+    g.DrawString(s.c_str(), (INT)s.size(), &font, rc, &fmt, &br);
+}
+
+// ---------------------------------------------------------------- shared widgets
+void button(Graphics& g, RECT r, const wstring& label, int kind /*0 ghost, 1 primary, 2 danger*/, int id,
+            bool enabled = true) {
+    bool hov = enabled && S.hover == id;
+    Color fill = col(kPanel2), edge = col(kEdge), txt = col(kText);
+    if (kind == 1) {
+        fill = col(hov ? RGB(120, 165, 255) : kAccent);
+        edge = fill;
+        txt = col(RGB(8, 14, 26));
+        if (!enabled) { fill = col(RGB(30, 44, 72)); edge = col(kEdge); txt = col(kDim); }
+    } else if (kind == 2) {
+        fill = col(hov ? RGB(70, 28, 36) : RGB(45, 22, 30));
+        edge = col(kBad);
+        txt = col(kBad);
+        if (!enabled) { fill = col(kPanel2); edge = col(kEdge); txt = col(kDim); }
     } else {
-        round_rect(dc, r, 10, kPanel2, enabled ? kEdge : RGB(25, 30, 38));
-        text(dc, r.left, r.top, r.right - r.left, r.bottom - r.top, label, f, enabled ? kText : kDim,
-             DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        if (hov) { fill = col(RGB(32, 42, 68)); edge = col(kAccentSoft); }
+        if (!enabled) { fill = col(kPanel2); edge = col(kEdge); txt = col(kDim); }
     }
-    if (id && enabled) g.hit[id] = r;
-    return enabled;
+    round_fill(g, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), 10.0f, fill, edge);
+    tx(g, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), label, 14.0f, true, txt,
+       1, 1);
+    if (enabled && id) S.hit[id] = r;
 }
 
-void chip(HDC dc, int x, int y, const wstring& label, COLORREF col, int& out_w) {
-    HGDIOBJ o = SelectObject(dc, g.f_small);
-    SIZE sz;
-    GetTextExtentPoint32W(dc, label.c_str(), (int)label.size(), &sz);
-    SelectObject(dc, o);
-    int w = sz.cx + 18, h = 24;
-    round_rect(dc, RECT{x, y, x + w, y + h}, 12, RGB(16, 24, 30), col);
-    text(dc, x, y, w, h, label, g.f_small, col, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    out_w = w;
+void switch_ctl(Graphics& g, float x, float y, bool on, int id) {
+    const float w = 50.0f, h = 26.0f;
+    round_fill(g, x, y, w, h, h * 0.5f, on ? col(kAccent) : col(kPanel2), on ? col(kAccent) : col(kEdge));
+    float kx = on ? x + w - 13.0f : x + 13.0f;
+    SolidBrush knob(on ? col(RGB(245, 248, 255)) : col(RGB(120, 136, 164)));
+    g.FillEllipse(&knob, kx - 9.0f, y + h * 0.5f - 9.0f, 18.0f, 18.0f);
+    (void)id;
 }
 
-void draw_sidebar(HDC dc, int H) {
-    fill(dc, RECT{0, 0, kSidebar, H}, kSide);
-    fill(dc, RECT{kSidebar - 1, 0, kSidebar, H}, kEdge);
+void spinner(Graphics& g, float cx, float cy, float r, bool active) {
+    if (!active) {
+        Pen pen(col(RGB(46, 58, 86)), 2.2f);
+        g.DrawEllipse(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f);
+        return;
+    }
+    Pen pen(col(kAccent), 2.4f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawArc(&pen, cx - r, cy - r, r * 2.0f, r * 2.0f, S.spin, 250.0f);
+}
 
-    // logo
-    text(dc, 24, 26, 200, 34, L"NURSULTAN", g.f_logo, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, 24, 60, 200, 22, L"C L I E N T", g.f_sub, kAccent, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, 24, 88, 200, 18, ws(std::string("CONFIG: ") + app::kAppName + " " + app::kAppVersion), g.f_small, kDim,
-         DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+// ---------------------------------------------------------------- icons (sidebar)
+void icon_home(Graphics& g, float cx, float cy, Color c) {
+    Pen pen(c, 2.0f);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    PointF roof[3] = {{cx - 12, cy - 1}, {cx, cy - 12}, {cx + 12, cy - 1}};
+    g.DrawLines(&pen, roof, 3);
+    PointF body[5] = {{cx - 8, cy + 1}, {cx - 8, cy + 11}, {cx + 8, cy + 11}, {cx + 8, cy + 1}};
+    g.DrawLines(&pen, body, 4);
+}
+void icon_sliders(Graphics& g, float cx, float cy, Color c) {
+    Pen pen(c, 2.0f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    const float ys[3] = {cy - 9, cy, cy + 9};
+    const float kx[3] = {cx + 4, cx - 5, cx + 1};
+    for (int i = 0; i < 3; ++i) {
+        g.DrawLine(&pen, cx - 12, ys[i], cx + 12, ys[i]);
+        SolidBrush fill(col(kSide));
+        g.FillEllipse(&fill, kx[i] - 4.5f, ys[i] - 4.5f, 9.0f, 9.0f);
+        Pen p2(c, 2.0f);
+        g.DrawEllipse(&p2, kx[i] - 4.5f, ys[i] - 4.5f, 9.0f, 9.0f);
+    }
+}
+void icon_keys(Graphics& g, float cx, float cy, Color c) {
+    Pen pen(c, 2.0f);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    g.DrawRectangle(&pen, (Gdiplus::REAL)(cx - 12), (Gdiplus::REAL)(cy - 8), (Gdiplus::REAL)24, (Gdiplus::REAL)16);
+    g.DrawLine(&pen, cx - 7, cy + 3, cx + 7, cy + 3);
+    for (int i = 0; i < 3; ++i) g.DrawLine(&pen, cx - 7 + i * 6, cy - 3, cx - 4 + i * 6, cy - 3);
+}
+void icon_update(Graphics& g, float cx, float cy, Color c) {
+    Pen pen(c, 2.0f);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    g.DrawLine(&pen, cx, cy - 11, cx, cy + 2);
+    PointF ch[3] = {{cx - 5, cy - 3}, {cx, cy + 3}, {cx + 5, cy - 3}};
+    g.DrawLines(&pen, ch, 3);
+    g.DrawLine(&pen, cx - 11, cy + 7, cx + 11, cy + 7);
+    g.DrawLine(&pen, cx - 11, cy + 7, cx - 11, cy + 10);
+    g.DrawLine(&pen, cx + 11, cy + 7, cx + 11, cy + 10);
+    g.DrawLine(&pen, cx - 11, cy + 10, cx + 11, cy + 10);
+}
+void icon_exit(Graphics& g, float cx, float cy, Color c) {
+    Pen pen(c, 2.0f);
+    pen.SetLineJoin(Gdiplus::LineJoinRound);
+    pen.SetStartCap(Gdiplus::LineCapRound);
+    pen.SetEndCap(Gdiplus::LineCapRound);
+    PointF door[4] = {{cx - 2, cy - 11}, {cx - 11, cy - 11}, {cx - 11, cy + 11}, {cx - 2, cy + 11}};
+    g.DrawLines(&pen, door, 4);
+    g.DrawLine(&pen, cx - 2, cy, cx + 11, cy);
+    PointF ch[3] = {{cx + 5, cy - 5}, {cx + 11, cy}, {cx + 5, cy + 5}};
+    g.DrawLines(&pen, ch, 3);
+}
 
-    const wchar_t* names[4] = {L"HOME", L"ENGINE", L"HOTKEYS", L"UPDATES"};
-    const int ids[4] = {ID_TAB_HOME, ID_TAB_ENGINE, ID_TAB_HOTKEYS, ID_TAB_UPDATES};
+// ---------------------------------------------------------------- artwork (hero card)
+void draw_art(Graphics& g, float x, float y, float w, float h) {
+    GraphicsPath clip;
+    add_round(clip, x, y, w, h, 16.0f);
+    g.SetClip(&clip);
+
+    Gdiplus::LinearGradientBrush bg(PointF(x, y), PointF(x, y + h), Color(255, 126, 24, 58), Color(255, 16, 10, 24));
+    g.FillRectangle(&bg, x, y, w, h);
+    // lower haze bands
+    for (int i = 0; i < 5; ++i) {
+        float by = y + h * 0.48f + i * h * 0.07f;
+        SolidBrush band(Color(26, 255, 120, 110));
+        g.FillEllipse(&band, x - w * 0.2f, by, w * 1.4f, h * 0.06f);
+    }
+    // stars
+    struct Star { float u, v, r; };
+    static const Star stars[] = {{0.16f, 0.10f, 1.4f}, {0.32f, 0.06f, 1.0f}, {0.70f, 0.08f, 1.3f}, {0.86f, 0.15f, 1.1f},
+                                 {0.10f, 0.24f, 1.0f}, {0.62f, 0.20f, 0.9f}, {0.78f, 0.30f, 1.2f}, {0.24f, 0.33f, 0.9f}};
+    SolidBrush star(Color(210, 255, 205, 210));
+    for (const auto& s : stars) g.FillEllipse(&star, x + s.u * w, y + s.v * h, s.r, s.r);
+    // crescent moon
+    float mw = w * 0.46f, mx = x + w * 0.18f, my = y + h * 0.10f;
+    SolidBrush moon(Color(255, 226, 104, 108));
+    g.FillEllipse(&moon, mx, my, mw, mw);
+    SolidBrush cut(Color(255, 104, 22, 48));
+    g.FillEllipse(&cut, mx + mw * 0.30f, my - mw * 0.10f, mw * 0.94f, mw * 0.94f);
+    // silhouette hills
+    {
+        PointF hill1[] = {{x, y + h * 0.78f}, {x + w * 0.22f, y + h * 0.70f}, {x + w * 0.45f, y + h * 0.79f},
+                          {x + w * 0.70f, y + h * 0.71f}, {x + w, y + h * 0.80f}, {x + w, y + h}, {x, y + h}};
+        SolidBrush dark(Color(255, 12, 8, 20));
+        g.FillPolygon(&dark, hill1, 7);
+        PointF hill2[] = {{x, y + h * 0.88f}, {x + w * 0.30f, y + h * 0.82f}, {x + w * 0.62f, y + h * 0.90f},
+                          {x + w, y + h * 0.85f}, {x + w, y + h}, {x, y + h}};
+        SolidBrush dark2(Color(255, 7, 5, 14));
+        g.FillPolygon(&dark2, hill2, 6);
+    }
+    // a big knight glyph as a watermark
+    {
+        Gdiplus::FontFamily fam(L"Segoe UI Symbol");
+        Gdiplus::Font font(&fam, h * 0.34f, Gdiplus::FontStyleBold, Gdiplus::UnitPixel);
+        SolidBrush br(Color(38, 255, 220, 210));
+        g.DrawString(L"\u265E", 1, &font, PointF(x + w * 0.36f, y + h * 0.44f), &br);
+    }
+    g.ResetClip();
+    GraphicsPath edge;
+    add_round(edge, x, y, w, h, 16.0f);
+    Pen pen(Color(110, 255, 150, 140), 1.0f);
+    g.DrawPath(&pen, &edge);
+}
+
+// ---------------------------------------------------------------- title bar + sidebar
+void title_btn_rects(int W, RECT& mn, RECT& cl) {
+    cl = RECT{W - 10 - 32, 6, W - 10, 38};
+    mn = RECT{cl.left - 34, 6, cl.left - 2, 38};
+}
+
+void draw_titlebar(Graphics& g, int W) {
+    // app mark
+    round_fill(g, 16.0f, 12.0f, 20.0f, 20.0f, 6.0f, col(kAccent), col(kAccent));
+    tx(g, 12.0f, 12.0f, 20.0f, 20.0f, L"r1", 10.0f, true, col(RGB(8, 14, 26)), 1, 1);
+    tx(g, 44.0f, 8.0f, 300.0f, 28.0f, L"r1chess AI", 14.0f, true, col(kText), 0, 1);
+
+    RECT mn, cl;
+    title_btn_rects(W, mn, cl);
+    if (S.hover == ID_MIN) round_fill(g, (float)mn.left, (float)mn.top, (float)(mn.right - mn.left),
+                                      (float)(mn.bottom - mn.top), 8.0f, col(kPanel2));
+    if (S.hover == ID_CLOSE)
+        round_fill(g, (float)cl.left, (float)cl.top, (float)(cl.right - cl.left), (float)(cl.bottom - cl.top), 8.0f,
+                   col(RGB(150, 42, 52)));
+    // minimize glyph
+    {
+        float cy = (mn.top + mn.bottom) * 0.5f, cx = (mn.left + mn.right) * 0.5f;
+        round_line(g, cx - 6, cy, cx + 6, cy, col(kDim), 1.8f);
+    }
+    // close glyph
+    {
+        float cy = (cl.top + cl.bottom) * 0.5f, cx = (cl.left + cl.right) * 0.5f;
+        Color xc = col(S.hover == ID_CLOSE ? RGB(255, 255, 255) : kDim);
+        round_line(g, cx - 5, cy - 5, cx + 5, cy + 5, xc, 1.8f);
+        round_line(g, cx - 5, cy + 5, cx + 5, cy - 5, xc, 1.8f);
+    }
+    S.hit[ID_MIN] = mn;
+    S.hit[ID_CLOSE] = cl;
+}
+
+void draw_sidebar(Graphics& g, int H) {
+    SolidBrush side_brush(col(kSide));
+    g.FillRectangle(&side_brush, 0.0f, (float)kTitleH, (float)kSideW, (float)(H - kTitleH));
+    Pen ln(col(kEdge), 1.0f);
+    g.DrawLine(&ln, (float)kSideW, (float)kTitleH, (float)kSideW, (float)H);
+
+    struct Tab { int id; Page page; void (*icon)(Graphics&, float, float, Color); };
+    const Tab tabs[] = {{ID_TAB_HOME, P_HOME, icon_home},
+                        {ID_TAB_TOGGLES, P_TOGGLES, icon_sliders},
+                        {ID_TAB_HOTKEYS, P_HOTKEYS, icon_keys},
+                        {ID_TAB_UPDATES, P_UPDATES, icon_update}};
     for (int i = 0; i < 4; ++i) {
-        RECT r{14, 130 + i * 52, kSidebar - 14, 130 + i * 52 + 42};
-        bool active = (int)g.page == i;
-        if (active) round_rect(dc, r, 10, RGB(14, 30, 38), kAccent);
-        HBRUSH b = CreateSolidBrush(active ? kAccent : RGB(40, 52, 66));
-        HPEN p = CreatePen(PS_SOLID, 8, active ? kAccent : RGB(40, 52, 66));
-        HGDIOBJ ob = SelectObject(dc, b), op = SelectObject(dc, p);
-        HGDIOBJ pen0 = SelectObject(dc, p);
-        RoundRect(dc, r.left + 14, r.top + 14, r.left + 22, r.top + 26, 4, 4);
-        SelectObject(dc, pen0);
-        SelectObject(dc, ob);
-        SelectObject(dc, op);
-        DeleteObject(b);
-        DeleteObject(p);
-        text(dc, r.left + 34, r.top, 170, 42, names[i], active ? g.f_bold : g.f_norm, active ? kText : kDim,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        g.hit[ids[i]] = r;
+        float cy = 86.0f + i * 58.0f;
+        RECT r{kSideW / 2 - 22, (int)cy - 22, kSideW / 2 + 22, (int)cy + 22};
+        bool active = S.page == tabs[i].page;
+        if (active)
+            round_fill(g, (float)r.left, (float)r.top, 44.0f, 44.0f, 12.0f, col(kAccentSoft), col(kAccent, 170));
+        else if (S.hover == tabs[i].id)
+            round_fill(g, (float)r.left, (float)r.top, 44.0f, 44.0f, 12.0f, col(kPanel2));
+        tabs[i].icon(g, (float)kSideW / 2, cy, active ? col(kAccent) : col(kDim));
+        S.hit[tabs[i].id] = r;
+    }
+    // exit icon at the bottom
+    {
+        float cy = (float)H - 44.0f;
+        RECT r{kSideW / 2 - 22, (int)cy - 22, kSideW / 2 + 22, (int)cy + 22};
+        if (S.hover == ID_EXIT) round_fill(g, (float)r.left, (float)r.top, 44.0f, 44.0f, 12.0f, col(kPanel2));
+        icon_exit(g, (float)kSideW / 2, cy, S.hover == ID_EXIT ? col(kBad) : col(kDim));
+        S.hit[ID_EXIT] = r;
+    }
+}
+
+// ---------------------------------------------------------------- HOME
+void draw_home(Graphics& g, int W, int H) {
+    int cx = kSideW + 24, cw = W - cx - 24;
+    int cy = kTitleH + 14, ch = H - cy - 46;
+    round_fill(g, (float)cx, (float)cy, (float)cw, (float)ch, 18.0f, col(kPanel), col(kEdge));
+
+    int ax = cx + 18, ay = cy + 18, aw = 260, ah = ch - 36;
+    draw_art(g, (float)ax, (float)ay, (float)aw, (float)ah);
+
+    int rx = ax + aw + 26, rw = cx + cw - 24 - rx;
+
+    // version + "Client"
+    tx(g, (float)rx, (float)(ay + 2), 200.0f, 44.0f, ws(app::kAppVersion), 34.0f, true, col(kText), 0, 0);
+    tx(g, (float)rx, (float)(ay + 46), 200.0f, 20.0f, L"Client", 13.0f, true, col(kAccent), 0, 0);
+
+    // top-right action button: LAUNCH -> / STOP
+    RECT b{cx + cw - 24 - 150, ay + 4, cx + cw - 24, ay + 4 + 40};
+    if (S.running)
+        button(g, b, L"STOP", 2, ID_STOP);
+    else
+        button(g, b, L"LAUNCH  \u2192", 1, ID_LAUNCH);
+
+    // description paragraph
+    wstring desc =
+        L"r1chess AI was made for you: it reads the board right from your screen, asks Stockfish for the best line "
+        L"and draws blue arrows straight from the piece to the target square. A wide evaluation bar shows the score. "
+        L"Everything is on by default - switch what you need in Settings.";
+    tx(g, (float)rx, (float)(ay + 92), (float)rw, 150.0f, desc, 14.0f, false, col(kDim), 0, 0, true);
+
+    // feature state line
+    {
+        wstring st = L"Arrows: ";
+        st += S.cfg.show_arrows ? L"ON" : L"OFF";
+        st += L"    Bar: ";
+        st += S.cfg.show_bar ? L"ON" : L"OFF";
+        st += L"    Game check: ";
+        st += S.cfg.game_check ? L"ON" : L"OFF";
+        tx(g, (float)rx, (float)(ay + 262), (float)rw, 20.0f, st, 12.0f, true, col(kAccentSoft), 0, 0);
     }
 
-    // bottom info
-    text(dc, 22, H - 74, 200, 18, L"github.com/haloquit32-lgtm", g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
-    text(dc, 22, H - 54, 200, 18, L"r1_ai_chess", g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
-    text(dc, 22, H - 30, 200, 18, L"v" + ws(app::kAppVersion) + L"  //  C++", g.f_small, kAccent, DT_LEFT | DT_SINGLELINE);
+    // bottom: spinner + status
+    int sy = cy + ch - 58;
+    bool busy = S.running || S.installing;
+    spinner(g, (float)rx + 12.0f, (float)sy + 22.0f, 10.0f, busy);
+    tx(g, (float)rx + 34.0f, (float)sy + 8.0f, (float)rw - 34.0f, 28.0f, S.status_line, 14.0f, false,
+       busy ? col(kText) : col(kDim), 0, 1);
 }
 
-void draw_header(HDC dc, int W, const wchar_t* title, const wchar_t* sub) {
-    text(dc, kSidebar + 28, 24, 500, 36, title, g.f_title, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    text(dc, kSidebar + 28, 60, 600, 22, sub, g.f_norm, kDim, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    int cw = 0;
-    chip(dc, W - 130, 28, g.running ? L"RUNNING" : L"IDLE", g.running ? kGood : kDim, cw);
-}
+// ---------------------------------------------------------------- SETTINGS (switches)
+void draw_toggles(Graphics& g, int W, int H) {
+    (void)H;
+    int x = kSideW + 24, w = W - x - 24;
+    tx(g, (float)x, 56.0f, (float)w, 32.0f, L"Settings", 22.0f, true, col(kText), 0, 0);
+    tx(g, (float)x, 90.0f, (float)w, 20.0f, L"Everything is on by default. Switch what the overlay draws.", 13.0f,
+       false, col(kDim), 0, 0);
 
-void section(HDC dc, int x, int y, int w, const wchar_t* t) {
-    text(dc, x, y, w, 20, t, g.f_small, kDim, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-    fill(dc, RECT{x, y + 22, x + w, y + 23}, kEdge);
-}
-
-void draw_home(HDC dc, int X, int W, int H) {
-    int x = X + 28, w = W - X - 56;
-    // big launch card
-    round_rect(dc, RECT{x, 104, x + w, 330}, 16, kPanel, kEdge);
-    text(dc, x + 24, 124, w - 48, 24, L"LIVE OVERLAY", g.f_bold, kAccent, DT_LEFT | DT_SINGLELINE);
-    text(dc, x + 24, 152, w - 48, 44, L"Chess board recognition + Stockfish", g.f_norm, kText, DT_LEFT | DT_SINGLELINE);
-    text(dc, x + 24, 180, w - 48, 44,
-         L"Blue best-move arrows in the chess.com look, a 2x evaluation bar with the score\n"
-         L"numbers (top when Black is winning, bottom when White is winning).",
-         g.f_small, kDim, DT_LEFT | DT_WORDBREAK);
-
-    RECT bl{x + 24, 246, x + 250, 306};
-    button(dc, bl, g.running ? L"RESTART" : L"LAUNCH", true, true, ID_LAUNCH, g.f_title);
-    RECT bs{x + 266, 246, x + 430, 306};
-    button(dc, bs, L"STOP", false, g.running, ID_STOP);
-
-    // switches
-    round_rect(dc, RECT{x, 350, x + w, 350 + 2 * 62 + 20}, 16, kPanel, kEdge);
-    text(dc, x + 24, 366, 300, 22, L"OVERLAY", g.f_bold, kAccent, DT_LEFT | DT_SINGLELINE);
     struct Row { const wchar_t* name; const wchar_t* desc; bool on; int id; };
-    Row rows[2] = {
-        {L"Best-move arrows", L"Drawn in blue, only the best lines", g.cfg.show_arrows, ID_TOGGLE_ARROWS},
-        {L"Evaluation bar", L"Hidden while the site shows its own bar", g.cfg.show_bar, ID_TOGGLE_BAR},
+    Row rows[3] = {
+        {L"Best-move arrows", L"Blue chess.com style arrows from the piece centre to the target square centre (knight: L-shaped)",
+         S.cfg.show_arrows, ID_TOGGLE_ARROWS},
+        {L"Evaluation bar", L"Wide bar with the score; hidden while the site draws its own", S.cfg.show_bar, ID_TOGGLE_BAR},
+        {L"Game check", L"Draw arrows only while a real game is in progress", S.cfg.game_check, ID_TOGGLE_GAME},
     };
-    for (int i = 0; i < 2; ++i) {
-        int y = 398 + i * 62;
-        text(dc, x + 24, y, 260, 24, rows[i].name, g.f_norm, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        text(dc, x + 24, y + 24, 380, 20, rows[i].desc, g.f_small, kDim, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT sw{x + w - 118, y + 4, x + w - 24, y + 34};
-        round_rect(dc, sw, 15, rows[i].on ? kAccent2 : RGB(30, 36, 46), rows[i].on ? kAccent : kEdge);
-        text(dc, sw.left, sw.top, sw.right - sw.left, sw.bottom - sw.top, rows[i].on ? L"ON" : L"OFF", g.f_bold,
-             rows[i].on ? kText : kDim, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        g.hit[rows[i].id] = sw;
+    for (int i = 0; i < 3; ++i) {
+        int ry = 122 + i * 96;
+        RECT r{x, ry, x + w, ry + 84};
+        round_fill(g, (float)r.left, (float)r.top, (float)(r.right - r.left), (float)(r.bottom - r.top), 14.0f,
+                   col(S.hover == rows[i].id ? kPanel2 : kPanel), col(kEdge));
+        tx(g, (float)(x + 22), (float)(ry + 14), 500.0f, 24.0f, rows[i].name, 15.0f, true, col(kText), 0, 0);
+        tx(g, (float)(x + 22), (float)(ry + 42), (float)(w - 120), 20.0f, rows[i].desc, 12.5f, false, col(kDim), 0, 0);
+        switch_ctl(g, (float)(x + w - 24 - 50), (float)(ry + 29), rows[i].on, rows[i].id);
+        S.hit[rows[i].id] = r;      // click anywhere on the row
     }
-
-    // board area
-    round_rect(dc, RECT{x, 506, x + w, 590}, 16, kPanel, kEdge);
-    text(dc, x + 24, 520, 400, 24, L"BOARD AREA", g.f_bold, kAccent, DT_LEFT | DT_SINGLELINE);
-    wstring bbox = L"Auto-detect";
-    if (g.cfg.bbox[2] > g.cfg.bbox[0] && g.cfg.bbox[3] > g.cfg.bbox[1])
-        bbox = L"Manual: " + std::to_wstring(g.cfg.bbox[0]) + L"," + std::to_wstring(g.cfg.bbox[1]) + L" - " +
-               std::to_wstring(g.cfg.bbox[2]) + L"," + std::to_wstring(g.cfg.bbox[3]);
-    text(dc, x + 24, 548, 500, 24, bbox, g.f_norm, kText, DT_LEFT | DT_SINGLELINE);
-    RECT sb{x + w - 260, 526, x + w - 24, 570};
-    button(dc, sb, L"SELECT ON SCREEN", false, true, ID_SELECT_BOARD);
-    text(dc, x + 24, 600, w - 48, 20, g.running ? L"Tip: the board selector also works from the overlay hotkey." : L"Press LAUNCH to start the overlay.",
-         g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
 }
 
+// ---------------------------------------------------------------- HOTKEYS
 struct Field {
     int id;
     const wchar_t* label;
     std::string value;
-    bool numeric;
 };
-
-void draw_rows(HDC dc, int X, int W, const std::vector<Field>& fields, int y0, int row_h, bool with_browse) {
-    int x = X + 28, w = W - X - 56;
-    for (size_t i = 0; i < fields.size(); ++i) {
-        int y = y0 + (int)i * row_h;
-        round_rect(dc, RECT{x, y, x + w, y + row_h - 8}, 10, kPanel, kEdge);
-        text(dc, x + 18, y, 260, row_h - 8, fields[i].label, g.f_norm, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
-        RECT vr{x + 300, y + 6, x + w - (with_browse && i == 0 ? 130 : 18), y + row_h - 14};
-        round_rect(dc, vr, 8, kPanel2, RGB(45, 58, 74));
-        bool editing = g.edit && g.edit_id == fields[i].id;
-        text(dc, vr.left + 10, vr.top, vr.right - vr.left - 16, vr.bottom - vr.top, editing ? L"" : ws(fields[i].value),
-             fields[i].numeric ? g.f_norm : g.f_small, editing ? kAccent : kText,
-             DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
-        g.hit[fields[i].id] = vr;
-        if (with_browse && i == 0) {
-            RECT br{vr.right + 8, y + 6, x + w - 18, y + row_h - 14};
-            button(dc, br, L"BROWSE", false, true, ID_ENG_BROWSE, g.f_norm);
-        }
-    }
-}
-
-std::vector<Field> engine_fields() {
-    return {
-        {ID_ENG_PATH, L"Stockfish path", g.cfg.engine.path, false},
-        {ID_ENG_THREADS, L"Threads", std::to_string(g.cfg.engine.threads), true},
-        {ID_ENG_HASH, L"Hash (MB)", std::to_string(g.cfg.engine.hash_mb), true},
-        {ID_ENG_MULTIPV, L"MultiPV lines", std::to_string(g.cfg.engine.multipv), true},
-        {ID_ENG_DEPTH, L"Depth limit (0 = auto)", std::to_string(g.cfg.engine.depth), true},
-        {ID_ENG_MOVETIME, L"Move time (ms)", std::to_string(g.cfg.engine.movetime_ms), true},
-        {ID_ENG_SKILL, L"Skill level (0-20)", std::to_string(g.cfg.engine.skill), true},
-    };
-}
 
 std::vector<Field> hotkey_fields() {
     return {
-        {ID_HK_OVERLAY, L"Toggle overlay", g.cfg.hotkeys.toggle_overlay, false},
-        {ID_HK_ARROWS, L"Toggle best-move arrows", g.cfg.hotkeys.toggle_arrows, false},
-        {ID_HK_BAR, L"Toggle evaluation bar", g.cfg.hotkeys.toggle_bar, false},
-        {ID_HK_SELECT, L"Select board area", g.cfg.hotkeys.select_board, false},
-        {ID_HK_REANALYZE, L"Re-analyze now", g.cfg.hotkeys.reanalyze, false},
-        {ID_HK_QUIT, L"Quit overlay", g.cfg.hotkeys.quit_app, false},
+        {ID_HK_OVERLAY, L"Toggle overlay", S.cfg.hotkeys.toggle_overlay},
+        {ID_HK_ARROWS, L"Toggle best-move arrows", S.cfg.hotkeys.toggle_arrows},
+        {ID_HK_BAR, L"Toggle evaluation bar", S.cfg.hotkeys.toggle_bar},
+        {ID_HK_SELECT, L"Select board area", S.cfg.hotkeys.select_board},
+        {ID_HK_REANALYZE, L"Re-analyze now", S.cfg.hotkeys.reanalyze},
+        {ID_HK_QUIT, L"Quit overlay", S.cfg.hotkeys.quit_app},
     };
 }
 
-void draw_engine(HDC dc, int X, int W) {
-    int x = X + 28, w = W - X - 56;
-    text(dc, x, 92, w, 20, L"These are the binds passed to Stockfish as UCI options (Threads, Hash, MultiPV, Skill Level). Click a value to edit.",
-         g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
-    draw_rows(dc, X, W, engine_fields(), 122, 58, true);
-    text(dc, x, 122 + 7 * 58 + 6, w, 22,
-         L"Changes are saved automatically to %APPDATA%\\ChessVLM\\chessvlm.ini and applied on the next launch.",
-         g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
+void hotkey_rects(int W, int i, RECT& row, RECT& val) {
+    int x = kSideW + 24, w = W - x - 24;
+    int y = 126 + i * 60;
+    row = RECT{x, y, x + w, y + 50};
+    val = RECT{x + w - 240, y + 7, x + w - 12, y + 43};
 }
 
-void draw_hotkeys(HDC dc, int X, int W) {
-    int x = X + 28, w = W - X - 56;
-    text(dc, x, 92, w, 20, L"Global hotkeys. Click a value and type a key such as F8 or Ctrl+F8.", g.f_small, kDim,
-         DT_LEFT | DT_SINGLELINE);
-    draw_rows(dc, X, W, hotkey_fields(), 122, 58, false);
+void draw_hotkeys(Graphics& g, int W, int H) {
+    (void)H;
+    int x = kSideW + 24, w = W - x - 24;
+    tx(g, (float)x, 56.0f, (float)w, 32.0f, L"Hotkeys", 22.0f, true, col(kText), 0, 0);
+    tx(g, (float)x, 90.0f, (float)w, 20.0f, L"Global hotkeys. Click a value and type a key such as F8 or Ctrl+F8.",
+       13.0f, false, col(kDim), 0, 0);
+    auto fields = hotkey_fields();
+    for (int i = 0; i < (int)fields.size(); ++i) {
+        RECT row, val;
+        hotkey_rects(W, i, row, val);
+        round_fill(g, (float)row.left, (float)row.top, (float)(row.right - row.left), (float)(row.bottom - row.top),
+                   12.0f, col(S.hover == fields[i].id ? kPanel2 : kPanel), col(kEdge));
+        tx(g, (float)(row.left + 20), (float)row.top, 500.0f, (float)(row.bottom - row.top), fields[i].label, 14.5f,
+           true, col(kText), 0, 1);
+        round_fill(g, (float)val.left, (float)val.top, (float)(val.right - val.left), (float)(val.bottom - val.top),
+                   8.0f, col(kPanel2), col(kAccentSoft));
+        bool editing = S.edit && S.edit_id == fields[i].id;
+        if (!editing)
+            tx(g, (float)(val.left + 12), (float)val.top, (float)(val.right - val.left - 20),
+               (float)(val.bottom - val.top), ws(fields[i].value), 14.0f, false, col(kText), 0, 1);
+        S.hit[fields[i].id] = val;
+    }
 }
 
-void draw_updates(HDC dc, int X, int W) {
-    int x = X + 28, w = W - X - 56;
-    round_rect(dc, RECT{x, 104, x + w, 200}, 16, kPanel, kEdge);
-    text(dc, x + 24, 120, w - 48, 22, L"INSTALLED VERSION", g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
-    text(dc, x + 24, 142, w - 48, 40, L"ChessVLM " + ws(app::kAppVersion), g.f_title, kText, DT_LEFT | DT_SINGLELINE);
-    text(dc, x + 420, 142, w - 444, 40, L"NURSULTAN CLIENT", g.f_norm, kAccent, DT_LEFT | DT_SINGLELINE);
+// ---------------------------------------------------------------- UPDATES
+void draw_updates(Graphics& g, int W, int H) {
+    (void)H;
+    int x = kSideW + 24, w = W - x - 24;
 
-    round_rect(dc, RECT{x, 218, x + w, 300}, 16, kPanel, kEdge);
-    text(dc, x + 24, 232, w - 48, 20, L"UPDATE STATUS", g.f_small, kDim, DT_LEFT | DT_SINGLELINE);
-    wstring st = g.upd_status.empty() ? L"Not checked yet" : ws(g.upd_status);
-    COLORREF stc = g.update_found ? kGood : kText;
-    if (g.upd_status.find("failed") != std::string::npos || g.upd_status.find("error") != std::string::npos) stc = kBad;
-    text(dc, x + 24, 256, w - 48, 30, st, g.f_norm, stc, DT_LEFT | DT_SINGLELINE);
+    tx(g, (float)x, 56.0f, (float)w, 32.0f, L"Updates", 22.0f, true, col(kText), 0, 0);
+    tx(g, (float)x, 90.0f, (float)w, 20.0f, L"Auto-update from the GitHub release", 13.0f, false, col(kDim), 0, 0);
 
-    if (g.progress >= 0) {
-        RECT bar{x + 24, 320, x + w - 24, 336};
-        round_rect(dc, bar, 8, kPanel2, kEdge);
-        int fillw = (int)((bar.right - bar.left - 4) * (g.progress > 1000 ? 1000 : g.progress) / 1000);
-        if (fillw > 0) round_rect(dc, RECT{bar.left + 2, bar.top + 2, bar.left + 2 + fillw, bar.bottom - 2}, 6, kAccent, kAccent);
+    round_fill(g, (float)x, 122.0f, (float)w, 80.0f, 14.0f, col(kPanel), col(kEdge));
+    tx(g, (float)(x + 22), 134.0f, 300.0f, 18.0f, L"INSTALLED VERSION", 11.0f, true, col(kDim), 0, 0);
+    tx(g, (float)(x + 22), 154.0f, 400.0f, 36.0f, wstring(L"r1chess AI ") + ws(app::kAppVersion), 22.0f, true,
+       col(kText), 0, 0);
+
+    round_fill(g, (float)x, 214.0f, (float)w, 80.0f, 14.0f, col(kPanel), col(kEdge));
+    tx(g, (float)(x + 22), 226.0f, 300.0f, 18.0f, L"UPDATE STATUS", 11.0f, true, col(kDim), 0, 0);
+    wstring st = S.upd_status.empty() ? L"Not checked yet" : ws(S.upd_status);
+    Color stc = col(kText);
+    if (S.update_found) stc = col(kGood);
+    if (S.upd_status.find("failed") != std::string::npos || S.upd_status.find("error") != std::string::npos)
+        stc = col(kBad);
+    tx(g, (float)(x + 22), 248.0f, (float)(w - 44), 30.0f, st, 14.0f, false, stc, 0, 0);
+
+    if (S.progress >= 0) {
+        float bx = (float)x, by = 306.0f, bw = (float)w, bh = 12.0f;
+        round_fill(g, bx, by, bw, bh, 6.0f, col(kPanel2), col(kEdge));
+        float fw = (bw - 4.0f) * (float)(S.progress > 1000 ? 1000 : S.progress) / 1000.0f;
+        if (fw > 1.0f) round_fill(g, bx + 2.0f, by + 2.0f, fw, bh - 4.0f, 4.0f, col(kAccent), col(kAccent));
     }
 
-    RECT bc{x + 24, 358, x + 280, 408};
-    button(dc, bc, L"CHECK FOR UPDATES", false, !g.installing, ID_CHECK);
-    RECT bi{x + 296, 358, x + 552, 408};
-    button(dc, bi, L"INSTALL UPDATE", true, g.update_found && !g.installing, ID_INSTALL);
+    RECT bc{x, 334, x + 210, 334 + 42};
+    button(g, bc, L"CHECK FOR UPDATES", 0, ID_CHECK, !S.installing);
+    RECT bi{x + 222, 334, x + 432, 334 + 42};
+    button(g, bi, L"INSTALL UPDATE", 1, ID_INSTALL, S.update_found && !S.installing);
 
-    // auto-check tick box
-    RECT cb{x + 24, 436, x + 44, 456};
-    round_rect(dc, cb, 5, g.auto_check ? kAccent : kPanel2, g.auto_check ? kAccent : kEdge);
-    if (g.auto_check) text(dc, cb.left, cb.top - 1, 20, 20, L"x", g.f_bold, RGB(6, 16, 22), DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-    g.hit[ID_AUTOCHECK] = RECT{x + 24, 432, x + 330, 464};
-    text(dc, x + 56, 436, 320, 22, L"Check for updates when the launcher starts", g.f_norm, kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    RECT cb{x, 396, x + 26, 396 + 22};
+    round_fill(g, (float)cb.left, (float)cb.top, 22.0f, 22.0f, 6.0f, S.auto_check ? col(kAccent) : col(kPanel2),
+               S.auto_check ? col(kAccent) : col(kEdge));
+    if (S.auto_check) {
+        Pen pen(col(RGB(8, 14, 26)), 2.2f);
+        pen.SetStartCap(Gdiplus::LineCapRound);
+        pen.SetEndCap(Gdiplus::LineCapRound);
+        g.DrawLine(&pen, (float)cb.left + 5.0f, (float)cb.top + 11.0f, (float)cb.left + 9.5f, (float)cb.top + 16.0f);
+        g.DrawLine(&pen, (float)cb.left + 9.5f, (float)cb.top + 16.0f, (float)cb.left + 17.0f, (float)cb.top + 6.0f);
+    }
+    tx(g, (float)(x + 34), (float)cb.top, 400.0f, 22.0f, L"Check for updates when the launcher starts", 14.0f, false,
+       col(kText), 0, 1);
+    S.hit[ID_AUTOCHECK] = RECT{x, 390, x + 420, 424};
 
-    text(dc, x + 24, 496, w - 48, 60,
-         L"The launcher downloads the official installer from the GitHub release, verifies its SHA-256\n"
-         L"and runs it silently. Your settings in %APPDATA%\\ChessVLM stay untouched.",
-         g.f_small, kDim, DT_LEFT | DT_WORDBREAK);
+    tx(g, (float)x, 440.0f, (float)w, 60.0f,
+       L"The launcher downloads the official installer from the GitHub release, verifies its SHA-256 and runs it "
+       L"silently. Your settings stay untouched.",
+       12.5f, false, col(kDim), 0, 0, true);
 }
 
+// ---------------------------------------------------------------- paint
 void paint(HDC dc, int W, int H) {
-    g.hit.clear();
-    fill(dc, RECT{0, 0, W, H}, kBg);
-    draw_sidebar(dc, H);
+    S.hit.clear();
+    HBRUSH bb = CreateSolidBrush(kBg);
+    RECT all{0, 0, W, H};
+    FillRect(dc, &all, bb);
+    DeleteObject(bb);
 
-    HBRUSH ob = (HBRUSH)SelectObject(dc, GetStockObject(WHITE_BRUSH));
-    (void)ob;
+    Graphics gr(dc);
+    gr.SetSmoothingMode(Gdiplus::SmoothingModeAntiAlias);
+    gr.SetPixelOffsetMode(Gdiplus::PixelOffsetModeHighQuality);
+    gr.SetTextRenderingHint(Gdiplus::TextRenderingHintClearTypeGridFit);
 
-    switch (g.page) {
-        case P_HOME:
-            draw_header(dc, W, L"HOME", L"Launch the overlay and switch what it draws");
-            draw_home(dc, kSidebar, W, H);
-            break;
-        case P_ENGINE:
-            draw_header(dc, W, L"ENGINE", L"Engine binds: UCI options of Stockfish");
-            draw_engine(dc, kSidebar, W);
-            break;
-        case P_HOTKEYS:
-            draw_header(dc, W, L"HOTKEYS", L"Global hotkeys of the overlay");
-            draw_hotkeys(dc, kSidebar, W);
-            break;
-        case P_UPDATES:
-            draw_header(dc, W, L"UPDATES", L"Auto-update from the GitHub release");
-            draw_updates(dc, kSidebar, W);
-            break;
+    draw_titlebar(gr, W);
+    draw_sidebar(gr, H);
+
+    switch (S.page) {
+        case P_HOME: draw_home(gr, W, H); break;
+        case P_TOGGLES: draw_toggles(gr, W, H); break;
+        case P_HOTKEYS: draw_hotkeys(gr, W, H); break;
+        case P_UPDATES: draw_updates(gr, W, H); break;
     }
 
     // footer
-    fill(dc, RECT{kSidebar, H - 34, W, H}, kSide);
-    fill(dc, RECT{kSidebar, H - 34, W, H - 33}, kEdge);
-    text(dc, kSidebar + 28, H - 34, W - kSidebar - 56, 34, g.footer, g.f_small, kDim, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    tx(gr, (float)(kSideW + 24), (float)(H - 34), 500.0f, 20.0f,
+       S.footer_msg.empty() ? wstring(L"github.com/haloquit32-lgtm/r1_ai_chess") : S.footer_msg, 11.5f, false,
+       col(kDim), 0, 1);
+    tx(gr, (float)(W - 24 - 160), (float)(H - 34), 160.0f, 20.0f, wstring(L"v") + ws(app::kAppVersion), 11.5f, true,
+       col(kDim), 2, 1);
+    gr.Flush();
 }
 
-void repaint() { InvalidateRect(g.hwnd, nullptr, FALSE); }
+void repaint() {
+    if (S.hwnd) InvalidateRect(S.hwnd, nullptr, FALSE);
+}
 
-// --------------------------------------------------------------------------- editing
+// ---------------------------------------------------------------- edit control (hotkeys)
 void commit_edit() {
-    if (!g.edit) return;
-    wchar_t buf[1024];
-    GetWindowTextW(g.edit, buf, 1024);
+    if (!S.edit) return;
+    wchar_t buf[128] = L"";
+    GetWindowTextW(S.edit, buf, 128);
     std::string v = win::narrow(buf);
-    while (!v.empty() && (v.back() == ' ' || v.back() == '\r')) v.pop_back();
-    int id = g.edit_id;
-    auto num = [&](int lo, int hi, int def) {
-        int n = std::atoi(v.c_str());
-        if (n < lo) n = lo;
-        if (n > hi) n = hi;
-        return v.empty() ? def : n;
-    };
+    int id = S.edit_id;
+    DestroyWindow(S.edit);
+    S.edit = nullptr;
+    S.edit_id = 0;
+    if (v.empty()) { repaint(); return; }
     switch (id) {
-        case ID_ENG_PATH: g.cfg.engine.path = v; break;
-        case ID_ENG_THREADS: g.cfg.engine.threads = num(1, 64, g.cfg.engine.threads); break;
-        case ID_ENG_HASH: g.cfg.engine.hash_mb = num(16, 16384, g.cfg.engine.hash_mb); break;
-        case ID_ENG_MULTIPV: g.cfg.engine.multipv = num(1, 5, g.cfg.engine.multipv); break;
-        case ID_ENG_DEPTH: g.cfg.engine.depth = num(0, 60, g.cfg.engine.depth); break;
-        case ID_ENG_MOVETIME: g.cfg.engine.movetime_ms = num(50, 60000, g.cfg.engine.movetime_ms); break;
-        case ID_ENG_SKILL: g.cfg.engine.skill = num(0, 20, g.cfg.engine.skill); break;
-        case ID_HK_OVERLAY: g.cfg.hotkeys.toggle_overlay = v; break;
-        case ID_HK_ARROWS: g.cfg.hotkeys.toggle_arrows = v; break;
-        case ID_HK_BAR: g.cfg.hotkeys.toggle_bar = v; break;
-        case ID_HK_SELECT: g.cfg.hotkeys.select_board = v; break;
-        case ID_HK_REANALYZE: g.cfg.hotkeys.reanalyze = v; break;
-        case ID_HK_QUIT: g.cfg.hotkeys.quit_app = v; break;
+        case ID_HK_OVERLAY: S.cfg.hotkeys.toggle_overlay = v; break;
+        case ID_HK_ARROWS: S.cfg.hotkeys.toggle_arrows = v; break;
+        case ID_HK_BAR: S.cfg.hotkeys.toggle_bar = v; break;
+        case ID_HK_SELECT: S.cfg.hotkeys.select_board = v; break;
+        case ID_HK_REANALYZE: S.cfg.hotkeys.reanalyze = v; break;
+        case ID_HK_QUIT: S.cfg.hotkeys.quit_app = v; break;
+        default: repaint(); return;
     }
     int vk = 0, mods = 0;
-    if (id >= 400 && id < 500 && !v.empty() && !cfg::parse_hotkey(v, vk, mods)) {
-        g.footer = L"Hotkey not recognized: " + ws(v) + L" (examples: F8, Ctrl+F8, Shift+Q)";
+    if (!cfg::parse_hotkey(v, vk, mods)) {
+        S.footer_msg = L"Hotkey not recognized: " + ws(v) + L" (examples: F8, Ctrl+F8, Shift+Q)";
     } else {
-        cfg::save(win::config_path(), g.cfg);
-        g.footer = L"Saved: " + ws(win::config_path());
+        cfg::save(win::config_path(), S.cfg);
+        S.footer_msg = L"Saved: " + ws(win::config_path());
     }
-    DestroyWindow(g.edit);
-    g.edit = nullptr;
-    g.edit_id = 0;
+    repaint();
 }
 
 LRESULT CALLBACK edit_sub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
@@ -446,9 +628,7 @@ LRESULT CALLBACK edit_sub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
             return 0;
         }
         if (wp == VK_ESCAPE) {
-            g.edit_id = 0;                 // cancel: ignore the text
-            wchar_t cur[4] = L"";
-            (void)cur;
+            S.edit_id = 0;                 // cancel: ignore the text
             SetFocus(GetParent(h));
             return 0;
         }
@@ -458,58 +638,64 @@ LRESULT CALLBACK edit_sub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWOR
 
 void begin_edit(int id, RECT r, const std::string& value) {
     commit_edit();
-    g.edit_id = id;
-    g.edit = CreateWindowExW(0, L"EDIT", ws(value).c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, r.left + 6, r.top + 2,
-                             r.right - r.left - 12, r.bottom - r.top - 4, g.hwnd, (HMENU)(INT_PTR)9000, nullptr, nullptr);
-    SendMessageW(g.edit, WM_SETFONT, (WPARAM)g.f_norm, TRUE);
-    SendMessageW(g.edit, EM_SETSEL, 0, -1);
-    SetWindowSubclass(g.edit, edit_sub, 1, 0);
-    SetFocus(g.edit);
+    S.edit_id = id;
+    S.edit = CreateWindowExW(0, L"EDIT", ws(value).c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, r.left + 8, r.top + 5,
+                             r.right - r.left - 16, r.bottom - r.top - 10, S.hwnd, (HMENU)(INT_PTR)9000, nullptr,
+                             nullptr);
+    SendMessageW(S.edit, WM_SETFONT, (WPARAM)S.f_edit, TRUE);
+    SendMessageW(S.edit, EM_SETSEL, 0, -1);
+    SetWindowSubclass(S.edit, edit_sub, 1, 0);
+    SetFocus(S.edit);
 }
 
-// --------------------------------------------------------------------------- actions
+// ---------------------------------------------------------------- actions
 void start_overlay() {
-    if (g.running) return;
+    if (S.running) return;
     std::string exe = win::exe_dir() + "\\chessvlm.exe";
     if (!win::file_exists(exe)) {
-        g.footer = L"chessvlm.exe not found next to the launcher";
+        S.footer_msg = L"chessvlm.exe not found next to the launcher";
         repaint();
         return;
     }
-    cfg::save(win::config_path(), g.cfg);            // the overlay reads the edited binds
+    cfg::save(win::config_path(), S.cfg);            // the overlay reads the switches
     std::wstring cmd = L"\"" + win::widen(exe) + L"\" --overlay";
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
     std::wstring cwd = win::widen(win::exe_dir());
-    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, cwd.c_str(), &si, &pi)) {
-        if (g.proc) CloseHandle(g.proc);
-        g.proc = pi.hProcess;
+    if (CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, FALSE, CREATE_NEW_CONSOLE, nullptr, cwd.c_str(), &si,
+                       &pi)) {
+        if (S.proc) CloseHandle(S.proc);
+        S.proc = pi.hProcess;
         CloseHandle(pi.hThread);
-        g.running = true;
-        g.footer = L"Overlay started";
+        S.running = true;
+        S.status_line = L"Client is running";
+        S.footer_msg.clear();
     } else {
-        g.footer = L"Cannot start chessvlm.exe (" + std::to_wstring(GetLastError()) + L")";
+        S.footer_msg = L"Cannot start chessvlm.exe (" + std::to_wstring(GetLastError()) + L")";
     }
     repaint();
 }
 
 void stop_overlay() {
-    if (g.proc) {
-        TerminateProcess(g.proc, 0);
-        CloseHandle(g.proc);
-        g.proc = nullptr;
+    if (S.proc) {
+        TerminateProcess(S.proc, 0);
+        CloseHandle(S.proc);
+        S.proc = nullptr;
     }
-    g.running = false;
-    g.footer = L"Overlay stopped";
+    S.running = false;
+    S.status_line = L"Ready";
     repaint();
 }
 
 void start_update_check() {
-    if (g.installing) return;
-    g.upd_status = "Checking GitHub for the latest release...";
-    g.update_found = false;
-    g.progress = -1;
+    if (S.installing) return;
+    {
+        std::lock_guard<std::mutex> lk(S.mu);
+        S.upd_status = "Checking GitHub for the latest release...";
+        S.update_found = false;
+    }
+    S.progress = -1;
     repaint();
     std::thread([] {
         std::string body, err, ver;
@@ -517,39 +703,44 @@ void start_update_check() {
         bool ok = http::get_string(url, body, &err) && app::parse_release_tag(body, ver);
         if (!ok) {
             {
-                std::lock_guard<std::mutex> lk(g.mu);
-                g.upd_status = "Update check failed: " + (err.empty() ? std::string("no release info") : err);
-                g.update_found = false;
+                std::lock_guard<std::mutex> lk(S.mu);
+                S.upd_status = "Update check failed: " + (err.empty() ? std::string("no release info") : err);
+                S.update_found = false;
             }
-            PostMessageW(g.hwnd, WM_UPD, 2, 0);
+            PostMessageW(S.hwnd, WM_UPD, 2, 0);
             return;
         }
         bool newer = app::is_newer(ver, app::kAppVersion);
         app::Release inst;
         bool have_inst = newer && app::parse_installer_asset(body, ver, inst);
         {
-            std::lock_guard<std::mutex> lk(g.mu);
-            g.latest_version = ver;
-            g.update_found = newer && have_inst;
-            if (!newer) g.upd_status = "You have the latest version (v" + std::string(app::kAppVersion) + ")";
-            else if (!have_inst) g.upd_status = "v" + ver + " is out, but the release has no installer asset";
-            else g.upd_status = "Update available: v" + ver + " (installed v" + kAppVersion_() + ")";
-            if (g.update_found) g.installer = inst;
+            std::lock_guard<std::mutex> lk(S.mu);
+            S.latest_version = ver;
+            S.update_found = newer && have_inst;
+            if (!newer) S.upd_status = "You have the latest version (v" + std::string(app::kAppVersion) + ")";
+            else if (!have_inst) S.upd_status = "v" + ver + " is out, but the release has no installer asset";
+            else S.upd_status = "Update available: v" + ver + " (installed v" + kAppVersion_() + ")";
+            if (S.update_found) S.installer = inst;
         }
-        PostMessageW(g.hwnd, WM_UPD, g.update_found ? 1 : 0, 0);
+        PostMessageW(S.hwnd, WM_UPD, S.update_found ? 1 : 0, 0);
     }).detach();
 }
+
+std::string kAppVersion_() { return app::kAppVersion; }
 
 void install_update() {
     app::Release rel;
     {
-        std::lock_guard<std::mutex> lk(g.mu);
-        if (!g.update_found) return;
-        rel = g.installer;
+        std::lock_guard<std::mutex> lk(S.mu);
+        if (!S.update_found) return;
+        rel = S.installer;
     }
-    g.installing = true;
-    g.progress = 0;
-    g.upd_status = "Downloading " + rel.asset_name + "...";
+    S.installing = true;
+    S.progress = 0;
+    {
+        std::lock_guard<std::mutex> lk(S.mu);
+        S.upd_status = "Downloading " + rel.asset_name + "...";
+    }
     repaint();
     std::thread([rel] {
         std::string dest = win::temp_dir() + "ChessVLM-setup-" + rel.version + ".exe";
@@ -561,17 +752,17 @@ void install_update() {
                                           if (now - last_post < 200) return;
                                           last_post = now;
                                           int permille = total > 0 ? (int)(done * 1000 / total) : 0;
-                                          PostMessageW(g.hwnd, WM_PROG, (WPARAM)permille, 0);
+                                          PostMessageW(S.hwnd, WM_PROG, (WPARAM)permille, 0);
                                       },
                                       &err);
         if (!ok) {
             {
-                std::lock_guard<std::mutex> lk(g.mu);
-                g.installing = false;
-                g.progress = -1;
-                g.upd_status = "Download failed: " + err;
+                std::lock_guard<std::mutex> lk(S.mu);
+                S.installing = false;
+                S.progress = -1;
+                S.upd_status = "Download failed: " + err;
             }
-            PostMessageW(g.hwnd, WM_INSTALL_DONE, 0, 0);
+            PostMessageW(S.hwnd, WM_INSTALL_DONE, 0, 0);
             return;
         }
         std::string want = rel.sha256;
@@ -580,7 +771,8 @@ void install_update() {
             if (http::get_string(want.substr(5), body)) {
                 size_t i = 0;
                 want.clear();
-                while (i < body.size() && want.size() < 64 && std::isxdigit((unsigned char)body[i])) want += (char)std::tolower((unsigned char)body[i++]);
+                while (i < body.size() && want.size() < 64 && std::isxdigit((unsigned char)body[i]))
+                    want += (char)std::tolower((unsigned char)body[i++]);
             } else {
                 want.clear();
             }
@@ -589,23 +781,23 @@ void install_update() {
         if (!want.empty()) {
             std::string got;
             verified = app::sha256_file(dest, got) && got == want;
-            if (!verified) {
-                {
-                    std::lock_guard<std::mutex> lk(g.mu);
-                    g.installing = false;
-                    g.progress = -1;
-                    g.upd_status = "SHA-256 mismatch, installer deleted";
-                }
-                DeleteFileW(win::widen(dest).c_str());
-                PostMessageW(g.hwnd, WM_INSTALL_DONE, 0, 0);
-                return;
+        }
+        if (!want.empty() && !verified) {
+            {
+                std::lock_guard<std::mutex> lk(S.mu);
+                S.installing = false;
+                S.progress = -1;
+                S.upd_status = "SHA-256 mismatch, installer deleted";
             }
+            DeleteFileW(win::widen(dest).c_str());
+            PostMessageW(S.hwnd, WM_INSTALL_DONE, 0, 0);
+            return;
         }
         {
-            std::lock_guard<std::mutex> lk(g.mu);
-            g.upd_status = "Running the installer (silent)...";
+            std::lock_guard<std::mutex> lk(S.mu);
+            S.upd_status = "Running the installer (silent)...";
         }
-        PostMessageW(g.hwnd, WM_PROG, (WPARAM)-1, 0);
+        PostMessageW(S.hwnd, WM_PROG, (WPARAM)-1, 0);
         std::wstring cmd = L"\"" + win::widen(dest) + L"\" /VERYSILENT /SUPPRESSMSGBOXES /NORESTART";
         STARTUPINFOW si{};
         si.cb = sizeof(si);
@@ -619,70 +811,76 @@ void install_update() {
             CloseHandle(pi.hThread);
         }
         {
-            std::lock_guard<std::mutex> lk(g.mu);
-            g.installing = false;
-            g.progress = -1;
-            g.update_found = false;
-            g.upd_status = started && code == 0
+            std::lock_guard<std::mutex> lk(S.mu);
+            S.installing = false;
+            S.progress = -1;
+            S.update_found = false;
+            S.upd_status = started && code == 0
                                ? "Installed v" + rel.version + ". Restart the launcher to use it."
                                : "Installer failed (code " + std::to_string(code) + ")";
         }
-        PostMessageW(g.hwnd, WM_INSTALL_DONE, started && code == 0 ? 1 : 0, 0);
+        PostMessageW(S.hwnd, WM_INSTALL_DONE, started && code == 0 ? 1 : 0, 0);
     }).detach();
 }
 
-void pick_stockfish() {
-    wchar_t buf[MAX_PATH] = L"";
-    OPENFILENAMEW of{};
-    of.lStructSize = sizeof(of);
-    of.hwndOwner = g.hwnd;
-    of.lpstrFilter = L"Stockfish executable (*.exe)\0*.exe\0All files\0*.*\0";
-    of.lpstrFile = buf;
-    of.nMaxFile = MAX_PATH;
-    of.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
-    of.lpstrTitle = L"Choose the Stockfish executable";
-    if (GetOpenFileNameW(&of)) {
-        g.cfg.engine.path = win::narrow(buf);
-        cfg::save(win::config_path(), g.cfg);
-        g.footer = L"Saved Stockfish path";
-        repaint();
-    }
-}
-
-// --------------------------------------------------------------------------- window
+// ---------------------------------------------------------------- clicks
 void click(int id) {
+    int W = kWinW;
+    RECT cr;
+    if (S.hwnd && GetClientRect(S.hwnd, &cr)) W = cr.right;
     switch (id) {
-        case ID_TAB_HOME: g.page = P_HOME; break;
-        case ID_TAB_ENGINE: g.page = P_ENGINE; break;
-        case ID_TAB_HOTKEYS: g.page = P_HOTKEYS; break;
-        case ID_TAB_UPDATES: g.page = P_UPDATES; break;
-        case ID_LAUNCH: start_overlay(); break;
-        case ID_STOP: stop_overlay(); break;
+        case ID_TAB_HOME: S.page = P_HOME; break;
+        case ID_TAB_TOGGLES: S.page = P_TOGGLES; break;
+        case ID_TAB_HOTKEYS: S.page = P_HOTKEYS; break;
+        case ID_TAB_UPDATES: S.page = P_UPDATES; break;
+        case ID_MIN: ShowWindow(S.hwnd, SW_MINIMIZE); return;
+        case ID_CLOSE: PostMessageW(S.hwnd, WM_CLOSE, 0, 0); return;
+        case ID_EXIT: PostMessageW(S.hwnd, WM_CLOSE, 0, 0); return;
+        case ID_LAUNCH: start_overlay(); return;
+        case ID_STOP: stop_overlay(); return;
         case ID_TOGGLE_ARROWS:
-            g.cfg.show_arrows = !g.cfg.show_arrows;
-            cfg::save(win::config_path(), g.cfg);
-            g.footer = L"Saved: best-move arrows " + wstring(g.cfg.show_arrows ? L"on" : L"off") + L" (applied on next launch)";
+            S.cfg.show_arrows = !S.cfg.show_arrows;
+            cfg::save(win::config_path(), S.cfg);
+            S.footer_msg = wstring(L"Best-move arrows ") + (S.cfg.show_arrows ? L"ON" : L"OFF");
             break;
         case ID_TOGGLE_BAR:
-            g.cfg.show_bar = !g.cfg.show_bar;
-            cfg::save(win::config_path(), g.cfg);
-            g.footer = L"Saved: evaluation bar " + wstring(g.cfg.show_bar ? L"on" : L"off") + L" (applied on next launch)";
+            S.cfg.show_bar = !S.cfg.show_bar;
+            cfg::save(win::config_path(), S.cfg);
+            S.footer_msg = wstring(L"Evaluation bar ") + (S.cfg.show_bar ? L"ON" : L"OFF");
+            break;
+        case ID_TOGGLE_GAME:
+            S.cfg.game_check = !S.cfg.game_check;
+            cfg::save(win::config_path(), S.cfg);
+            S.footer_msg = wstring(L"Game check ") + (S.cfg.game_check ? L"ON" : L"OFF");
             break;
         case ID_CHECK: start_update_check(); return;
         case ID_INSTALL: install_update(); return;
-        case ID_AUTOCHECK: g.auto_check = !g.auto_check; break;
-        case ID_ENG_BROWSE: pick_stockfish(); return;
-        case ID_SELECT_BOARD: {
-            start_overlay();
-            g.footer = L"Pick the board with the overlay's board hotkey (default F8) on the game window";
-            break;
+        case ID_AUTOCHECK: S.auto_check = !S.auto_check; break;
+        case ID_HK_OVERLAY:
+        case ID_HK_ARROWS:
+        case ID_HK_BAR:
+        case ID_HK_SELECT:
+        case ID_HK_REANALYZE:
+        case ID_HK_QUIT: {
+            auto fields = hotkey_fields();
+            int idx = id - ID_HK_OVERLAY;
+            if (idx >= 0 && idx < (int)fields.size()) {
+                RECT row, val;
+                hotkey_rects(W, idx, row, val);
+                begin_edit(id, val, fields[idx].value);
+            }
+            return;
         }
+        default: return;
     }
     repaint();
 }
 
+// ---------------------------------------------------------------- window
 LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
         case WM_PAINT: {
             PAINTSTRUCT ps;
             HDC dc = BeginPaint(h, &ps);
@@ -703,35 +901,76 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             HDC dc = (HDC)wp;
             SetTextColor(dc, kAccent);
             SetBkColor(dc, kPanel2);
-            if (!g.edit_brush) g.edit_brush = CreateSolidBrush(kPanel2);
-            return (LRESULT)g.edit_brush;
+            if (!S.edit_brush) S.edit_brush = CreateSolidBrush(kPanel2);
+            return (LRESULT)S.edit_brush;
         }
+        case WM_NCHITTEST: {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            ScreenToClient(h, &p);
+            RECT cr;
+            GetClientRect(h, &cr);
+            if (p.y < kTitleH) {
+                RECT mn, cl;
+                title_btn_rects(cr.right, mn, cl);
+                if (PtInRect(&mn, p) || PtInRect(&cl, p)) return HTCLIENT;
+                return HTCAPTION;            // drag the window by the title bar
+            }
+            return HTCLIENT;
+        }
+        case WM_NCLBUTTONDBLCLK:
+            return 0;            // no maximize on a double click of the custom title bar
         case WM_LBUTTONDOWN: {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (g.edit) {
+            if (S.edit) {
                 RECT er;
-                GetWindowRect(g.edit, &er);
+                GetWindowRect(S.edit, &er);
                 POINT sp{p.x, p.y};
                 ClientToScreen(h, &sp);
                 if (!PtInRect(&er, sp)) commit_edit();
             }
-            for (const auto& kv : g.hit)
+            for (const auto& kv : S.hit)
                 if (PtInRect(&kv.second, p)) { click(kv.first); break; }
             return 0;
         }
+        case WM_MOUSEMOVE: {
+            POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
+            int id = 0;
+            for (const auto& kv : S.hit)
+                if (PtInRect(&kv.second, p)) { id = kv.first; break; }
+            if (id != S.hover) {
+                S.hover = id;
+                repaint();
+            }
+            TRACKMOUSEEVENT tme{};
+            tme.cbSize = sizeof(tme);
+            tme.dwFlags = TME_LEAVE;
+            tme.hwndTrack = h;
+            TrackMouseEvent(&tme);
+            return 0;
+        }
+        case WM_MOUSELEAVE:
+            if (S.hover) { S.hover = 0; repaint(); }
+            return 0;
         case WM_COMMAND: {
             int id = LOWORD(wp), code = HIWORD(wp);
             if (id == 9000 && code == EN_KILLFOCUS) { commit_edit(); repaint(); }
             return 0;
         }
         case WM_TIMER: {
-            if (g.running && g.proc && WaitForSingleObject(g.proc, 0) == WAIT_OBJECT_0) {
-                CloseHandle(g.proc);
-                g.proc = nullptr;
-                g.running = false;
-                g.footer = L"Overlay exited";
-                repaint();
+            bool need_paint = false;
+            if (S.running && S.proc && WaitForSingleObject(S.proc, 0) == WAIT_OBJECT_0) {
+                CloseHandle(S.proc);
+                S.proc = nullptr;
+                S.running = false;
+                S.status_line = L"Ready";
+                need_paint = true;
             }
+            if (S.running || S.installing) {
+                S.spin += 9.0f;
+                if (S.spin > 360.0f) S.spin -= 360.0f;
+                need_paint = true;
+            }
+            if (need_paint) repaint();
             return 0;
         }
         case WM_UPD:
@@ -739,18 +978,18 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_PROG: {
             int p = (int)wp;
-            if (p < 0) { g.installing = false; g.progress = -1; }
-            else g.progress = p;
+            if (p < 0) { S.installing = false; S.progress = -1; }
+            else S.progress = p;
             repaint();
             return 0;
         }
         case WM_INSTALL_DONE:
-            g.installing = false;
-            g.progress = -1;
+            S.installing = false;
+            S.progress = -1;
             repaint();
             return 0;
         case WM_DESTROY:
-            if (g.proc) TerminateProcess(g.proc, 0);
+            if (S.proc) TerminateProcess(S.proc, 0);
             PostQuitMessage(0);
             return 0;
     }
@@ -760,46 +999,49 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
-    g.cfg = cfg::load(win::config_path());
-    if (g.cfg.engine.path.empty()) {
+    Gdiplus::GdiplusStartupInput gsin;
+    ULONG_PTR gtok = 0;
+    Gdiplus::GdiplusStartup(&gtok, &gsin, nullptr);
+
+    S.cfg = cfg::load(win::config_path());
+    if (S.cfg.engine.path.empty()) {
         std::string sf = win::find_stockfish();
-        if (!sf.empty()) g.cfg.engine.path = sf;
+        if (!sf.empty()) S.cfg.engine.path = sf;
     }
-    g.f_logo = make_font(26, true);
-    g.f_sub = make_font(12, true);
-    g.f_title = make_font(22, true);
-    g.f_bold = make_font(15, true);
-    g.f_norm = make_font(15, false);
-    g.f_small = make_font(13, false);
+    S.f_edit = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
-    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.style = CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW;
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = nullptr;
-    wc.lpszClassName = L"NursultanLauncher";
+    wc.lpszClassName = L"R1ChessLauncher";
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassExW(&wc);
 
-    RECT wr{0, 0, 1010, 690};
-    AdjustWindowRectEx(&wr, WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, FALSE, 0);
-    HWND h = CreateWindowExW(0, wc.lpszClassName, L"NURSULTAN CLIENT - ChessVLM Launcher",
-                             WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
-                             wr.right - wr.left, wr.bottom - wr.top, nullptr, nullptr, inst, nullptr);
-    if (!h) return 1;
-    g.hwnd = h;
+    HWND h = CreateWindowExW(WS_EX_APPWINDOW, wc.lpszClassName, L"r1chess AI", WS_POPUP | WS_MINIMIZEBOX, CW_USEDEFAULT, CW_USEDEFAULT,
+                             kWinW, kWinH, nullptr, nullptr, inst, nullptr);
+    if (!h) {
+        Gdiplus::GdiplusShutdown(gtok);
+        return 1;
+    }
+    S.hwnd = h;
     ShowWindow(h, SW_SHOW);
     UpdateWindow(h);
-    SetTimer(h, 1, 400, nullptr);
+    SetTimer(h, 1, 60, nullptr);
 
-    if (g.cfg.engine.path.empty()) g.footer = L"Stockfish path is not set - open ENGINE and pick stockfish.exe";
+    if (S.auto_check && !S.checked_once) {
+        S.checked_once = true;
+        start_update_check();
+    }
 
     MSG msg;
     while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         TranslateMessage(&msg);
         DispatchMessageW(&msg);
     }
+    Gdiplus::GdiplusShutdown(gtok);
     return 0;
 }

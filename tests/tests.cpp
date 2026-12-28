@@ -235,6 +235,34 @@ static void test_arrows() {
     CHECK(kshape.total_len > 250);
     // blue colours only
     CHECK(arrow::kBlue.b > arrow::kBlue.r && arrow::kBlueLight.b > arrow::kBlueLight.r);
+
+    // arrow runs exactly from the centre of the piece's square to the centre of the target square
+    {
+        auto from_c = arrow::square_center_screen(chess::parse_square("e2"), q, false);
+        auto to_c = arrow::square_center_screen(chess::parse_square("e4"), q, false);
+        CHECK(std::abs(straight.front().x - from_c.x) < 0.01f && std::abs(straight.front().y - from_c.y) < 0.01f);
+        CHECK(std::abs(straight.back().x - to_c.x) < 0.01f && std::abs(straight.back().y - to_c.y) < 0.01f);
+        auto sh2 = arrow::arrow_shape(straight, 100.f);
+        CHECK(std::abs(sh2.path.front().x - from_c.x) < 0.01f && std::abs(sh2.path.front().y - from_c.y) < 0.01f);
+        // the tip of the head is the centre of the target square
+        float tip_y = 1e9;
+        for (const auto& p : sh2.head) tip_y = std::min(tip_y, p.y);
+        CHECK(std::abs(tip_y - to_c.y) < 0.5f);
+        // the tail is rounded: some shaft points sit behind the start centre
+        bool behind = false;
+        for (const auto& p : sh2.shaft) if (p.y > from_c.y + 1.0f) behind = true;
+        CHECK(behind);
+        // knight: the corner of the "Г" is the centre of the bend square (g3 for g1f3)
+        auto bend_c = arrow::square_center_screen(chess::parse_square("g3"), q, false);
+        CHECK(std::abs(knight[1].x - bend_c.x) < 0.01f && std::abs(knight[1].y - bend_c.y) < 0.01f);
+        auto g1_c = arrow::square_center_screen(chess::parse_square("g1"), q, false);
+        auto f3_c = arrow::square_center_screen(chess::parse_square("f3"), q, false);
+        CHECK(std::abs(knight.front().x - g1_c.x) < 0.01f && std::abs(knight.front().y - g1_c.y) < 0.01f);
+        CHECK(std::abs(knight.back().x - f3_c.x) < 0.01f && std::abs(knight.back().y - f3_c.y) < 0.01f);
+        // both legs are axis-aligned (a proper Г), not a diagonal
+        CHECK(std::abs(knight[0].x - knight[1].x) < 0.01f || std::abs(knight[0].y - knight[1].y) < 0.01f);
+        CHECK(std::abs(knight[1].x - knight[2].x) < 0.01f || std::abs(knight[1].y - knight[2].y) < 0.01f);
+    }
 }
 
 // --------------------------------------------------------------------------- CNN + board
@@ -319,7 +347,7 @@ static void test_pipeline() {
     CHECK(st.bar.valid && !st.site_bar && st.bar.label == "+0.20" && !st.bar.label_top);
     CHECK(st.arrows[0].shape.valid());
     // nothing else is drawn: no threat arrows, no coach strings
-    CHECK(st.label.find("ChessVLM 4.0") != std::string::npos);
+    CHECK(st.label.find("r1chess AI 4.1") != std::string::npos);
     CHECK(st.label.find("depth 14") != std::string::npos);
 
     // two best lines -> 2 arrows, the second lighter
@@ -368,6 +396,39 @@ static void test_pipeline() {
     p.on_board(mb);
     st = p.build(frame, {});
     CHECK(st.status == "checkmate" && st.label.find("checkmate") != std::string::npos);
+
+    // --- game-in-progress check: arrows only while a real game is going on
+    {
+        app::Pipeline gp;
+        gp.set_quad(q);
+        vision::BoardRead live = br;                 // legal position, game is on
+        gp.on_board(live);
+        std::vector<uci::Info> ls{l1};
+        auto s1 = gp.build(frame, ls);
+        CHECK(s1.game_active && s1.arrows.size() == 1);
+
+        // finished game (checkmate) -> no arrows
+        vision::BoardRead over = br;
+        over.placement = "7k/6Q1/6K1/8/8/8/8/8";
+        over.turn = "b";
+        gp.on_board(over);
+        auto s2 = gp.build(frame, ls);
+        CHECK(!s2.game_active && s2.arrows.empty() && s2.status == "checkmate");
+
+        // a broken reading (no black king) is not a game -> no arrows
+        vision::BoardRead broken = br;
+        broken.placement = "rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
+        broken.turn = "w";
+        gp.on_board(broken);
+        auto s3 = gp.build(frame, ls);
+        CHECK(!s3.game_active && s3.arrows.empty());
+
+        // the check can be switched off from the launcher
+        gp.check_game = false;
+        gp.on_board(live);
+        auto s4 = gp.build(frame, ls);
+        CHECK(s4.arrows.size() == 1);
+    }
 }
 
 // --------------------------------------------------------------------------- config
@@ -381,7 +442,7 @@ static void test_config() {
     s.hotkeys.select_board = "F8";
     s.hotkeys.quit_app = "F9";
     s.bbox[0] = 360; s.bbox[1] = 120; s.bbox[2] = 1000; s.bbox[3] = 760;
-    s.show_arrows = true; s.show_bar = false;
+    s.show_arrows = true; s.show_bar = false; s.game_check = false;
     // portable temp file: "C:\/tmp\/..." does not exist on Windows
     const std::string path = (std::filesystem::temp_directory_path() / "chessvlm_test.ini").string();
     CHECK(cfg::save(path, s));
@@ -390,7 +451,7 @@ static void test_config() {
     CHECK(r.engine.multipv == 3 && r.engine.movetime_ms == 1200 && r.engine.skill == 15);
     CHECK(r.hotkeys.toggle_overlay == "Ctrl+F1" && r.hotkeys.select_board == "F8");
     CHECK(r.bbox[0] == 360 && r.bbox[3] == 760);
-    CHECK(r.show_arrows && !r.show_bar);
+    CHECK(r.show_arrows && !r.show_bar && !r.game_check);
     int vk = 0, mods = 0;
     CHECK(cfg::parse_hotkey("Ctrl+F1", vk, mods) && vk == 0x70 && mods == 1);
     CHECK(cfg::parse_hotkey("F9", vk, mods) && vk == 0x78 && mods == 0);

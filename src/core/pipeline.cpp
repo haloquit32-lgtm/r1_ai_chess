@@ -41,9 +41,13 @@ OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Inf
     // --- board status
     chess::Board board = chess::Board::from_fen(st.fen);
     st.status = board.status();
+    // is a real game going on? a legal position (one king each, pawns not on the back
+    // ranks, the side that just moved is not in check) that is not already finished
+    st.game_active = board.valid() && !board.game_over();
 
     // --- blue best-move arrows (only the best lines, nothing else)
-    if (show_arrows) {
+    // with check_game on, nothing is drawn while there is no game in progress
+    if (show_arrows && (!check_game || st.game_active)) {
         float cell = arrow::cell_size(quad_);
         for (size_t i = 0; i < lines.size() && i < 5; ++i) {
             const uci::Info& in = lines[i];

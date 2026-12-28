@@ -3,8 +3,8 @@
 
 namespace str {
 
-inline constexpr const char* kAppTitle = "ChessVLM";
-inline constexpr const char* kLauncherTitle = "NURSULTAN CLIENT";
+inline constexpr const char* kAppTitle = "r1chess AI";
+inline constexpr const char* kLauncherTitle = "r1chess AI";
 inline constexpr const char* kLaunch = "LAUNCH";
 inline constexpr const char* kStop = "STOP";
 inline constexpr const char* kCheckForUpdates = "CHECK FOR UPDATES";

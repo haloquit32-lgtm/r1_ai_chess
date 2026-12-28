@@ -32,6 +32,7 @@ struct Settings {
     int bbox[4] = {0, 0, 0, 0};      // manual board rectangle; all zero = auto-detect
     bool show_arrows = true;
     bool show_bar = true;
+    bool game_check = true;          // arrows only while a real game is in progress
     std::string lang = "en";         // English only since v4.0 (kept for config compatibility)
 };
 

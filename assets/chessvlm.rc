@@ -3,8 +3,8 @@
 1 ICON "chessvlm.ico"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 4,0,0,0
- PRODUCTVERSION 4,0,0,0
+ FILEVERSION 4,1,0,0
+ PRODUCTVERSION 4,1,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -16,12 +16,12 @@ BEGIN
         BLOCK "040904b0"
         BEGIN
             VALUE "CompanyName", "haloquit32-lgtm"
-            VALUE "FileDescription", "ChessVLM - chess board recognition overlay"
-            VALUE "FileVersion", "4.0.0.0"
+            VALUE "FileDescription", "r1chess AI - chess board recognition overlay"
+            VALUE "FileVersion", "4.1.0.0"
             VALUE "InternalName", "chessvlm"
             VALUE "OriginalFilename", "chessvlm.exe"
-            VALUE "ProductName", "ChessVLM"
-            VALUE "ProductVersion", "4.0.0.0"
+            VALUE "ProductName", "r1chess AI"
+            VALUE "ProductVersion", "4.1.0.0"
         END
     END
     BLOCK "VarFileInfo"

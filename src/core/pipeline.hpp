@@ -23,6 +23,7 @@ struct OverlayState {
     bool show_arrows = true;
     bool show_bar = true;
     bool site_bar = false;           // the site's own eval bar is on screen -> ours is hidden
+    bool game_active = false;        // a real game is in progress (legal, not finished position)
     std::vector<arrow::Drawn> arrows;
     evalbar::Bar bar;
     std::string fen;
@@ -53,6 +54,7 @@ public:
     bool show_overlay = true;
     bool show_arrows = true;
     bool show_bar = true;
+    bool check_game = true;          // arrows only when the position is a live game
     evalbar::Config bar_cfg;
 
 private:

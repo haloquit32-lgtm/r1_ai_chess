@@ -138,8 +138,8 @@ Shape arrow_shape(const std::vector<Pt>& path_pts, float cell, float k) {
 
     float hl = std::min(cell * 0.62f * k, 0.55f * S);   // head length
     float hw = cell * 0.30f * k;                         // head half-width
-    float w0 = cell * 0.028f * k;                        // half-width at the tail
-    float w1 = cell * 0.090f * k;                        // half-width at the head base
+    float w0 = cell * 0.045f * k;                        // half-width at the tail
+    float w1 = cell * 0.095f * k;                        // half-width at the head base
     float s_head = std::max(S - hl * 0.78f, 1e-3f);      // the shaft runs into the head
 
     std::vector<Pt> left, right;
@@ -152,6 +152,11 @@ Shape arrow_shape(const std::vector<Pt>& path_pts, float cell, float k) {
     if (left.size() < 2) return sh;
     sh.shaft = left;
     for (auto it = right.rbegin(); it != right.rend(); ++it) sh.shaft.push_back(*it);
+    // rounded tail: a semicircle behind pts[0] (the exact centre of the piece's square)
+    for (int i = 7; i >= 1; --i) {
+        float a = 3.14159265358979f * (float)i / 8.0f;
+        sh.shaft.push_back(pts[0] + (nrm[0] * std::cos(a) - tang[0] * std::sin(a)) * w0);
+    }
 
     Pt tip = pts.back(), u = tang.back(), nn = nrm.back();
     Pt wing_l = tip - u * hl + nn * hw;

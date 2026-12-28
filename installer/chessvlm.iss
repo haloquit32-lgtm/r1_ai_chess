@@ -1,6 +1,6 @@
-; Inno Setup 6 script for ChessVLM 4.0 (C++ build).
+; Inno Setup 6 script for r1chess AI (C++ build).
 ; Built by .github/workflows/release.yml:
-;   ISCC.exe /DAppVersion=4.0 chessvlm.iss     (run inside the installer/ folder)
+;   ISCC.exe /DAppVersion=4.1 chessvlm.iss     (run inside the installer/ folder)
 ; Requires: ..\dist\ChessVLM\chessvlm.exe, NursultanClient.exe, data\cnn.bin, bin\stockfish\...
 
 #ifndef AppVersion
@@ -9,14 +9,14 @@
 
 [Setup]
 AppId={{3CE7A364-0950-49D2-B6B6-E5ED8540D974}
-AppName=ChessVLM
+AppName=r1chess AI
 AppVersion={#AppVersion}
-AppVerName=ChessVLM {#AppVersion}
+AppVerName=r1chess AI {#AppVersion}
 AppPublisher=haloquit32-lgtm
 AppPublisherURL=https://github.com/haloquit32-lgtm/r1_ai_chess
 AppSupportURL=https://github.com/haloquit32-lgtm/r1_ai_chess/issues
 DefaultDirName={autopf}\ChessVLM
-DefaultGroupName=ChessVLM
+DefaultGroupName=r1chess AI
 DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 OutputDir=Output
@@ -26,7 +26,7 @@ SolidCompression=yes
 WizardStyle=modern
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
-UninstallDisplayName=ChessVLM {#AppVersion}
+UninstallDisplayName=r1chess AI {#AppVersion}
 UninstallDisplayIcon={app}\NursultanClient.exe
 SetupIconFile=..\assets\chessvlm.ico
 CloseApplications=yes
@@ -41,9 +41,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\ChessVLM\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\NURSULTAN CLIENT"; Filename: "{app}\NursultanClient.exe"; WorkingDir: "{app}"; Comment: "ChessVLM {#AppVersion} launcher"
-Name: "{autodesktop}\NURSULTAN CLIENT"; Filename: "{app}\NursultanClient.exe"; WorkingDir: "{app}"; Tasks: desktopicon
-Name: "{autoprograms}\ChessVLM overlay"; Filename: "{app}\chessvlm.exe"; WorkingDir: "{app}"; Comment: "ChessVLM {#AppVersion} overlay"
+Name: "{autoprograms}\r1chess AI"; Filename: "{app}\NursultanClient.exe"; WorkingDir: "{app}"; Comment: "r1chess AI {#AppVersion} launcher"
+Name: "{autodesktop}\r1chess AI"; Filename: "{app}\NursultanClient.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\ChessVLM overlay"; Filename: "{app}\chessvlm.exe"; WorkingDir: "{app}"; Comment: "r1chess AI {#AppVersion} overlay"
 
 [Run]
-Filename: "{app}\NursultanClient.exe"; Description: "{cm:LaunchProgram,NURSULTAN CLIENT}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\NursultanClient.exe"; Description: "{cm:LaunchProgram,r1chess AI}"; Flags: nowait postinstall skipifsilent

@@ -24,7 +24,7 @@ namespace {
 std::string data_dir() { return win::exe_dir() + "\\data"; }
 
 void print_status(const app::OverlayState& st, const std::string& fen) {
-    std::printf("[ChessVLM] %s\n", st.label.c_str());
+    std::printf("[r1chess AI] %s\n", st.label.c_str());
     if (!fen.empty()) std::printf("           fen: %s\n", fen.c_str());
     for (size_t i = 0; i < st.arrows.size(); ++i)
         std::printf("           arrow %d: %s\n", (int)i + 1, st.arrows[i].uci.c_str());
@@ -37,7 +37,7 @@ void print_status(const app::OverlayState& st, const std::string& fen) {
 int run_live(HINSTANCE inst) {
     cfg::Settings settings = cfg::load(win::config_path());
     if (settings.engine.path.empty()) settings.engine.path = win::find_stockfish();
-    std::printf("%s %s - live overlay (NURSULTAN CLIENT)\n", str::kAppTitle, kAppVersion);
+    std::printf("%s %s - live overlay (r1chess AI)\n", str::kAppTitle, kAppVersion);
     std::printf("Hotkeys: %s overlay, %s arrows, %s bar, %s board area, %s reanalyze, %s quit\n",
                 settings.hotkeys.toggle_overlay.c_str(), settings.hotkeys.toggle_arrows.c_str(),
                 settings.hotkeys.toggle_bar.c_str(), settings.hotkeys.select_board.c_str(),
@@ -69,6 +69,7 @@ int run_live(HINSTANCE inst) {
     Pipeline pipe;
     pipe.show_arrows = settings.show_arrows;
     pipe.show_bar = settings.show_bar;
+    pipe.check_game = settings.game_check;
     bool manual_bbox = settings.bbox[2] > settings.bbox[0] && settings.bbox[3] > settings.bbox[1];
     if (manual_bbox) {
         pipe.set_quad({geom::Pt((float)settings.bbox[0], (float)settings.bbox[1]),
@@ -97,13 +98,13 @@ int run_live(HINSTANCE inst) {
                 int id = (int)msg.wParam;
                 if (id == win::Hotkeys::kToggleOverlay) {
                     pipe.show_overlay = !pipe.show_overlay;
-                    std::printf("[ChessVLM] overlay %s\n", pipe.show_overlay ? "on" : "off");
+                    std::printf("[r1chess AI] overlay %s\n", pipe.show_overlay ? "on" : "off");
                 } else if (id == win::Hotkeys::kToggleArrows) {
                     pipe.show_arrows = !pipe.show_arrows;
-                    std::printf("[ChessVLM] arrows %s\n", pipe.show_arrows ? "on" : "off");
+                    std::printf("[r1chess AI] arrows %s\n", pipe.show_arrows ? "on" : "off");
                 } else if (id == win::Hotkeys::kToggleBar) {
                     pipe.show_bar = !pipe.show_bar;
-                    std::printf("[ChessVLM] eval bar %s\n", pipe.show_bar ? "on" : "off");
+                    std::printf("[r1chess AI] eval bar %s\n", pipe.show_bar ? "on" : "off");
                 } else if (id == win::Hotkeys::kReanalyze) {
                     if (sf.running() && pipe.has_quad()) sf.set_position(pipe.position_fen());
                 } else if (id == win::Hotkeys::kSelectBoard) {
@@ -118,7 +119,7 @@ int run_live(HINSTANCE inst) {
                                        geom::Pt((float)settings.bbox[2], (float)settings.bbox[1]),
                                        geom::Pt((float)settings.bbox[2], (float)settings.bbox[3]),
                                        geom::Pt((float)settings.bbox[0], (float)settings.bbox[3])});
-                        std::printf("[ChessVLM] board area: %d,%d - %d,%d\n", settings.bbox[0], settings.bbox[1],
+                        std::printf("[r1chess AI] board area: %d,%d - %d,%d\n", settings.bbox[0], settings.bbox[1],
                                     settings.bbox[2], settings.bbox[3]);
                     }
                 } else if (id == win::Hotkeys::kQuit) {
@@ -142,12 +143,12 @@ int run_live(HINSTANCE inst) {
                 bool ok = pipe.detect(frame, manual_bbox ? bbox : nullptr);
                 if (ok) {
                     const auto& q = pipe.quad();
-                    std::printf("[ChessVLM] board found: (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f)\n", q[0].x,
+                    std::printf("[r1chess AI] board found: (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f) (%.0f,%.0f)\n", q[0].x,
                                 q[0].y, q[1].x, q[1].y, q[2].x, q[2].y, q[3].x, q[3].y);
                     std::fflush(stdout);
                 } else if (!printed_empty) {
                     printed_empty = true;
-                    std::printf("[ChessVLM] %s - waiting...\n", str::kBoardNotFound);
+                    std::printf("[r1chess AI] %s - waiting...\n", str::kBoardNotFound);
                     std::fflush(stdout);
                 }
             }
@@ -165,7 +166,7 @@ int run_live(HINSTANCE inst) {
                     pipe.on_board(br);
                     last_fen = fen;
                     if (sf.running()) sf.set_position(pipe.position_fen());
-                    std::printf("[ChessVLM] position: %s\n", fen.c_str());
+                    std::printf("[r1chess AI] position: %s\n", fen.c_str());
                     std::fflush(stdout);
                 }
             }
@@ -188,7 +189,7 @@ int run_live(HINSTANCE inst) {
     win::unregister_hotkeys(h);
     sf.quit();
     overlay.destroy();
-    std::printf("[ChessVLM] bye\n");
+    std::printf("[r1chess AI] bye\n");
     return 0;
 }
 
