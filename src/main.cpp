@@ -1,7 +1,7 @@
 // main.cpp — chessvlm.exe entry point.
 //   chessvlm.exe                 -> live overlay
 //   chessvlm.exe --overlay       -> live overlay
-//   chessvlm.exe --version       -> prints "r1chess AI 4.1"
+//   chessvlm.exe --version       -> prints "r1chess AI 4.3"
 //   chessvlm.exe --check-update  -> checks GitHub for a newer release
 //   chessvlm.exe --init-config   -> writes the default settings file
 #include <cstdio>
@@ -14,7 +14,7 @@
 #include "platform/win_util.hpp"
 
 #ifndef CHESSVLM_VERSION
-#define CHESSVLM_VERSION "4.1"
+#define CHESSVLM_VERSION "4.3"
 #endif
 
 int main(int argc, char** argv) {

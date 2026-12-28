@@ -29,6 +29,7 @@ add_library(cvcore STATIC
     src/core/boardreader.cpp
     src/core/boardfind.cpp
     src/core/pipeline.cpp
+    src/core/tracker.cpp
     src/core/config.cpp
     src/core/engine_lines.cpp
 )
@@ -53,7 +54,6 @@ if(WIN32)
         src/platform/http.cpp
         src/platform/hotkeys.cpp
         src/platform/engine_proc.cpp
-        src/platform/select_region.cpp
         assets/chessvlm.rc
     )
     target_link_libraries(chessvlm PRIVATE cvcore user32 gdi32 winhttp gdiplus ole32 shell32 shlwapi)

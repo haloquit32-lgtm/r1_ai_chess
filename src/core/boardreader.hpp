@@ -17,6 +17,8 @@ struct BoardRead {
     bool flipped = false;          // the board on screen was rotated 180 (black at the bottom)
     std::string placement;         // FEN placement only
     std::string turn = "w";        // from the last-move highlight when it can be read
+    bool turn_known = false;       // the highlight told the side to move (v3.6 last_turn != None)
+    std::string last_move;         // "e2e4" read from the two tinted squares ("" = unknown)
 };
 
 class BoardReader {

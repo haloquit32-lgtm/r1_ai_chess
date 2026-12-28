@@ -125,16 +125,58 @@ BoardRead BoardReader::read(const img::Image& warped) const {
     if (br.flipped) rotate180(raw, br.labels);
     else std::memcpy(br.labels, raw, sizeof(raw));
 
-    // side to move from the site's last-move highlight: the piece that just moved tells whose
-    // move it was; one piece on two tinted squares -> the other colour moves now.
+    // --- side to move + the move itself from the site's last-move highlight (v3.6
+    // cnn_vision._turn_from_highlight / _move_from_highlight). The site tints exactly two
+    // squares: `from` (now empty) and `to` (the piece that just moved sits there).
     auto hl = highlight_squares(warped);
     if (hl.size() == 2) {
-        int occupied = 0, last = 0;
+        int occupied = 0, first = 0, second = 0;
         for (auto& rc : hl) {
             int k = raw[rc.first][rc.second];
-            if (k) { ++occupied; last = k; }
+            if (k) {
+                if (!occupied) first = k;
+                else second = k;
+                ++occupied;
+            }
         }
-        if (occupied == 1) br.turn = (last <= 6) ? "b" : "w";
+        int k = 0;
+        if (occupied == 1) k = first;
+        else if (occupied == 2 && (first <= 6) == (second <= 6)) k = first;   // castling: king + rook
+        if (k) {
+            br.turn = (k <= 6) ? "b" : "w";
+            br.turn_known = true;
+        }
+        // the move (from -> to) in board orientation: labels are canonical after the flip,
+        // so the highlight cells are rotated the same way
+        auto canon = [&](std::pair<int, int> rc) {
+            return br.flipped ? std::make_pair(7 - rc.first, 7 - rc.second) : rc;
+        };
+        auto name_of = [](std::pair<int, int> rc) {
+            int r = rc.first, c = rc.second;      // row 0 = rank 8
+            return std::string(1, char('a' + c)) + std::string(1, char('8' - r));
+        };
+        std::vector<std::pair<int, int>> occ, emp;
+        for (auto& rc : hl) {
+            auto c = canon(rc);
+            (br.labels[c.first][c.second] ? occ : emp).push_back(c);
+        }
+        if (occ.size() == 1 && emp.size() == 1) {
+            br.last_move = name_of(emp[0]) + name_of(occ[0]);
+        } else if (occ.size() == 2) {
+            int k0 = br.labels[occ[0].first][occ[0].second];
+            int k1 = br.labels[occ[1].first][occ[1].second];
+            if ((k0 <= 6) == (k1 <= 6)) {
+                int ki = (k0 == 6 || k0 == 12) ? 0 : ((k1 == 6 || k1 == 12) ? 1 : -1);
+                if (ki >= 0) {
+                    auto to = occ[ki];
+                    int f = to.second;                       // file 0..7
+                    if (f == 2 || f == 6) {                  // castling: king came from e1/e8
+                        std::string from = std::string(1, 'e') + std::string(1, char('8' - to.first));
+                        br.last_move = from + name_of(to);
+                    }
+                }
+            }
+        }
     }
     br.placement = placement_from(br.labels);
     return br;

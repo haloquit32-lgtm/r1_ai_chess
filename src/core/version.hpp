@@ -8,7 +8,7 @@
 
 namespace app {
 
-inline constexpr const char* kAppVersion = "4.2";
+inline constexpr const char* kAppVersion = "4.3";
 inline constexpr const char* kAppName = "r1chess AI";
 inline constexpr const char* kLauncherName = "r1chess AI";
 inline constexpr const char* kRepo = "haloquit32-lgtm/r1_ai_chess";

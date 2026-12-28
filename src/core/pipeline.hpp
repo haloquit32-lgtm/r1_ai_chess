@@ -1,5 +1,6 @@
-// pipeline.hpp — joins the pieces: board quad -> CNN read -> FEN -> Stockfish lines ->
-// what the overlay has to draw (blue best-move arrows + the doubled eval bar).
+// pipeline.hpp — joins the pieces: board quad -> CNN read (or a locally detected move) ->
+// tracked game (BoardTracker) -> FEN -> Stockfish lines -> what the overlay draws
+// (blue best-move arrows + the doubled eval bar). Mechanics follow v3.6 live.py.
 #pragma once
 
 #include <string>
@@ -11,6 +12,7 @@
 #include "evalbar.hpp"
 #include "geom.hpp"
 #include "image.hpp"
+#include "tracker.hpp"
 #include "uci.hpp"
 
 namespace app {
@@ -28,6 +30,7 @@ struct OverlayState {
     evalbar::Bar bar;
     std::string fen;
     std::string status;              // "", "check", "checkmate", "stalemate", "draw", "invalid"
+    std::string tracker_status;      // "move", "reset ...", "invalid (position is not legal)", ...
     int depth = 0;
     std::string label;               // one status line for the overlay corner
 };
@@ -39,15 +42,23 @@ public:
     void clear_quad() { has_quad_ = false; }
     bool has_quad() const { return has_quad_; }
     const geom::Quad& quad() const { return quad_; }
-    // Detect the board in the frame (uses `bbox` if the user picked one). Keeps the quad.
-    bool detect(const img::Image& frame, const int* bbox = nullptr);
+    // Auto-detect the board in the frame (v3.6 find_board). Keeps the quad when found.
+    bool detect(const img::Image& frame);
 
-    // New board reading from the CNN (already canonical: rank 8 on top).
-    void on_board(const vision::BoardRead& br);
-    const std::string& placement() const { return placement_; }
+    // A CNN reading of the board (already canonical: rank 8 on top). `turn_known` = the
+    // image showed the side to move (last-move highlight), `last_move` = that highlight
+    // (uci from+to) when it can be read. Returns the tracker status string.
+    std::string on_board(const vision::BoardRead& br, bool turn_known = true,
+                         const std::string& last_move = "");
+    // A move found locally (no CNN read): pushes it onto the tracked game.
+    std::string on_move(const chess::Move& mv);
+    bool has_board() const { return tracker_.has(); }
+    const chess::Board& board() const { return tracker_.board(); }
+    void reset_board() { tracker_.clear(); }
+    void flip_turn() { tracker_.flip_turn(); }
     bool flipped() const { return flipped_; }
     std::string position_fen() const;
-    bool white_to_move() const { return turn_ == "w"; }
+    bool white_to_move() const { return tracker_.has() && tracker_.board().turn == chess::WHITE; }
 
     OverlayState build(const img::Image& frame, const std::vector<uci::Info>& lines) const;
 
@@ -58,10 +69,10 @@ public:
     evalbar::Config bar_cfg;
 
 private:
+    std::string tracker_status_;
     bool has_quad_ = false;
     geom::Quad quad_{};
-    std::string placement_ = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
-    std::string turn_ = "w";
+    BoardTracker tracker_;
     bool flipped_ = false;
 };
 

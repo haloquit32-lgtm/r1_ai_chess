@@ -9,24 +9,34 @@
 
 namespace app {
 
-bool Pipeline::detect(const img::Image& frame, const int* bbox) {
-    vision::BoardDetect d = vision::find_board(frame, bbox);
+bool Pipeline::detect(const img::Image& frame) {
+    vision::BoardDetect d = vision::find_board(frame);
     if (!d.ok) return false;
     quad_ = d.quad;
     has_quad_ = true;
     return true;
 }
 
-void Pipeline::on_board(const vision::BoardRead& br) {
-    placement_ = br.placement;
-    turn_ = br.turn.empty() ? "w" : br.turn;
+std::string Pipeline::on_board(const vision::BoardRead& br, bool turn_known, const std::string& last_move) {
+    // v3.6 _cnn_sync: without a highlight the side to move is the one the tracked game knows
+    std::string turn = turn_known ? (br.turn == "b" ? "b" : "w")
+                                  : (tracker_.has() && tracker_.board().turn == chess::BLACK ? "b" : "w");
+    chess::Board rec = chess::Board::from_placement(br.placement, turn);
     flipped_ = br.flipped;
+    auto res = tracker_.update(rec, turn_known, last_move);
+    tracker_status_ = res.second;
+    return res.second;
+}
+
+std::string Pipeline::on_move(const chess::Move& mv) {
+    auto res = tracker_.apply_move(mv);
+    tracker_status_ = res.second;
+    return res.second;
 }
 
 std::string Pipeline::position_fen() const {
-    // castling rights are inferred from the placement so Stockfish can suggest castling
-    chess::Board b = chess::Board::from_placement(placement_, turn_ == "b" ? "b" : "w");
-    return b.fen();
+    if (!tracker_.has()) return "";
+    return tracker_.board().fen();
 }
 
 OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Info>& lines) const {
@@ -34,14 +44,17 @@ OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Inf
     st.show_overlay = show_overlay;
     st.show_arrows = show_arrows;
     st.show_bar = show_bar;
-    st.fen = position_fen();
     st.flipped = flipped_;
+    st.tracker_status = tracker_status_;
     if (!has_quad_) return st;
     st.has_board = true;
     st.quad = quad_;
+    if (!tracker_.has()) return st;
+
+    const chess::Board& board = tracker_.board();
+    st.fen = board.fen();
 
     // --- board status (check / checkmate / stalemate / draw)
-    chess::Board board = chess::Board::from_placement(placement_, turn_ == "b" ? "b" : "w");
     st.status = board.status();
     // Is a real game going on? Decided from the board itself: a real position (both kings,
     // no pawns on the back ranks) that is not the initial setup (a move has been made) and
@@ -51,13 +64,16 @@ OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Inf
     const bool live = !check_game || st.game_active;
 
     // --- blue best-move arrows (only the best lines, nothing else)
-    // with check_game on, nothing is drawn until a move is made / while the game is over
+    // v3.6: a move that is not legal on the CURRENT board is a leftover of the previous
+    // position - never draw it.
     if (show_arrows && live) {
         float cell = arrow::cell_size(quad_);
         for (size_t i = 0; i < lines.size() && i < 5; ++i) {
             const uci::Info& in = lines[i];
             if (in.pv.empty()) continue;
-            std::string move = in.pv.empty() ? "" : in.pv[0];
+            const std::string& move = in.pv[0];
+            chess::Move mv = board.parse_uci(move);
+            if (mv.from < 0) continue;                 // not legal here -> stale line
             auto pts = arrow::arrow_path_screen(move, quad_, flipped_);
             if (pts.size() < 2) continue;
             arrow::Shape sh = arrow::arrow_shape(pts, cell);

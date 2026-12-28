@@ -12,6 +12,7 @@
 #include "core/arrow.hpp"
 #include "core/boardfind.hpp"
 #include "core/boardreader.hpp"
+#include "core/tracker.hpp"
 #include "core/chess.hpp"
 #include "core/config.hpp"
 #include "core/engine_lines.hpp"
@@ -352,7 +353,7 @@ static void test_cnn() {
         CHECK(br.flipped);
         CHECK(br.placement == "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R");
     }
-    // board detection on a 1920x1080 frame
+    // --- board detection (v3.6 find_board): the board finds itself, no manual area
     img::Image start = load_board("board_start.bin");
     img::Image board = img::resize(start, 640, 640);
     img::Image frame(1920, 1080, 3, 40);
@@ -367,14 +368,124 @@ static void test_cnn() {
     CHECK(std::abs(det.quad[0].x - 360) < 6 && std::abs(det.quad[0].y - 120) < 6);
     CHECK(std::abs(det.quad[2].x - 1000) < 6 && std::abs(det.quad[2].y - 760) < 6);
     CHECK(det.score > 0.9f);
-    // manual bbox wins
-    int bbox[4] = {360, 120, 1000, 760};
-    auto det2 = vision::find_board(frame, bbox);
-    CHECK(det2.ok && std::abs(det2.quad[1].x - 1000) < 1);
-    // random noise has no board
-    img::Image noise(1280, 720, 3);
-    for (size_t i = 0; i < noise.data.size(); ++i) noise.data[i] = (uint8_t)((i * 1103515245u + 12345u) >> 16);
-    CHECK(!vision::find_board(noise).ok);
+    CHECK(det.method == "contour");
+
+    // site-like layout: dark page, bright side panel, board on the left
+    {
+        img::Image site(1920, 1080, 3, 24);
+        for (int y = 0; y < 1080; ++y)
+            for (int x = 1120; x < 1900; ++x) {
+                uint8_t* p = site.at(x, y);
+                p[0] = p[1] = p[2] = 235;
+            }
+        img::Image b2 = img::resize(start, 900, 900);
+        for (int y = 0; y < 900; ++y)
+            for (int x = 0; x < 900; ++x) {
+                const uint8_t* s = b2.at(x, y);
+                uint8_t* d = site.at(40 + x, 70 + y);
+                d[0] = s[0]; d[1] = s[1]; d[2] = s[2];
+            }
+        auto d2 = vision::find_board(site);
+        CHECK(d2.ok);
+        CHECK(std::abs(d2.quad[0].x - 40) < 6 && std::abs(d2.quad[0].y - 70) < 6);
+        CHECK(std::abs(d2.quad[2].x - 940) < 6 && std::abs(d2.quad[2].y - 970) < 6);
+        // and the warped board reads back as the initial position
+        vision::BoardRead r2 = reader.read(vision::warp_board(site, d2.quad));
+        CHECK(r2.placement == "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR");
+    }
+
+    // no board on screen: the centred-square fallback, ok = false -> "board not found"
+    {
+        img::Image noise(1280, 720, 3);
+        for (size_t i = 0; i < noise.data.size(); ++i) noise.data[i] = (uint8_t)((i * 1103515245u + 12345u) >> 16);
+        auto dn = vision::find_board(noise);
+        CHECK(!dn.ok && dn.score < vision::kMinBoardScore);
+        CHECK(dn.method == "centered-square-fallback");
+    }
+}
+
+// --------------------------------------------------------------------------- tracker + diff
+static void test_tracker() {
+    std::printf("[tracker] board diff, local move detection, game tracker, castling\n");
+    img::Image start = load_board("board_start.bin");
+    img::Image italian = load_board("board_italian.bin");
+    // identical boards: nothing changed
+    CHECK(!vision::board_changed(start, start));
+    CHECK(!vision::any_cell_changed(start, start));
+    // another position: the changed squares are reported
+    CHECK(vision::board_changed(start, italian));
+    CHECK(vision::any_cell_changed(start, italian));
+
+    // one move drawn on the board: e2 -> e4 (copy the e2 cell onto e4)
+    img::Image e4 = start;
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            const uint8_t* src = start.at(4 * 100 + x, 6 * 100 + y);   // e2: file 4, rank 2 -> row 6
+            uint8_t* dst = e4.at(4 * 100 + x, 4 * 100 + y);            // e4: row 4
+            dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2];
+        }
+    // clear e2: fill with the plain square colour taken from a3 (row 5, file 0)
+    for (int y = 0; y < 100; ++y)
+        for (int x = 0; x < 100; ++x) {
+            const uint8_t* bg = start.at(0 * 100 + x, 5 * 100 + y);
+            uint8_t* dst = e4.at(4 * 100 + x, 6 * 100 + y);
+            dst[0] = bg[0]; dst[1] = bg[1]; dst[2] = bg[2];
+        }
+    CHECK(vision::board_changed(start, e4));
+
+    chess::Board sb = chess::Board::from_placement("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", "w");
+    auto mv = app::detect_simple_move(sb, start, e4, false);
+    CHECK(mv.has_value());
+    if (mv) CHECK(sb.move_uci(*mv) == "e2e4");
+    // a whole new position is not one move -> no local guess
+    chess::Board ib = chess::Board::from_placement("r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R", "w");
+    CHECK(!app::detect_simple_move(ib, start, italian, false).has_value());
+
+    // --- BoardTracker: the turn follows the moves
+    app::BoardTracker tr;
+    auto r1 = tr.update(sb, false, "");
+    CHECK(r1.second == "first frame");
+    chess::Board after_e4 = chess::Board::from_placement("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR", "b");
+    auto r2 = tr.update(after_e4, true, "");
+    CHECK(r2.second == "move");
+    CHECK(tr.board().turn == chess::BLACK);
+    CHECK(tr.board().fen().find(" b ") != std::string::npos);
+    // the same position again: unchanged
+    auto r3 = tr.update(after_e4, true, "");
+    CHECK(r3.second == "unchanged");
+    // a wrong guess of the side to move is corrected (black to move, but white moved)
+    chess::Board after_e5 = chess::Board::from_placement("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR", "b");
+    auto r4 = tr.update(after_e5, true, "");
+    CHECK(r4.second == "move");
+    CHECK(tr.board().turn == chess::WHITE);
+    // a broken reading (no black king) is rejected, the tracked game survives
+    chess::Board broken = chess::Board::from_placement("rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", "w");
+    auto r5 = tr.update(broken, true, "");
+    CHECK(r5.second.find("invalid") != std::string::npos);
+    CHECK(tr.board().fen().find("pppp1ppp") != std::string::npos);
+
+    // --- castling: the tracked board has no rights, O-O still has to be recognised
+    chess::Board cb = chess::Board::from_fen("r3k2r/8/8/8/8/8/8/R3K2R w - - 0 1");
+    auto cc = app::castling_candidates(cb);
+    CHECK(cc.size() == 2);
+    if (cc.size() == 2) {
+        CHECK(app::placement_of(cc[0].first) == "r3k2r/8/8/8/8/8/8/R4RK1");
+        CHECK(app::placement_of(cc[1].first) == "r3k2r/8/8/8/8/8/8/2KR3R");
+    }
+    app::BoardTracker tc;
+    tc.update(chess::Board::from_fen("r3k2r/8/8/8/8/8/8/R3K2R w - - 0 1"), true, "");
+    auto rc = tc.update(chess::Board::from_placement("r3k2r/8/8/8/8/8/8/R4RK1", "b"), true, "");
+    CHECK(rc.second == "move (castling)");
+    CHECK(tc.board().turn == chess::BLACK);
+
+    // --- the site highlight names the last move when a frame was missed
+    app::BoardTracker th;
+    th.update(chess::Board::from_placement("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", "w"), true, "");
+    // two moves happened between polls: e4 e5, highlight shows e7e5
+    auto rh = th.update(chess::Board::from_placement("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR", "w"),
+                        true, "e7e5");
+    CHECK(rh.second == "move (by highlight)");
+    CHECK(th.board().turn == chess::WHITE);
 }
 
 // --------------------------------------------------------------------------- pipeline
@@ -403,7 +514,7 @@ static void test_pipeline() {
     CHECK(st.bar.valid && !st.site_bar && st.bar.label == "+0.20" && !st.bar.label_top);
     CHECK(st.arrows[0].shape.valid());
     // nothing else is drawn: no threat arrows, no coach strings
-    CHECK(st.label.find("r1chess AI 4.2") != std::string::npos);
+    CHECK(st.label.find(std::string("r1chess AI ") + app::kAppVersion) != std::string::npos);
     CHECK(st.label.find("depth 14") != std::string::npos);
 
     // two best lines -> 2 arrows, the second lighter
@@ -471,13 +582,14 @@ static void test_pipeline() {
         auto s2 = gp.build(frame, ls);
         CHECK(!s2.game_active && s2.arrows.empty() && s2.status == "checkmate");
 
-        // a broken reading (no black king) is not a game -> no arrows
+        // a broken reading (no black king) is rejected: the last valid position stays
         vision::BoardRead broken = br;
         broken.placement = "rnbq1bnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR";
         broken.turn = "w";
-        gp.on_board(broken);
+        std::string st_broken = gp.on_board(broken);
+        CHECK(st_broken.find("invalid") != std::string::npos);
         auto s3 = gp.build(frame, ls);
-        CHECK(!s3.game_active && s3.arrows.empty());
+        CHECK(s3.status == "checkmate");          // still the checkmate position tracked before
 
         // the check can be switched off from the launcher
         gp.check_game = false;
@@ -489,15 +601,13 @@ static void test_pipeline() {
 
 // --------------------------------------------------------------------------- config
 static void test_config() {
-    std::printf("[config] switches + board area only (no engine binds, no editable hotkeys)\n");
+    std::printf("[config] switches only (no engine binds, no editable hotkeys, no board area)\n");
     cfg::Settings s;
-    s.bbox[0] = 360; s.bbox[1] = 120; s.bbox[2] = 1000; s.bbox[3] = 760;
     s.show_arrows = true; s.show_bar = false; s.game_check = false;
     // portable temp file: "C:\/tmp\/..." does not exist on Windows
     const std::string path = (std::filesystem::temp_directory_path() / "chessvlm_test.ini").string();
     CHECK(cfg::save(path, s));
     cfg::Settings r = cfg::load(path);
-    CHECK(r.bbox[0] == 360 && r.bbox[3] == 760);
     CHECK(r.show_arrows && !r.show_bar && !r.game_check);
     // defaults: everything on, fixed engine defaults (no binds)
     cfg::Settings d = cfg::defaults();
@@ -506,7 +616,8 @@ static void test_config() {
     // the old [engine] / [hotkeys] sections in an existing ini are ignored
     {
         std::ofstream f(path, std::ios::trunc);
-        f << "[engine]\npath=C:\\x\\sf.exe\nthreads=16\n[hotkeys]\ntoggle_overlay=Ctrl+F1\n[display]\narrows=1\nbar=1\ngamecheck=1\n";
+        f << "[engine]\npath=C:\\x\\sf.exe\nthreads=16\n[hotkeys]\ntoggle_overlay=Ctrl+F1\n"
+             "[board]\nbbox=10,20,30,40\n[display]\narrows=1\nbar=1\ngamecheck=1\n";
     }
     cfg::Settings o = cfg::load(path);
     CHECK(o.engine.path.empty() && o.engine.threads == 1);
@@ -538,6 +649,7 @@ int main(int argc, char** argv) {
     test_evalbar();
     test_arrows();
     test_cnn();
+    test_tracker();
     test_pipeline();
     test_config();
     std::printf("\n%d checks passed, %d failed\n", g_pass, g_fail);

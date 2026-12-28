@@ -67,18 +67,84 @@ Pt Homography::map(const Pt& p) const {
 
 img::Image warp_quad(const img::Image& src, const Quad& quad, int size) {
     Quad q = order_quad(quad);
-    Quad dst = {Pt(0, 0), Pt((float)size, 0), Pt((float)size, (float)size), Pt(0, (float)size)};
-    Homography H = Homography::from_points(dst, q);      // output pixel -> source pixel
     img::Image out(size, size, 3);
+    if (src.empty() || size <= 0) return out;
+    const int W = src.w, H = src.h;
+    const uint8_t* sp = src.data.data();
+    uint8_t* op = out.data.data();
+    const float fx0 = q[0].x, fx1 = q[1].x, fy0 = q[0].y, fy1 = q[2].y;
+    const bool axis = std::fabs(q[0].y - q[1].y) <= 0.75f && std::fabs(q[3].y - q[2].y) <= 0.75f &&
+                      std::fabs(q[0].x - q[3].x) <= 0.75f && std::fabs(q[1].x - q[2].x) <= 0.75f;
+    if (axis) {
+        // the usual chess-site layout: the board is axis-aligned -> separable bilinear scale
+        std::vector<int> ix0(size), ix1(size), iy0(size), iy1(size);
+        std::vector<float> tx(size), ty(size);
+        const float sx = (fx1 - fx0) / size, sy = (fy1 - fy0) / size;
+        for (int i = 0; i < size; ++i) {
+            float v = fx0 + (i + 0.5f) * sx - 0.5f;
+            v = v < 0 ? 0 : (v > W - 1 ? (float)(W - 1) : v);
+            int a = (int)v;
+            ix0[i] = a;
+            ix1[i] = std::min(a + 1, W - 1);
+            tx[i] = v - a;
+            float u = fy0 + (i + 0.5f) * sy - 0.5f;
+            u = u < 0 ? 0 : (u > H - 1 ? (float)(H - 1) : u);
+            int b = (int)u;
+            iy0[i] = b;
+            iy1[i] = std::min(b + 1, H - 1);
+            ty[i] = u - b;
+        }
+        for (int y = 0; y < size; ++y) {
+            const uint8_t* r0 = sp + (size_t)iy0[y] * W * 3;
+            const uint8_t* r1 = sp + (size_t)iy1[y] * W * 3;
+            const float fy = ty[y], gy = 1.0f - fy;
+            uint8_t* o = op + (size_t)y * size * 3;
+            for (int x = 0; x < size; ++x) {
+                const float fx = tx[x], gx = 1.0f - fx;
+                const uint8_t* p00 = r0 + (size_t)ix0[x] * 3;
+                const uint8_t* p10 = r0 + (size_t)ix1[x] * 3;
+                const uint8_t* p01 = r1 + (size_t)ix0[x] * 3;
+                const uint8_t* p11 = r1 + (size_t)ix1[x] * 3;
+                for (int c = 0; c < 3; ++c) {
+                    float top = p00[c] * gx + p10[c] * fx;
+                    float bot = p01[c] * gx + p11[c] * fx;
+                    float v = top * gy + bot * fy;
+                    o[x * 3 + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : (int)(v + 0.5f)));
+                }
+            }
+        }
+        return out;
+    }
+    // general case: perspective homography, incremental numerators
+    Quad dst = {Pt(0, 0), Pt((float)size, 0), Pt((float)size, (float)size), Pt(0, (float)size)};
+    Homography Hm = Homography::from_points(dst, q);     // output pixel -> source pixel
+    const double m0 = Hm.m[0], m1 = Hm.m[1], m2 = Hm.m[2], m3 = Hm.m[3], m4 = Hm.m[4], m5 = Hm.m[5],
+                 m6 = Hm.m[6], m7 = Hm.m[7], m8 = Hm.m[8];
     for (int y = 0; y < size; ++y) {
+        double yy = y + 0.5;
+        double ax = m1 * yy + m2, ay = m4 * yy + m5, aw = m7 * yy + m8;
+        uint8_t* o = op + (size_t)y * size * 3;
         for (int x = 0; x < size; ++x) {
-            Pt s = H.map(Pt((float)x + 0.5f, (float)y + 0.5f));
-            float c[3];
-            src.sample(s.x - 0.5f, s.y - 0.5f, c);
-            uint8_t* o = out.at(x, y);
-            o[0] = (uint8_t)std::lround(std::min(255.0f, std::max(0.0f, c[0])));
-            o[1] = (uint8_t)std::lround(std::min(255.0f, std::max(0.0f, c[1])));
-            o[2] = (uint8_t)std::lround(std::min(255.0f, std::max(0.0f, c[2])));
+            double xx = x + 0.5;
+            double w = m6 * xx + aw;
+            if (std::fabs(w) < 1e-12) w = 1e-12;
+            double sx = (m0 * xx + ax) / w - 0.5;
+            double sy = (m3 * xx + ay) / w - 0.5;
+            sx = sx < 0 ? 0 : (sx > W - 1 ? W - 1 : sx);
+            sy = sy < 0 ? 0 : (sy > H - 1 ? H - 1 : sy);
+            int x0 = (int)sx, y0 = (int)sy;
+            int x1 = x0 + 1 < W ? x0 + 1 : W - 1, y1 = y0 + 1 < H ? y0 + 1 : H - 1;
+            float fx = (float)(sx - x0), fy = (float)(sy - y0), gx = 1 - fx, gy = 1 - fy;
+            const uint8_t* p00 = sp + ((size_t)y0 * W + x0) * 3;
+            const uint8_t* p10 = sp + ((size_t)y0 * W + x1) * 3;
+            const uint8_t* p01 = sp + ((size_t)y1 * W + x0) * 3;
+            const uint8_t* p11 = sp + ((size_t)y1 * W + x1) * 3;
+            for (int c = 0; c < 3; ++c) {
+                float top = p00[c] * gx + p10[c] * fx;
+                float bot = p01[c] * gx + p11[c] * fx;
+                float v = top * gy + bot * fy;
+                o[x * 3 + c] = (uint8_t)(v < 0 ? 0 : (v > 255 ? 255 : (int)(v + 0.5f)));
+            }
         }
     }
     return out;

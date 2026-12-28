@@ -39,14 +39,9 @@ Settings load(const std::string& path) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-        // [engine] and [hotkeys] sections from old versions are ignored: no binds any more
-        if (section == "board") {
-            if (k == "bbox") {
-                int b[4] = {0, 0, 0, 0};
-                if (std::sscanf(v.c_str(), "%d,%d,%d,%d", &b[0], &b[1], &b[2], &b[3]) == 4)
-                    for (int i = 0; i < 4; ++i) s.bbox[i] = b[i];
-            }
-        } else if (section == "display") {
+        // [engine], [hotkeys] and [board] sections from old versions are ignored: no binds
+        // any more and no manual board area - the board finds itself
+        if (section == "display") {
             if (k == "arrows") s.show_arrows = v != "0";
             else if (k == "bar") s.show_bar = v != "0";
             else if (k == "gamecheck") s.game_check = v != "0";
@@ -59,7 +54,6 @@ bool save(const std::string& path, const Settings& s) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
     f << "; r1chess AI settings\n";
-    f << "[board]\nbbox=" << s.bbox[0] << "," << s.bbox[1] << "," << s.bbox[2] << "," << s.bbox[3] << "\n";
     f << "[display]\narrows=" << (s.show_arrows ? 1 : 0) << "\nbar=" << (s.show_bar ? 1 : 0)
       << "\ngamecheck=" << (s.game_check ? 1 : 0) << "\n";
     return (bool)f;

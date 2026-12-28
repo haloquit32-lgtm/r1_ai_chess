@@ -1,6 +1,6 @@
-// config.hpp — settings file (chessvlm.ini): overlay switches and the board area.
-// No engine binds and no editable hotkeys: the engine runs with fixed defaults and the
-// hotkeys are fixed; everything the overlay draws is on by default.
+// config.hpp — settings file (chessvlm.ini): overlay switches only.
+// No engine binds, no editable hotkeys and no manual board area: the board is found
+// automatically (v3.6 find_board); everything the overlay draws is on by default.
 #pragma once
 
 #include <map>
@@ -23,7 +23,6 @@ struct Hotkeys {            // fixed defaults, not editable in the launcher
     std::string toggle_overlay = "F1";
     std::string toggle_arrows = "F2";
     std::string toggle_bar = "F3";
-    std::string select_board = "F8";
     std::string reanalyze = "F5";
     std::string quit_app = "F9";
 };
@@ -31,7 +30,6 @@ struct Hotkeys {            // fixed defaults, not editable in the launcher
 struct Settings {
     EngineBinds engine;
     Hotkeys hotkeys;
-    int bbox[4] = {0, 0, 0, 0};      // manual board rectangle; all zero = auto-detect
     bool show_arrows = true;
     bool show_bar = true;
     bool game_check = true;          // arrows only while a real game is in progress

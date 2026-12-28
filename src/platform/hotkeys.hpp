@@ -12,7 +12,6 @@ struct Hotkeys {
     static constexpr int kToggleOverlay = 1;
     static constexpr int kToggleArrows = 2;
     static constexpr int kToggleBar = 3;
-    static constexpr int kSelectBoard = 4;
     static constexpr int kReanalyze = 5;
     static constexpr int kQuit = 6;
 };

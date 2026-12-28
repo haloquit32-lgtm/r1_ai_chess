@@ -24,7 +24,6 @@ inline constexpr const char* kTabSettings = "SETTINGS";
 inline constexpr const char* kHkToggleOverlay = "Toggle overlay";
 inline constexpr const char* kHkToggleArrows = "Toggle best-move arrows";
 inline constexpr const char* kHkToggleBar = "Toggle evaluation bar";
-inline constexpr const char* kHkSelectBoard = "Select board area";
 inline constexpr const char* kHkReanalyze = "Re-analyze now";
 inline constexpr const char* kHkQuit = "Quit";
 
