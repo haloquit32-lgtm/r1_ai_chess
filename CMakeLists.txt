@@ -35,6 +35,8 @@ add_library(cvcore STATIC
     src/core/engine_lines.cpp
 )
 target_include_directories(cvcore PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/src")
+# windows.h defines min()/max() macros that break std::min/std::max on MSVC
+target_compile_definitions(cvcore PUBLIC NOMINMAX)
 
 # --------------------------------------------------------------------------- tests (run on any OS)
 add_executable(chessvlm_tests tests/tests.cpp)
