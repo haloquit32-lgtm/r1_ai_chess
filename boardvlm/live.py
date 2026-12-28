@@ -383,16 +383,16 @@ def draw_sleek_arrow(frame_bgr: np.ndarray, quad_region, uci: str, rgb,
     Geometry + painting live in boardvlm/arrow_style.py.
     """
     k = ARROW_SCALE if scale is None else max(0.2, float(scale))
-    return arrow_style.draw_glow_arrow(frame_bgr, quad_region, uci, rgb, origin=origin,
-                                       flipped=flipped, alpha=alpha, anchors=anchors, scale=k)
+    return arrow_style.draw_solid_arrow(frame_bgr, quad_region, uci, rgb, origin=origin,
+                                        flipped=flipped, alpha=alpha, anchors=anchors, scale=k)
 
 
 def draw_sleek_arrow_tk(canvas, quad, origin, uci: str, rgb, flipped: bool = False,
                         anchors=None, scale: float | None = None, tags=None) -> None:
     """The same flat arrow on a Tk canvas: shaft polygons + tail oval + head triangle."""
     k = ARROW_SCALE if scale is None else max(0.2, float(scale))
-    arrow_style.draw_glow_arrow_tk(canvas, quad, origin, uci, rgb, flipped=flipped,
-                                   anchors=anchors, scale=k, tags=tags)
+    arrow_style.draw_solid_arrow_tk(canvas, quad, origin, uci, rgb, flipped=flipped,
+                                    anchors=anchors, scale=k, tags=tags)
 
 
 def draw_arrows(frame_bgr: np.ndarray, quad_region, arrows, origin=(0, 0), thickness: int | None = None,
