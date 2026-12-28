@@ -12,10 +12,8 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
     set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-# put every configuration's exe into <build>/bin (build/bin/Release for the Visual Studio generator)
-foreach(cfg DEBUG RELEASE RELWITHDEBINFO MINSIZEREL)
-    set(CMAKE_RUNTIME_OUTPUT_DIRECTORY_${cfg} "${CMAKE_BINARY_DIR}/bin")
-endforeach()
+# exes go to <build>/bin: build/bin/Release/... with the Visual Studio generator
+# (multi-config generators append the configuration subdirectory), build/bin/... on Linux
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 
 # --------------------------------------------------------------------------- core (portable)
