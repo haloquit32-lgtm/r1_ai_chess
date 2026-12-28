@@ -1,0 +1,94 @@
+name: release
+
+# Builds the Windows exe and publishes a GitHub Release.
+# Trigger: push a tag like v3.6  (git tag v3.6 && git push origin v3.6)
+# Or run it by hand from the Actions tab (workflow_dispatch).
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # needed for GITHUB_TOKEN to create the Release
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-exe:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install -q -r requirements.txt pyinstaller
+
+      - name: Check tag == boardvlm/version.py
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path boardvlm/version.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "version.py: $ver   ref: $env:GITHUB_REF_NAME"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$ver" -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match boardvlm/version.py ($ver). Bump the version and re-tag."
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Download Stockfish 17.1 (Windows avx2)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin/stockfish | Out-Null
+          $dst = "bin/stockfish/stockfish-windows-x86-64-avx2.exe"
+          if (Test-Path $dst) { Write-Host "Stockfish already in the repo"; exit 0 }
+          $url = "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-avx2.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/sf.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP/sf.zip" -DestinationPath "$env:RUNNER_TEMP/sf" -Force
+          $exe = Get-ChildItem "$env:RUNNER_TEMP/sf" -Recurse -Filter "stockfish-windows-x86-64-avx2.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Stockfish exe not found in the archive" }
+          Copy-Item $exe.FullName $dst
+          Get-Item $dst | Select-Object Name, Length
+
+      - name: Updater tests
+        shell: pwsh
+        run: python tests/test_v36.py
+
+      - name: Build exe (PyInstaller)
+        shell: pwsh
+        run: python -m PyInstaller --noconfirm --clean chessvlm.spec
+
+      - name: Smoke test the built exe
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/ChessVLM/chessvlm-live.exe)) { throw "chessvlm-live.exe was not built" }
+          $out = & dist/ChessVLM/chessvlm-live.exe --version 2>&1 | Out-String
+          Write-Host $out
+          if ($out -notmatch "chess-vlm $env:APP_VERSION") { throw "exe --version mismatch: $out" }
+
+      - name: Pack ChessVLM-win64.zip + sha256
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/ChessVLM -DestinationPath ChessVLM-win64.zip -Force
+          $h = (Get-FileHash ChessVLM-win64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  ChessVLM-win64.zip" | Out-File ChessVLM-win64.zip.sha256 -Encoding ascii -NoNewline
+          Write-Host (Get-Content ChessVLM-win64.zip.sha256)
+          Write-Host ("zip size: {0:N0} MB" -f ((Get-Item ChessVLM-win64.zip).Length / 1MB))
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          files: |
+            ChessVLM-win64.zip
+            ChessVLM-win64.zip.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          draft: false
+          prerelease: false

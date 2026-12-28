@@ -1,0 +1,369 @@
+"""Geometry only: find the board in a screenshot, warp it, cut it into tiles.
+
+Piece *types* are left to the VLM. This module is theme-agnostic: it relies on
+the 8x8 checkerboard alternation, not on colours of any particular chess site.
+"""
+from __future__ import annotations
+
+import os
+
+import cv2
+import numpy as np
+
+BOARD = 800  # size we warp the board to (8 * 100)
+
+
+def imread(path: str):
+    """cv2.imread that also works with non-ASCII paths (Cyrillic usernames on Windows)."""
+    try:
+        data = np.fromfile(path, dtype=np.uint8)
+        if data.size == 0:
+            return None
+        return cv2.imdecode(data, cv2.IMREAD_COLOR)
+    except Exception:
+        return cv2.imread(path, cv2.IMREAD_COLOR)
+
+
+def imwrite(path: str, img) -> bool:
+    """cv2.imwrite that also works with non-ASCII paths."""
+    ext = os.path.splitext(path)[1] or ".png"
+    ok, buf = cv2.imencode(ext, img)
+    if not ok:
+        return False
+    buf.tofile(path)
+    return True
+
+
+def order_points(pts: np.ndarray) -> np.ndarray:
+    """tl, tr, br, bl ordering."""
+    pts = pts.reshape(4, 2).astype(np.float32)
+    s = pts.sum(axis=1)
+    d = np.diff(pts, axis=1).ravel()
+    return np.array([pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]], dtype=np.float32)
+
+
+def warp_board(img: np.ndarray, quad: np.ndarray, size: int = BOARD) -> np.ndarray:
+    dst = np.array([[0, 0], [size, 0], [size, size], [0, size]], dtype=np.float32)
+    m = cv2.getPerspectiveTransform(order_points(quad), dst)
+    return cv2.warpPerspective(img, m, (size, size), flags=cv2.INTER_AREA)
+
+
+def square_means(warped: np.ndarray) -> np.ndarray:
+    """8x8x3 mean colour per square, row 0 = rank 8 (top of the image)."""
+    return cv2.resize(warped, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32)
+
+
+def _cell_colours(warped: np.ndarray, border_frac: float = 0.10) -> np.ndarray:
+    """(8,8,3) plain colour of every square: median of its border ring.
+
+    The ring is read instead of the whole cell because a piece sits in the middle: on a
+    differently coloured board a piece-covered square would tilt the light/dark split.
+    """
+    h, w = warped.shape[:2]
+    ch, cw = max(1, h // 8), max(1, w // 8)
+    b = max(1, int(round(min(ch, cw) * border_frac)))
+    g = warped[:ch * 8, :cw * 8].astype(np.float32).reshape(8, ch, 8, cw, -1)
+    g = g.transpose(0, 2, 1, 3, 4).reshape(8, 8, ch * cw, -1)      # (8,8,cell_px,channels)
+    ring = np.zeros((ch, cw), bool)
+    ring[:b, :] = ring[-b:, :] = ring[:, :b] = ring[:, -b:] = True
+    return np.median(g[:, :, ring.reshape(-1), :], axis=2).astype(np.float32)
+
+
+def checkerboard_score(warped: np.ndarray) -> float:
+    """1.0 = perfect alternation of two colours, ~0.5 = random noise.
+
+    Colour-agnostic: works for green, blue, purple, wooden, dark or black-and-white boards.
+    """
+    if max(warped.shape[:2]) > 256:          # the ring colours are the same at 200x200: cheaper
+        warped = cv2.resize(warped, (200, 200), interpolation=cv2.INTER_AREA)
+    cols = _cell_colours(warped).reshape(64, 3).astype(np.float32)
+    lum = cols.mean(axis=1)
+    lo, hi = float(lum.min()), float(lum.max())
+    if hi - lo < 6.0:  # uniform image (or the two colours are indistinguishable)
+        return 0.0
+    # 2-means in 1D (brightness): a few iterations from the min/max seeds — no cv2.kmeans
+    c0, c1 = lo, hi
+    for _ in range(6):
+        hi_mask = lum > (c0 + c1) / 2
+        if hi_mask.all() or (~hi_mask).all():
+            break
+        c0, c1 = float(lum[~hi_mask].mean()), float(lum[hi_mask].mean())
+    labels = (lum > (c0 + c1) / 2).reshape(8, 8)
+    parity = np.fromfunction(lambda r, c: (r + c) % 2, (8, 8)).astype(int)
+    agree = float((labels == parity).mean())
+    return float(max(agree, 1.0 - agree))
+
+
+def _square_border_colour(cell: np.ndarray, border: int = 8) -> np.ndarray:
+    """Median colour of the outer ring of a cell (the piece sits in the middle, so the ring is
+    the plain square colour; a highlight tints the whole square, ring included)."""
+    b = border
+    px = np.concatenate([cell[:b].reshape(-1, 3), cell[-b:].reshape(-1, 3),
+                         cell[:, :b].reshape(-1, 3), cell[:, -b:].reshape(-1, 3)])
+    return np.median(px, axis=0)
+
+
+def highlight_squares(warped: np.ndarray, threshold: float = 40.0, border: int = 8) -> list[tuple[int, int]]:
+    """(row, col) of squares tinted against the plain colour of their parity, row 0 = top.
+
+    Chess sites mark the last move by tinting its two squares. The plain colour of light/dark
+    squares is the median of the square borders; a tinted square stands out by more than
+    `threshold` (sum of |dBGR| over the channels). 0 squares = no highlight on this board.
+    """
+    h, w = warped.shape[:2]
+    ch, cw = h / 8.0, w / 8.0
+    cols = np.zeros((8, 8, 3), np.float32)
+    for r in range(8):
+        for c in range(8):
+            cell = warped[int(r * ch):int((r + 1) * ch), int(c * cw):int((c + 1) * cw)]
+            cols[r, c] = _square_border_colour(cell, border)
+    par = (np.arange(8)[:, None] + np.arange(8)[None, :]) % 2
+    out: list[tuple[int, int]] = []
+    for p in (0, 1):
+        base = np.median(cols[par == p], axis=0)
+        for r, c in np.argwhere(par == p):
+            if float(np.abs(cols[r, c] - base).sum()) > threshold:
+                out.append((int(r), int(c)))
+    return out
+
+
+def _mask_quads(gray: np.ndarray) -> list[np.ndarray]:
+    """Candidate quads from the bright 'board' region.
+
+    Chess sites draw a big bright square (the board) on a darker page. On screenshots with
+    side panels the Canny contours often merge the board with the panels into one huge
+    contour, so the contour pass alone misses the board. The connected component of the
+    bright mask is the board itself: its bounding box / rotated rectangle is a good quad.
+    """
+    out: list[np.ndarray] = []
+    h, w = gray.shape[:2]
+    side_min = 0.06 * min(h, w)                  # a board can be small (a widget, a mini window)
+    masks = []
+    for thr in (80, 125):
+        masks.append((gray > thr).astype(np.uint8) * 255)       # board brighter than the page
+        masks.append((gray < thr).astype(np.uint8) * 255)       # board darker than the page
+    for mask in masks:
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
+        if n <= 1:
+            continue
+        order = sorted(range(1, n), key=lambda i: int(stats[i, cv2.CC_STAT_AREA]), reverse=True)[:4]
+        for i in order:
+            x, y, ww, hh = (int(stats[i, 0]), int(stats[i, 1]),
+                            int(stats[i, 2]), int(stats[i, 3]))
+            if min(ww, hh) < side_min:
+                continue
+            if not 0.80 <= ww / max(1, hh) <= 1.25:    # a board is a square
+                continue
+            out.append(np.array([[x, y], [x + ww, y], [x + ww, y + hh], [x, y + hh]], dtype=np.float32))
+            comp = (lab == i).astype(np.uint8) * 255
+            cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            if not cnts:
+                continue
+            c = max(cnts, key=cv2.contourArea)
+            box = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+            out.append(box)
+    return out
+
+
+def _quad_candidates(gray: np.ndarray) -> list[np.ndarray]:
+    cands: list[np.ndarray] = []
+    variants = [
+        cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 30, 90),
+        cv2.Canny(cv2.GaussianBlur(gray, (5, 5), 0), 60, 160),
+    ]
+    min_area = 0.0015 * gray.shape[0] * gray.shape[1]     # ~ a 72x72 px square on a 1080p screen
+    for edges in variants:
+        edges = cv2.dilate(edges, np.ones((3, 3), np.uint8), iterations=2)
+        cnts, _ = cv2.findContours(edges, cv2.RETR_LIST, cv2.CHAIN_APPROX_SIMPLE)
+        for cnt in sorted(cnts, key=cv2.contourArea, reverse=True)[:40]:
+            if cv2.contourArea(cnt) < min_area:
+                break
+            peri = cv2.arcLength(cnt, True)
+            for eps in (0.02, 0.04, 0.06):
+                ap = cv2.approxPolyDP(cnt, eps * peri, True)
+                if len(ap) == 4 and cv2.isContourConvex(ap):
+                    cands.append(ap.reshape(4, 2))
+                    break
+    cands.extend(_mask_quads(gray))
+    return cands
+
+
+_PARITY = np.fromfunction(lambda r, c: (r + c) % 2, (8, 8)).astype(bool).ravel()
+_REFINE_PX = 200          # the grid is warped to 200x200 while refining (cheap)
+_SCREEN_PX = 200          # candidate quads are compared on a 200x200 warp (cheap)
+
+
+def _grid_metric(img: np.ndarray, quad: np.ndarray) -> float:
+    """How well the quad edges land on the 8x8 grid: mean contrast across the 14 inner lines.
+
+    A quad shifted by a few pixels still alternates light/dark, so the plain checkerboard
+    score stays high and cannot tell a good quad from a slightly shifted one. Measured on
+    thin strips on both sides of every inner line the contrast is maximal when the lines
+    sit exactly on the square borders. Works for any board colours (contrast is absolute
+    brightness difference) and ignores the piece in the middle of a square.
+    """
+    dst = np.array([[0, 0], [_REFINE_PX, 0], [_REFINE_PX, _REFINE_PX], [0, _REFINE_PX]], np.float32)
+    m = cv2.getPerspectiveTransform(order_points(quad), dst)
+    warped = cv2.warpPerspective(img, m, (_REFINE_PX, _REFINE_PX), flags=cv2.INTER_LINEAR)
+    w = cv2.cvtColor(warped, cv2.COLOR_BGR2GRAY).astype(np.float32)
+    c = _REFINE_PX // 8
+    g = w[:c * 8, :c * 8].reshape(8, c, 8, c)          # (cell row, y, cell col, x)
+    off = max(1, int(round(c * 0.12)))
+    pad = max(1, int(round(c * 0.12)))
+    inner = g[:, pad:c - pad, :, :]
+    left = inner[:, :, :, :off].mean(axis=(1, 3))        # strip at the left edge of every cell
+    right = inner[:, :, :, -off:].mean(axis=(1, 3))
+    innerc = g[:, :, :, pad:c - pad]
+    top = innerc[:, :off, :, :].mean(axis=(1, 3))
+    bottom = innerc[:, -off:, :, :].mean(axis=(1, 3))
+    v = np.abs(right[:, :-1] - left[:, 1:])               # 7 inner vertical lines x 8 segments
+    hline = np.abs(bottom[:-1, :] - top[1:, :])           # 7 inner horizontal lines x 8 segments
+    return float((v.sum() + hline.sum()) / (v.size + hline.size))
+
+
+def _refine_quad(img: np.ndarray, quad: np.ndarray, steps=(16, 8, 4, 2, 1)) -> np.ndarray:
+    """Coordinate descent on the 4 edges of an axis-aligned board quad (~20 ms)."""
+    q = order_points(quad)
+    x0, x1 = float(q[:, 0].min()), float(q[:, 0].max())
+    y0, y1 = float(q[:, 1].min()), float(q[:, 1].max())
+
+    def make(a, b, c, d):
+        return np.array([[a, c], [b, c], [b, d], [a, d]], dtype=np.float32)
+
+    best = _grid_metric(img, make(x0, x1, y0, y1))
+    for st in steps:
+        improved = True
+        while improved:
+            improved = False
+            for edge in range(4):
+                for sgn in (-1, 1):
+                    a, b, c, d = x0, x1, y0, y1
+                    if edge == 0:
+                        a += sgn * st
+                    elif edge == 1:
+                        b += sgn * st
+                    elif edge == 2:
+                        c += sgn * st
+                    else:
+                        d += sgn * st
+                    if b - a < 40 or d - c < 40:
+                        continue
+                    sc = _grid_metric(img, make(a, b, c, d))
+                    if sc > best + 1e-6:
+                        best, x0, x1, y0, y1 = sc, a, b, c, d
+                        improved = True
+
+    # sub-pixel finish (parabola through the 3 points around each edge): without it two
+    # captures of the same position can differ by 1 px and that reads as "the board changed"
+    for _ in range(2):
+        for edge in range(4):
+            base = [x0, x1, y0, y1]
+            vals = []
+            for delta in (-1.0, 0.0, 1.0):
+                v = list(base)
+                v[edge] += delta
+                vals.append(_grid_metric(img, make(*v)))
+            den = vals[0] - 2 * vals[1] + vals[2]
+            if abs(den) > 1e-6:
+                shift = float(np.clip(0.5 * (vals[0] - vals[2]) / den, -1.0, 1.0))
+                if edge == 0:
+                    x0 += shift
+                elif edge == 1:
+                    x1 += shift
+                elif edge == 2:
+                    y0 += shift
+                else:
+                    y1 += shift
+    return make(x0, x1, y0, y1)
+
+
+def find_board(img: np.ndarray, bbox: tuple[int, int, int, int] | None = None) -> dict:
+    """Locate the chessboard.
+
+    Returns {"quad": 4x2 array, "score": float, "warped": ndarray, "method": str}.
+    If `bbox` is given it is used as-is (manual override, wins over detection).
+    """
+    h, w = img.shape[:2]
+    if bbox is not None:
+        x0, y0, x1, y1 = bbox
+        quad = np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], dtype=np.float32)
+        warped = warp_board(img, quad)
+        return {"quad": quad, "score": checkerboard_score(warped), "warped": warped, "method": "manual-bbox"}
+
+    gray = cv2.cvtColor(img, cv2.COLOR_BGR2GRAY)
+    best = None
+    seen: set[tuple[int, ...]] = set()
+    for quad in _quad_candidates(gray):
+        quad = order_points(quad)
+        key = tuple((int(round(x)), int(round(y))) for x, y in quad)
+        if key in seen:                             # the same quad from Canny and from the mask
+            continue
+        seen.add(key)
+        sides = [float(np.linalg.norm(quad[i] - quad[(i + 1) % 4])) for i in range(4)]
+        if min(sides) < 40:                         # too tiny to be a board
+            continue
+        if max(sides) / max(1.0, min(sides)) > 1.45:   # a board is a square, not a panel or a line
+            continue
+        warped = warp_board(img, quad, _SCREEN_PX)
+        sc = checkerboard_score(warped)
+        if best is None or sc > best["score"]:
+            best = {"quad": quad, "score": sc, "method": "contour"}
+
+    if best is not None and best["score"] >= 0.70:
+        # snap the edges onto the real grid: a 10-25 px error is invisible to the checkerboard
+        # score but it smears the pieces across cell borders (and breaks the CNN reader)
+        q = best["quad"]
+        side = float(min(q[:, 0].max() - q[:, 0].min(), q[:, 1].max() - q[:, 1].min()))
+        steps = tuple(max(1, int(round(side * f))) for f in (0.02, 0.01, 0.005, 0.0025, 0.001, 0.0005))
+        quad = _refine_quad(img, q, steps=steps)
+        warped = warp_board(img, quad)
+        score = checkerboard_score(warped)
+        if score >= best["score"]:
+            return {"quad": quad, "score": score, "warped": warped, "method": best["method"]}
+        return {"quad": q, "score": best["score"], "warped": warp_board(img, q), "method": best["method"]}
+
+    # fallback: assume the board is a centred square covering the smaller side
+    side = min(h, w)
+    x0 = (w - side) // 2
+    y0 = (h - side) // 2
+    quad = np.array([[x0, y0], [x0 + side, y0], [x0 + side, y0 + side], [x0, y0 + side]], dtype=np.float32)
+    warped = warp_board(img, quad)
+    return {"quad": quad, "score": checkerboard_score(warped), "warped": warped, "method": "centered-square-fallback"}
+
+
+def make_tiles(warped: np.ndarray, grid: int = 2) -> list[dict]:
+    """Split the warped board into grid x grid tiles.
+
+    grid=1 -> whole board; grid=2 -> 4 quadrants (4x4 squares each);
+    grid=4 -> 16 tiles of 2x2 squares; grid=8 -> 8 strips of one rank.
+    Ranks/files are absolute (rank 8 at the top, file a at the left).
+    """
+    assert grid in (1, 2, 4, 8)
+    h, w = warped.shape[:2]
+    files = "abcdefgh"
+    n = 8 // grid  # squares per tile side
+    tiles = []
+    for ti in range(grid):
+        for tj in range(grid):
+            x0, x1 = tj * w // grid, (tj + 1) * w // grid
+            y0, y1 = ti * h // grid, (ti + 1) * h // grid
+            tiles.append({
+                "image": warped[y0:y1, x0:x1].copy(),
+                "top_rank": 8 - ti * n,
+                "bottom_rank": 8 - (ti + 1) * n + 1,
+                "left_file": files[tj * n],
+                "right_file": files[(tj + 1) * n - 1],
+                "rows": n,
+                "cols": n,
+            })
+    return tiles
+
+
+def save_tiles(tiles: list[dict], path_prefix: str) -> list[str]:
+    paths = []
+    for i, t in enumerate(tiles):
+        p = f"{path_prefix}_tile{i}_r{t['top_rank']}-{t['bottom_rank']}_{t['left_file']}-{t['right_file']}.png"
+        imwrite(p, t["image"])
+        paths.append(p)
+    return paths
