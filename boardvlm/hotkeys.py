@@ -81,6 +81,41 @@ def bind_title(text: str | None) -> str:
     return "+".join(out)
 
 
+def key_down(bind) -> bool:
+    """True while the key (with its modifiers, if any) is held right now.
+
+    v3.9: the threat map is shown while this returns True. Windows: GetAsyncKeyState,
+    which works without focus (same as the global hotkey). Other systems: always False.
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        parsed = parse_bind(bind)
+    except ValueError:
+        return False
+    if parsed is None:
+        return False
+    mods, vk = parsed
+    try:
+        import ctypes
+        u32 = ctypes.windll.user32
+        def _down(code: int) -> bool:
+            return bool(u32.GetAsyncKeyState(code) & 0x8000)
+        if not _down(vk):
+            return False
+        if mods & MOD_CONTROL and not (_down(0x11) or _down(0xA2) or _down(0xA3)):
+            return False
+        if mods & MOD_ALT and not (_down(0x12) or _down(0xA4) or _down(0xA5)):
+            return False
+        if mods & MOD_SHIFT and not (_down(0x10) or _down(0xA0) or _down(0xA1)):
+            return False
+        if mods & MOD_WIN and not (_down(0x5B) or _down(0x5C)):
+            return False
+        return True
+    except Exception:  # noqa: BLE001 - a key probe must never break the loop
+        return False
+
+
 class GlobalHotkey:
     """One global key (Windows) -> callback(). Works only while the object is started."""
 

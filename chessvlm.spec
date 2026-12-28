@@ -60,7 +60,7 @@ a_live = Analysis(  # noqa: F821
                    "boardvlm.cv_board", "boardvlm.arrow_reader", "boardvlm.arrow_style",
                    "boardvlm.hotkeys", "boardvlm.human_engine", "boardvlm.autoplay",
                    "boardvlm.think", "boardvlm.synth", "boardvlm.vision",
-                   "boardvlm.updater", "boardvlm.version"],
+                   "boardvlm.updater", "boardvlm.version", "boardvlm.coach"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["matplotlib", "pandas", "scipy", "PyQt5", "PySide2", "PySide6", "tkinter.test"],

@@ -62,6 +62,10 @@ jobs:
         shell: pwsh
         run: python tests/test_v36.py
 
+      - name: Coach & threat map tests (v3.9)
+        shell: pwsh
+        run: python tests/test_v39.py
+
       - name: Build exe (PyInstaller)
         shell: pwsh
         run: python -m PyInstaller --noconfirm --clean chessvlm.spec

@@ -21,7 +21,8 @@ import chess
 import cv2
 import numpy as np
 
-from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
+from . import arrow_reader, arrow_style, cv_board, fen_utils, hotkeys, synth, think
+from .coach import coach_lines, threat_map
 from .autoplay import drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
@@ -969,6 +970,24 @@ class Cv2Overlay:
             cv2.rectangle(img, (x0, y0), (x1 - 1, ys - 1), (28, 28, 28), -1)
         cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (60, 60, 60), 1)
 
+    @staticmethod
+    def _draw_threats(img: np.ndarray, threats: dict, quad, flipped: bool) -> np.ndarray:
+        """v3.9: threat map in the OpenCV window -- red tint on the attacked squares and
+        frames around the pieces in danger."""
+        out = img
+        mask = np.zeros(out.shape[:2], np.uint8)
+        for sq in threats.get("squares") or []:
+            pts = square_corners_screen(int(sq), quad, origin=(0, 0), flipped=flipped, inset=0.08)
+            cv2.fillPoly(mask, [np.array(pts, np.int32).reshape(-1, 1, 2)], 255)
+        if mask.any():
+            blended = out.copy()
+            blended[mask > 0] = (0.45 * blended[mask > 0] + 0.55 * np.array([50, 50, 200])).astype(np.uint8)
+            out = blended
+        for h in threats.get("hanging") or []:
+            pts = square_corners_screen(int(h["square"]), quad, origin=(0, 0), flipped=flipped, inset=0.03)
+            cv2.polylines(out, [np.array(pts, np.int32).reshape(-1, 1, 2)], True, (60, 60, 255), 3, cv2.LINE_AA)
+        return out
+
     def update(self, state: dict) -> None:
         frame = state.get("frame")
         if frame is None:
@@ -992,6 +1011,9 @@ class Cv2Overlay:
                                   flipped=bool(state.get("flipped")), scale=scale)
         else:
             img = frame.copy()
+        threats = state.get("threats")
+        if threats and quad is not None:
+            img = self._draw_threats(img, threats, quad, bool(state.get("flipped")))
         bar = state.get("eval_bar")
         if bar and quad is not None:
             self._draw_bar(img, bar, origin, bool(state.get("flipped")))
@@ -1143,6 +1165,51 @@ class TkOverlay:
                                       fill="#111111", outline="")
             c.tag_lower(rect, text_id)
 
+    def _draw_threats(self, c, threats: dict, quad, origin, flipped: bool) -> None:
+        """v3.9: threat map -- red tint on the squares the opponent attacks, a bright frame
+        around the pieces in danger, and a red arrow from the attacker to the target."""
+        for sq in threats.get("squares") or []:
+            pts = square_corners_screen(int(sq), quad, origin=origin, flipped=flipped, inset=0.08)
+            c.create_polygon(*[float(v) for p in pts for v in p], fill="#c83232",
+                             stipple="gray25", outline="")
+        for h in threats.get("hanging") or []:
+            pts = square_corners_screen(int(h["square"]), quad, origin=origin, flipped=flipped,
+                                        inset=0.03)
+            c.create_polygon(*[float(v) for p in pts for v in p], fill="", outline="#ff3c3c", width=3)
+        for frm, to in (threats.get("arrows") or [])[:6]:
+            uci = chess.square_name(int(frm)) + chess.square_name(int(to))
+            draw_sleek_arrow_tk(c, quad, origin, uci, (255, 70, 70), flipped, scale=0.55)
+        text = "  ".join(threats.get("text") or [])
+        if text:
+            tx = int(quad[1][0] + origin[0]) + 12
+            ty = int(quad[1][1] + origin[1]) + 12
+            tid = c.create_text(tx, ty, text=text, anchor="nw", fill="#ffffff",
+                                font=("Segoe UI", 11, "bold"))
+            bbox = c.bbox(tid)
+            if bbox:
+                rect = c.create_rectangle(bbox[0] - 6, bbox[1] - 3, bbox[2] + 6, bbox[3] + 3,
+                                          fill="#7a1414", outline="#ff3c3c")
+                c.tag_lower(rect, tid)
+
+    def _draw_coach(self, c, lines, quad, origin) -> None:
+        """v3.9: the coach panel -- a few lines of text next to the board."""
+        tx = int(quad[1][0] + origin[0]) + 14
+        ty = int(quad[1][1] + origin[1]) + 8
+        if tx > self.sw - 330:                 # no room on the right: put it under the board
+            tx = int(quad[3][0] + origin[0]) + 10
+            ty = int(quad[3][1] + origin[1]) + 10
+        head = c.create_text(tx, ty, text=think._t("ТРЕНЕР", "COACH"), anchor="nw",
+                             fill="#9fe0ff", font=("Segoe UI", 11, "bold"))
+        body = c.create_text(tx, ty + 22, text="\n".join(lines), anchor="nw", fill="#ffffff",
+                             font=("Segoe UI", 11), width=300)
+        b1, b2 = c.bbox(head), c.bbox(body)
+        if b1 and b2:
+            rect = c.create_rectangle(min(b1[0], b2[0]) - 8, b1[1] - 6,
+                                      max(b1[2], b2[2]) + 8, b2[3] + 6,
+                                      fill="#0f1a22", outline="#2a4a5a")
+            c.tag_lower(rect, head)
+            c.tag_lower(rect, body)
+
     def update(self, state: dict) -> None:
         c = self.canvas
         now = time.time()
@@ -1153,15 +1220,26 @@ class TkOverlay:
         bar = state.get("eval_bar")
         boxes = list(state.get("boxes") or [])
         label = state.get("label")
+        coach = list(state.get("coach") or [])
+        threats = state.get("threats")
+        tkey = None
+        if threats:
+            tkey = (tuple(threats.get("squares") or ()),
+                    tuple(h.get("square") for h in threats.get("hanging") or ()),
+                    tuple(tuple(a) for a in threats.get("arrows") or ()),
+                    tuple(threats.get("text") or ()))
         # the same picture as last frame -> do not touch the canvas at all (this is the hot path:
         # the overlay is redrawn 30-50 times a second, most of the time nothing has changed)
         key = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
                quad is not None, round(scale, 3),
-               (round(float(bar["share"]), 3), tuple(bar["rect"])) if bar else None)
+               (round(float(bar["share"]), 3), tuple(bar["rect"])) if bar else None,
+               tuple(coach), tkey)
         if key == self._sig:
             return
         self._sig = key
         c.delete("all")
+        if threats and quad is not None:
+            self._draw_threats(c, threats, quad, origin, flipped)
         if quad is not None:
             anchors = state.get("anchors") or {}
             for box in reversed(boxes):                       # best move drawn on top
@@ -1174,6 +1252,8 @@ class TkOverlay:
             self._draw_eval_bar(c, bar, flipped)
         if label:
             self._draw_label(c, label, quad, origin)
+        if coach and quad is not None:
+            self._draw_coach(c, coach, quad, origin)
 
     # -- loop ------------------------------------------------------------
     def attach(self, session) -> None:
@@ -1473,7 +1553,8 @@ class LiveSession:
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
                  bot: str = "stockfish", policy=None,
-                 human_guard: bool = True, human_guard_depth: int = 10, human_guard_cp: int = 80):
+                 human_guard: bool = True, human_guard_depth: int = 10, human_guard_cp: int = 80,
+                 coach: bool = True, threat_key: str | None = "M", threat_probe=None):
         self.grabber = grabber
         self.vision = vision
         self.sf_path = sf_path
@@ -1566,6 +1647,15 @@ class LiveSession:
         self._arrow_cand = None          # (ucis, time) of drawn arrows still being drawn
         self.hide_arrows = bool(hide_arrows)    # --hide-arrows: do not show the hint arrows
         self.model_enabled = True               # analysis on/off (kept for the API)
+        # ---- v3.9: the coach panel on screen + the threat map (hold the threat key) ----
+        self.coach_enabled = bool(coach)
+        tk = "" if threat_key is None else str(threat_key).strip()
+        try:
+            self.threat_key = tk if hotkeys.parse_bind(tk) is not None else ""
+        except ValueError:
+            self.threat_key = ""
+        self.threat_probe = threat_probe or hotkeys.key_down
+        self._threat_on = False
         # ---- v3.3: one drag per hotkey press (hotkey lives in live.py, not in a launcher) ----
         self._move_lock = threading.Lock()
         self._move_requests = 0
@@ -1992,6 +2082,35 @@ class LiveSession:
             return False
         return ("w" if self.board.turn else "b") != self._my_side()
 
+    # -- v3.9: coach on screen + threat map ---------------------------------
+    def _my_color(self) -> chess.Color:
+        return chess.WHITE if self._my_side() == "w" else chess.BLACK
+
+    def _coach(self) -> list[str]:
+        """Lines of the coach panel on screen (best move, eval, main line, warnings)."""
+        if not self.coach_enabled or self.board is None or not self.in_game():
+            return []
+        return coach_lines(self.board, self.engine.get(1), my_color=self._my_color())
+
+    def _threats(self) -> dict | None:
+        """Threat map while the threat key is held (default M); None otherwise."""
+        if not self.threat_key or self.board is None or not self.in_game():
+            self._threat_on = False
+            return None
+        try:
+            held = bool(self.threat_probe(self.threat_key))
+        except Exception:  # noqa: BLE001 - a probe error must never break the loop
+            held = False
+        if held != self._threat_on:
+            self._threat_on = held
+            title = hotkeys.bind_title(self.threat_key)
+            self.log(think._t(f"[угрозы] карта угроз: держи {title}",
+                              f"[threats] threat map: hold {title}")
+                     if held else think._t("[угрозы] карта угроз скрыта", "[threats] threat map hidden"))
+        if not held:
+            return None
+        return threat_map(self.board, my_color=self._my_color())
+
     def _label(self) -> str:
         if not self.engine:
             return self.status
@@ -2134,6 +2253,8 @@ class LiveSession:
             "turn": ("w" if self.board.turn else "b") if self.board is not None else None,
             "arrow_scale": self.arrow_scale,
             "eval_bar": self._eval_bar(),
+            "coach": self._coach(),
+            "threats": self._threats(),
         }
 
     def _detect_with_other_side(self, warp: np.ndarray,

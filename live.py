@@ -141,6 +141,12 @@ def main() -> int:
                         "'off' = no hotkey; e.g. ctrl+shift+p). Works on Windows.")
     p.add_argument("--hide-arrows", action="store_true",
                    help="start with the hint arrows hidden")
+    p.add_argument("--coach", choices=["on", "off"], default="on",
+                   help="v3.9: the coach panel on screen next to the board (best move, eval, "
+                        "main line, what is under attack); on = show (default), off = hide")
+    p.add_argument("--threat-key", default="M",
+                   help="v3.9: hold this key to show the threat map (squares the opponent attacks, "
+                        "your pieces in danger); default M, 'off' = no threat map. Works on Windows.")
     p.add_argument("--turn", choices=["w", "b"], default=None, help="side to move on the FIRST frame")
     p.add_argument("--castling", default="-", help="castling rights for the first frame, e.g. KQkq")
     p.add_argument("--en-passant", default="-")
@@ -325,6 +331,7 @@ def main() -> int:
         hide_arrows=a.hide_arrows,
         bot=a.bot, policy=policy,
         human_guard=(a.human_guard != "off"), human_guard_depth=a.human_guard_depth,
+        coach=(a.coach == "on"), threat_key=a.threat_key,
     )
 
     # v3.3: the hotkey is registered by this process itself (no launcher); one drag per press
@@ -375,6 +382,7 @@ def main() -> int:
     print(f"  backend={a.backend} model={a.model if a.backend != 'cnn' else 'cnn'} tiles={a.tiles} movetime={a.movetime or 'infinite'} "
           f"num_ctx={a.num_ctx} keep_alive={a.keep_alive} img_size={a.img_size} "
           f"local_moves={a.local_moves} overlay={type(overlay).__name__}")
+    print(f"  coach={a.coach}  threat map: hold {a.threat_key} (off = disabled)")
 
     try:
         if isinstance(overlay, live.TkOverlay):
