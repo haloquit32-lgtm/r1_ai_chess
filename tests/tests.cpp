@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -381,7 +382,8 @@ static void test_config() {
     s.hotkeys.quit_app = "F9";
     s.bbox[0] = 360; s.bbox[1] = 120; s.bbox[2] = 1000; s.bbox[3] = 760;
     s.show_arrows = true; s.show_bar = false;
-    const std::string path = "/tmp/chessvlm_test.ini";
+    // portable temp file: "C:\/tmp\/..." does not exist on Windows
+    const std::string path = (std::filesystem::temp_directory_path() / "chessvlm_test.ini").string();
     CHECK(cfg::save(path, s));
     cfg::Settings r = cfg::load(path);
     CHECK(r.engine.path == s.engine.path && r.engine.threads == 4 && r.engine.hash_mb == 512);
