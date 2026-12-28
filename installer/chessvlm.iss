@@ -1,7 +1,7 @@
-﻿; Inno Setup 6 script for ChessVLM (Windows installer).
+; Inno Setup 6 script for ChessVLM 4.0 (C++ build).
 ; Built by .github/workflows/release.yml:
-;   ISCC.exe /DAppVersion=3.8 chessvlm.iss     (run inside the installer/ folder)
-; Requires: ..\dist\ChessVLM\chessvlm-live.exe (PyInstaller one-dir build)
+;   ISCC.exe /DAppVersion=4.0 chessvlm.iss     (run inside the installer/ folder)
+; Requires: ..\dist\ChessVLM\chessvlm.exe, NursultanClient.exe, data\cnn.bin, bin\stockfish\...
 
 #ifndef AppVersion
   #define AppVersion "0.0"
@@ -18,8 +18,6 @@ AppSupportURL=https://github.com/haloquit32-lgtm/r1_ai_chess/issues
 DefaultDirName={autopf}\ChessVLM
 DefaultGroupName=ChessVLM
 DisableProgramGroupPage=yes
-; per-user install (no administrator rights): the folder must stay writable,
-; otherwise the built-in auto-updater cannot replace it when closing the app
 PrivilegesRequired=lowest
 OutputDir=Output
 OutputBaseFilename=ChessVLM-setup-{#AppVersion}
@@ -29,12 +27,11 @@ WizardStyle=modern
 ArchitecturesAllowed=x64
 ArchitecturesInstallIn64BitMode=x64
 UninstallDisplayName=ChessVLM {#AppVersion}
-UninstallDisplayIcon={app}\chessvlm-live.exe
+UninstallDisplayIcon={app}\NursultanClient.exe
 SetupIconFile=..\assets\chessvlm.ico
 CloseApplications=yes
 
 [Languages]
-Name: "russian"; MessagesFile: "compiler:Languages\Russian.isl"
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
 [Tasks]
@@ -44,8 +41,9 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 Source: "..\dist\ChessVLM\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
-Name: "{autoprograms}\ChessVLM"; Filename: "{app}\chessvlm-live.exe"; WorkingDir: "{app}"; Comment: "ChessVLM {#AppVersion}"
-Name: "{autodesktop}\ChessVLM"; Filename: "{app}\chessvlm-live.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\NURSULTAN CLIENT"; Filename: "{app}\NursultanClient.exe"; WorkingDir: "{app}"; Comment: "ChessVLM {#AppVersion} launcher"
+Name: "{autodesktop}\NURSULTAN CLIENT"; Filename: "{app}\NursultanClient.exe"; WorkingDir: "{app}"; Tasks: desktopicon
+Name: "{autoprograms}\ChessVLM overlay"; Filename: "{app}\chessvlm.exe"; WorkingDir: "{app}"; Comment: "ChessVLM {#AppVersion} overlay"
 
 [Run]
-Filename: "{app}\chessvlm-live.exe"; Description: "{cm:LaunchProgram,ChessVLM}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\NursultanClient.exe"; Description: "{cm:LaunchProgram,NURSULTAN CLIENT}"; Flags: nowait postinstall skipifsilent

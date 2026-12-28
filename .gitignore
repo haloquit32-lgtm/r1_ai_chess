@@ -1,26 +1,15 @@
-# Python
-__pycache__/
-*.pyc
-*.pyo
-
-# PyInstaller build output: the exe is built in CI (GitHub Actions), not committed
+# build output (the exes are built in CI, not committed)
 build/
 dist/
-
-# Stockfish binaries: CI downloads them; locally run setup_windows.ps1
-bin/stockfish/*
-!bin/stockfish/*.md
-!bin/stockfish/*.txt
-
-# Training data and caches (too big for git; tools/fetch_human_games.py rebuilds them)
-data/human/games_*.jsonl
-data/human/cache/
-data/human/*.log
-
-# Test output
-tests/out/
-
-# Local junk
-diag_*.png
 *.zip
 *.part
+
+# Stockfish binaries: CI downloads them into the package
+bin/stockfish/*.exe
+
+# local junk
+*.obj
+*.o
+*.pdb
+*.ilk
+diag_*.png
