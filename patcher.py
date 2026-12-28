@@ -1,22 +1,22 @@
 #!/usr/bin/env python3
-"""patcher.py — ставит исправления chess-vlm (клик-сквозной оверлей + ускорение).
+"""patcher.py -- applies the chess-vlm fixes (click-through overlay + speed-up).
 
-КАК ЗАПУСТИТЬ
-    1. Положите этот файл в папку chess-vlm (туда же, где live.py и папка boardvlm).
-    2. В VS Code: правый клик по patcher.py -> "Run Python File"
-       или в терминале:  python patcher.py
+HOW TO RUN
+    1. Put this file into the chess-vlm folder (next to live.py and the boardvlm folder).
+    2. In VS Code: right click on patcher.py -> "Run Python File"
+       or in a terminal:  python patcher.py
 
-ЧТО ДЕЛАЕТ
-    * копирует старые live.py, boardvlm/live.py, boardvlm/engine.py, boardvlm/cv_board.py
-      в папку patcher_backup/ (создаётся рядом, ничего не затирает);
-    * записывает новые версии этих файлов;
-    * проверяет, что файлы пишутся байт-в-байт как задумано (sha256) и компилируются;
-    * чистит __pycache__ (чтобы Python не подхватил старый .pyc).
+WHAT IT DOES
+    * copies the old live.py, boardvlm/live.py, boardvlm/engine.py, boardvlm/cv_board.py
+      into the patcher_backup/ folder (created next to it, nothing is overwritten);
+    * writes the new versions of those files;
+    * checks that the files are written byte for byte as intended (sha256) and compile;
+    * clears __pycache__ (so Python does not pick up an old .pyc).
 
-Повторный запуск безопасен: файлы просто перезапишутся теми же версиями.
+Running it again is safe: the files are simply rewritten with the same versions.
 
-Опции:
-    python patcher.py --check   только проверить, стоят ли уже изменения
+Options:
+    python patcher.py --check   only check whether the changes are already in place
     python patcher.py --no-backup
 """
 from __future__ import annotations
@@ -32,7 +32,7 @@ import py_compile
 
 PAYLOAD_SHA256 = 'ae5650d2fd999740d48f9516387eb18348258b4490a402a3a188d6d97f3e3695'
 
-# имя файла -> (sha256 содержимого, размер в байтах, число строк)
+# file name -> (sha256 of the content, size in bytes, number of lines)
 FILES = {
     'live.py': ('be8f166eb2ab784e1e19041bc832ae537f2928fc1ccd8f5ba47e46319c8f6fd6', 12503, 249),
     'boardvlm/live.py': ('9521a020800448b21dea8b6363644e583f214dfa17fd3b71e830b9f1c993a6d5', 39057, 964),
@@ -300,23 +300,23 @@ def _decode_payload() -> dict[str, str]:
     got = hashlib.sha256(blob).hexdigest()
     if got != PAYLOAD_SHA256:
         raise SystemExit(
-            "patcher.py повреждён: контрольная сумма встроенных данных не совпала.\n"
-            "  ожидалось: " + PAYLOAD_SHA256 + "\n  получилось: " + got + "\n"
-            "Скачайте файл заново (не копируйте текст через чат/буфер обмена)."
+            "patcher.py is damaged: the checksum of the embedded data does not match.\n"
+            "  expected: " + PAYLOAD_SHA256 + "\n  got: " + got + "\n"
+            "Download the file again (do not copy the text through a chat/clipboard)."
         )
     return json.loads(lzma.decompress(blob).decode("utf-8"))
 
 
 def _find_root() -> pathlib.Path:
-    """Папка chess-vlm: ищем рядом с patcher.py, потом на уровень выше."""
+    """The chess-vlm folder: look next to patcher.py, then one level up."""
     here = pathlib.Path(__file__).resolve().parent
     candidates = [here, *here.parents]
     for cand in candidates:
         if (cand / "boardvlm" / "live.py").is_file() and (cand / "live.py").is_file():
             return cand
     raise SystemExit(
-        "Не найдена папка chess-vlm (нет live.py и boardvlm/live.py).\n"
-        "Положите patcher.py в папку chess-vlm и запустите ещё раз."
+        "chess-vlm folder not found (no live.py and boardvlm/live.py).\n"
+        "Put patcher.py into the chess-vlm folder and run it again."
     )
 
 
@@ -325,26 +325,26 @@ def main(argv: list[str]) -> int:
     no_backup = "--no-backup" in argv
 
     root = _find_root()
-    print(f"папка проекта: {root}")
+    print(f"project folder: {root}")
     data = _decode_payload()
 
-    # 1) что уже стоит
+    # 1) what is already in place
     same = 0
     for name in FILES:
         path = root / name
         cur = path.read_bytes() if path.is_file() else b""
         if hashlib.sha256(cur).hexdigest() == FILES[name][0]:
             same += 1
-    print(f"уже пропатчено: {same}/{len(FILES)} файлов")
+    print(f"already patched: {same}/{len(FILES)} files")
     if check_only:
         for name in FILES:
             path = root / name
             cur = path.read_bytes() if path.is_file() else b""
             ok = hashlib.sha256(cur).hexdigest() == FILES[name][0]
-            print(f"  {'OK ' if ok else 'СТАРО'} {name}")
+            print(f"  {'OK ' if ok else 'OLD'} {name}")
         return 0 if same == len(FILES) else 1
 
-    # 2) бэкап
+    # 2) backup
     if not no_backup:
         backup = root / BACKUP_DIR
         for name in FILES:
@@ -353,9 +353,9 @@ def main(argv: list[str]) -> int:
                 dst = backup / name
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(src, dst)
-        print(f"бэкап старых файлов: {backup}")
+        print(f"backup of the old files: {backup}")
 
-    # 3) запись
+    # 3) writing
     for name, text in data.items():
         path = root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -363,24 +363,24 @@ def main(argv: list[str]) -> int:
         got = hashlib.sha256(path.read_bytes()).hexdigest()
         want = FILES[name][0]
         if got != want:
-            raise SystemExit(f"{name}: записанный файл не совпал с ожидаемым (sha256)")
-        print(f"  записан {name:<20} {FILES[name][1]:>5} байт, {FILES[name][2]:>4} строк")
+            raise SystemExit(f"{name}: the written file does not match the expected one (sha256)")
+        print(f"  written {name:<20} {FILES[name][1]:>5} bytes, {FILES[name][2]:>4} lines")
 
-    # 4) компиляция
+    # 4) compilation
     for name in FILES:
         py_compile.compile(str(root / name), doraise=True)
-    print("компиляция: OK")
+    print("compilation: OK")
 
-    # 5) старые .pyc в сторону
+    # 5) throw away the old .pyc files
     for cache in [root / "__pycache__", root / "boardvlm" / "__pycache__"]:
         if cache.is_dir():
             shutil.rmtree(cache, ignore_errors=True)
-    print("кэш __pycache__ очищен")
+    print("__pycache__ cleared")
 
     print()
-    print("ГОТОВО. Запускайте как раньше:")
+    print("DONE. Run it as before:")
     print("  python live.py --backend ollama --model qwen3-vl:8b")
-    print("В консоли должно быть: [overlay] click-through: on")
+    print("The log should say: [overlay] click-through: on")
     return 0
 
 

@@ -106,7 +106,7 @@ class Renderer:
             self.styles_alpha = sd["alpha"]
             self.styles_colour = sd["colour"]
             self.style_names = [str(x) for x in sd["names"]]
-        # центр силуэта каждой фигуры (вокруг него крутим/масштабируем «чужой набор фигур»)
+        # centre of the silhouette of every piece (we rotate/scale around it to imitate a "different piece set")
         self.center = []
         for k in range(N_CLASSES):
             ys, xs = np.nonzero(self.alpha[k] > 0.5)
@@ -160,8 +160,8 @@ class Renderer:
             if rng.random() < 0.55:
                 piece_tint = rng.uniform(0.80, 1.20, 3).astype(np.float32)
                 piece_gain = float(rng.uniform(0.82, 1.08))
-            # «другой набор фигур»: у сайта можно сменить вид фигур (в т.ч. короля) — силуэт
-            # тогда другой. Имитируем: масштаб/поворот/сдвиг спрайта и иногда обводка.
+            # "a different piece set": a site lets you change the look of the pieces (the king too) -
+            # the silhouette is different then. We imitate it: scale/rotate/shift the sprite and sometimes an outline.
             skin = None
             if rng.random() < 0.55:
                 skin = {

@@ -1,12 +1,12 @@
-"""Что видно на экране — словами (русский / English).
+"""What is on the screen, in words.
 
-`describe(img, det=None, rec=None)` -> текст: где доска, какого она размера и цвета, какие
-клетки подсвечены (последний ход), какие фигуры стоят (если есть распознавание `rec`),
-и какие ещё крупные объекты (панели, окна, кнопки) есть на экране вокруг доски.
+`describe(img, det=None, rec=None)` -> text: where the board is, how big and what colour it is,
+which squares are highlighted (the last move), which pieces stand there (when a recognition
+result `rec` is given), and which other big objects (panels, windows, buttons) are on the
+screen around the board.
 
-Запуск вручную:
+Run by hand:
     python -m boardvlm.scene screenshot.png
-    python -m boardvlm.scene screenshot.png --lang en
 """
 from __future__ import annotations
 
@@ -18,11 +18,11 @@ import numpy as np
 
 from . import cv_board, think
 
-# цветовые семейства: (русское имя, english name), ключ — оттенок OpenCV (0..179) или серый
+# Hue families of OpenCV (0..179); grey/white/black are handled separately by saturation
 _HUE_WORDS = [
-    (0, 10, ("красный", "red")), (10, 22, ("оранжевый", "orange")), (22, 35, ("жёлтый", "yellow")),
-    (35, 85, ("зелёный", "green")), (85, 100, ("бирюзовый", "teal")), (100, 130, ("синий", "blue")),
-    (130, 150, ("фиолетовый", "purple")), (150, 170, ("розовый", "pink")), (170, 181, ("красный", "red")),
+    (0, 10, "red"), (10, 22, "orange"), (22, 35, "yellow"),
+    (35, 85, "green"), (85, 100, "teal"), (100, 130, "blue"),
+    (130, 150, "purple"), (150, 170, "pink"), (170, 181, "red"),
 ]
 
 
@@ -31,25 +31,25 @@ def bgr_hex(bgr) -> str:
     return f"#{max(0, min(255, r)):02X}{max(0, min(255, g)):02X}{max(0, min(255, b)):02X}"
 
 
-def colour_word(bgr) -> tuple[str, str]:
-    """(русское, english) название цвета по BGR."""
+def colour_word(bgr) -> str:
+    """English colour name of a BGR triple."""
     px = np.uint8([[list(bgr[:3])]])
     h, s, v = cv2.cvtColor(px, cv2.COLOR_BGR2HSV)[0, 0]
     h, s, v = int(h), int(s), int(v)
     if s < 38:
         if v > 205:
-            return ("белый", "white")
+            return "white"
         if v < 70:
-            return ("чёрный", "black")
-        return ("серый", "grey")
+            return "black"
+        return "grey"
     if 10 <= h < 25 and v < 150:          # dim orange = wood/brown
-        return ("коричневый", "brown")
+        return "brown"
     if 15 <= h < 35 and s < 110 and v > 170:
-        return ("бежевый", "beige")
-    for lo, hi, (ru, en) in _HUE_WORDS:
+        return "beige"
+    for lo, hi, name in _HUE_WORDS:
         if lo <= h < hi:
-            return (ru, en)
-    return ("серый", "grey")
+            return name
+    return "grey"
 
 
 def board_theme(warped: np.ndarray) -> dict:
@@ -75,8 +75,10 @@ def _iou(a, b) -> float:
 def find_objects(img: np.ndarray, exclude_quad=None, limit: int = 6) -> list[dict]:
     """Big rectangular objects around the board (panels, windows, buttons).
 
-    Returns [{"bbox": (x0,y0,x1,y1) in the original image, "area": fraction of the screen,
-    "kind": "panel" | "strip" | "box"}] sorted by area, biggest first.
+    Returns a list of {"bbox": (x0, y0, x1, y1), "area": fraction of the screen, "kind": ...},
+    the biggest first.  The board itself (exclude_quad) is skipped, as are the near-duplicates
+    (IoU > 0.55).  kind: "panel" = tall, "strip" = very wide, "box" = the rest.
+    The image is first scaled down to <= 1000 px, so the speed does not depend on the screen.
     """
     h, w = img.shape[:2]
     f = min(1.0, 1000.0 / max(h, w))
@@ -136,53 +138,45 @@ def _sq_name(r: int, c: int, flipped: bool) -> str:
     return f + k
 
 
-def _size_word(side: int, screen_min: int) -> tuple[str, str]:
+def _size_word(side: int, screen_min: int) -> str:
     frac = side / max(1, screen_min)
     if frac >= 0.55:
-        return ("крупная", "large")
+        return "large"
     if frac >= 0.30:
-        return ("средняя", "medium")
+        return "medium"
     if frac >= 0.15:
-        return ("маленькая", "small")
-    return ("крошечная", "tiny")
+        return "small"
+    return "tiny"
 
 
 def describe(img: np.ndarray, det: dict | None = None, rec=None, objects: bool = True) -> str:
-    """Text description of what is on the screen (in think.get_lang() language)."""
+    """Text description of what is on the screen."""
     h, w = img.shape[:2]
     if det is None:
         det = cv_board.find_board(img)
-    T = think._t
-    lines = [T(f"Экран: {w}×{h} px.", f"Screen: {w}×{h} px.")]
+    lines = [f"Screen: {w}\u00d7{h} px."]
     score = float(det.get("score", 0.0))
     quad = det.get("quad")
     warped = det.get("warped")
     board_ok = quad is not None and score >= 0.9 and det.get("method") not in (None, "centered-square-fallback")
     if not board_ok:
-        lines.append(T(f"Доска: не найдена (уверенность {score:.2f}, способ {det.get('method')}).",
-                       f"Board: not found (confidence {score:.2f}, method {det.get('method')})."))
+        lines.append(f"Board: not found (confidence {score:.2f}, method {det.get('method')}).")
     else:
         q = np.asarray(quad, np.float32).reshape(4, 2)
         x0, y0 = float(q[:, 0].min()), float(q[:, 1].min())
         side = int(round(0.5 * ((q[:, 0].max() - x0) + (q[:, 1].max() - y0))))
-        sw_ru, sw_en = _size_word(side, min(h, w))
-        lines.append(T(
-            f"Доска: квадрат {side}×{side} px, левый верхний угол ({int(x0)}, {int(y0)}), "
-            f"занимает {100.0 * side / w:.0f}% ширины экрана; уверенность {score:.2f}.",
-            f"Board: a {side}×{side} px square, top-left corner ({int(x0)}, {int(y0)}), "
-            f"{100.0 * side / w:.0f}% of the screen width; confidence {score:.2f}."))
-        lines.append(T(
-            f"Размер доски на экране: {sw_ru}, клетка {side / 8:.0f} px.",
-            f"Board size on screen: {sw_en}, square {side / 8:.0f} px."))
+        sw_en = _size_word(side, min(h, w))
+        lines.append(
+            f"Board: a {side}\u00d7{side} px square, top-left corner ({int(x0)}, {int(y0)}), "
+            f"{100.0 * side / w:.0f}% of the screen width; confidence {score:.2f}.")
+        lines.append(f"Board size on screen: {sw_en}, square {side / 8:.0f} px.")
         if warped is not None:
             th = board_theme(warped)
             lw = colour_word(th["light"])
             dw = colour_word(th["dark"])
-            lines.append(T(
-                f"Тема доски: светлые клетки {bgr_hex(th['light'])} ({lw[0]}), "
-                f"тёмные {bgr_hex(th['dark'])} ({dw[0]}).",
-                f"Board theme: light squares {bgr_hex(th['light'])} ({lw[1]}), "
-                f"dark squares {bgr_hex(th['dark'])} ({dw[1]})."))
+            lines.append(
+                f"Board theme: light squares {bgr_hex(th['light'])} ({lw}), "
+                f"dark squares {bgr_hex(th['dark'])} ({dw}).")
             try:
                 hl = cv_board.highlight_squares(warped)
             except Exception:  # noqa: BLE001
@@ -192,17 +186,15 @@ def describe(img: np.ndarray, det: dict | None = None, rec=None, objects: bool =
             if len(names) == 2:
                 lm = getattr(rec, "last_move", None)
                 if isinstance(lm, str) and len(lm) >= 4:
-                    lines.append(T(f"Подсвечены клетки {names[0]} и {names[1]} — последний ход {lm[:2]}-{lm[2:4]}.",
-                                   f"Highlighted squares {names[0]} and {names[1]} — the last move {lm[:2]}-{lm[2:4]}."))
+                    lines.append(
+                        f"Highlighted squares {names[0]} and {names[1]} \u2014 the last move {lm[:2]}-{lm[2:4]}.")
                 else:
-                    lines.append(T(f"Подсвечены клетки {names[0]} и {names[1]} — так сайт помечает последний ход.",
-                                   f"Highlighted squares {names[0]} and {names[1]} — the site marks the last move this way."))
+                    lines.append(
+                        f"Highlighted squares {names[0]} and {names[1]} \u2014 the site marks the last move this way.")
             elif names:
-                lines.append(T(f"Подсвечены клетки: {', '.join(names)}.",
-                               f"Highlighted squares: {', '.join(names)}."))
+                lines.append(f"Highlighted squares: {', '.join(names)}.")
             else:
-                lines.append(T("Подсветки последнего хода не видно.",
-                               "No last-move highlight is visible."))
+                lines.append("No last-move highlight is visible.")
 
     board = getattr(rec, "board", None) if rec is not None else None
     if isinstance(board, chess.Board):
@@ -211,51 +203,40 @@ def describe(img: np.ndarray, det: dict | None = None, rec=None, objects: bool =
         bp = [p for p in pieces.values() if p.color == chess.BLACK]
 
         def _breakdown(side: list[chess.Piece]) -> str:
-            ru = {"P": "пешек", "N": "коней", "B": "слонов", "R": "ладей", "Q": "ферзей", "K": "королей"}
             en = {"P": "pawns", "N": "knights", "B": "bishops", "R": "rooks", "Q": "queens", "K": "kings"}
             out = []
             for t in (chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN, chess.KING):
                 n = sum(1 for p in side if p.piece_type == t)
                 if n:
                     sym = chess.piece_symbol(t).upper()
-                    out.append(f"{n} " + (en[sym] if think._en() else ru[sym]))
+                    out.append(f"{n} " + en[sym])
             return ", ".join(out)
 
-        lines.append(T(
-            f"Фигуры: {len(pieces)} (белых {len(wp)}, чёрных {len(bp)}), материал {think.material(board):+d}. "
-            f"Белые: {_breakdown(wp) or '—'}. Чёрные: {_breakdown(bp) or '—'}.",
+        lines.append(
             f"Pieces: {len(pieces)} (white {len(wp)}, black {len(bp)}), material {think.material(board):+d}. "
-            f"White: {_breakdown(wp) or '—'}. Black: {_breakdown(bp) or '—'}."))
+            f"White: {_breakdown(wp) or '\u2014'}. Black: {_breakdown(bp) or '\u2014'}.")
 
     if objects:
         ex = quad if board_ok else None
         objs = find_objects(img, exclude_quad=ex)
-        kinds = {"panel": ("панель", "panel"), "strip": ("полоса", "strip"), "box": ("прямоугольник", "box")}
         if objs:
             parts = []
             for o in objs:
                 x0, y0, x1, y1 = (int(round(v)) for v in o["bbox"])
-                k = kinds[o["kind"]]
-                if think._en():
-                    parts.append(f"{k[1]} {x1 - x0}×{y1 - y0} px at ({x0}, {y0}), {100 * o['area']:.1f}% of the screen")
-                else:
-                    parts.append(f"{k[0]} {x1 - x0}×{y1 - y0} px в ({x0}, {y0}), {100 * o['area']:.1f}% экрана")
-            lines.append(T("Кроме доски на экране: " + "; ".join(parts) + ".",
-                           "Besides the board the screen has: " + "; ".join(parts) + "."))
+                k = o["kind"]
+                parts.append(f"{k} {x1 - x0}\u00d7{y1 - y0} px at ({x0}, {y0}), {100 * o['area']:.1f}% of the screen")
+            lines.append("Besides the board the screen has: " + "; ".join(parts) + ".")
         else:
-            lines.append(T("Кроме доски крупных объектов на экране не видно.",
-                           "No other big objects are visible on the screen besides the board."))
+            lines.append("No other big objects are visible on the screen besides the board.")
     return "\n".join(lines)
 
 
 def main(argv: list[str] | None = None) -> int:
     import argparse
 
-    p = argparse.ArgumentParser(description="What is on the screen, in words (ru/en)")
+    p = argparse.ArgumentParser(description="What is on the screen, in words")
     p.add_argument("image")
-    p.add_argument("--lang", default="ru")
     a = p.parse_args(argv)
-    think.set_lang(a.lang)
     img = cv_board.imread(a.image)
     if img is None:
         print(f"cannot read {a.image}")

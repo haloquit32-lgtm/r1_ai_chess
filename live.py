@@ -68,8 +68,59 @@ def parse_box(s: str | None):
     return tuple(parts)
 
 
+class _Tee:
+    """Write to several text streams at once (the console, if any, plus the log file)."""
+
+    def __init__(self, *streams):
+        self._streams = [s for s in streams if s is not None]
+
+    def write(self, text):
+        for st in self._streams:
+            try:
+                st.write(text)
+                st.flush()
+            except Exception:  # noqa: BLE001 - a broken stream must never crash the app
+                pass
+        return len(text)
+
+    def flush(self):
+        for st in self._streams:
+            try:
+                st.flush()
+            except Exception:  # noqa: BLE001
+                pass
+
+    def isatty(self) -> bool:
+        return False
+
+    @property
+    def encoding(self) -> str:
+        return "utf-8"
+
+
+def setup_streams() -> None:
+    """The windowed exe has no console: mirror stdout/stderr into a log file.
+
+    %LOCALAPPDATA%/ChessVLM/chessvlm.log (the folder of boardvlm.updater.state_dir) is
+    rewritten on every start.  A normal `python live.py` run keeps the console output and
+    writes no log file.
+    """
+    if not getattr(sys, "frozen", False):
+        return
+    log = None
+    try:
+        path = updater.state_dir() / "chessvlm.log"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        log = open(path, "w", encoding="utf-8", buffering=1)
+    except Exception:  # noqa: BLE001
+        log = None
+    sys.stdout = _Tee(sys.stdout, log)
+    sys.stderr = _Tee(sys.stderr, log)
+
+
 def main() -> int:
-    p = argparse.ArgumentParser(description="Live chess assistant: screen -> Qwen-VL -> Stockfish -> arrows")
+    setup_streams()
+    p = argparse.ArgumentParser(description="Live chess assistant: screen -> CNN -> Stockfish -> arrows")
     p.add_argument("--engine", default=None, help="Stockfish binary (default: auto-find in bin/stockfish/ or PATH)")
     p.add_argument("--backend", choices=["cnn", "ollama", "openai", "mock"], default="cnn",
                    help="cnn = local network trained on your theme (default, ~8 ms per board); "
@@ -107,7 +158,7 @@ def main() -> int:
                         "the first arrow is already the right move)")
     p.add_argument("--side", choices=["w", "b"], default=None,
                    help="your colour: arrows for the opponent's move are drawn blue and labelled "
-                        "'соперник:' (default: auto - black when the board is flipped)")
+                        "'opponent:' (default: auto - black when the board is flipped)")
     p.add_argument("--settle-ms", type=int, default=50,
                    help="a board change must stay on screen this long before it is analysed "
                         "(default 50 ms: no reaction while a piece is still being dragged)")
@@ -124,10 +175,10 @@ def main() -> int:
     p.add_argument("--play-dry-run", action="store_true",
                    help="with --play: only print the move and its screen coordinates, "
                         "do not move the mouse")
-    p.add_argument("--lang", choices=["ru", "en"], default="ru",
-                   help="язык потока мыслей в консоли: ru (по умолчанию) или en / thought stream language")
+    p.add_argument("--lang", choices=["en", "ru"], default="en",
+                   help="deprecated: the app is English-only, the flag is ignored")
     p.add_argument("--no-think", action="store_true",
-                   help="не печатать русский поток мыслей в консоль (по умолчанию печатается)")
+                   help="do not print the thought stream to the log (it is printed by default)")
     p.add_argument("--no-opponent-arrows", dest="opponent_arrows", action="store_false", default=True,
                    help="show nothing while it is the opponent's move (instead of his blue arrow)")
     p.add_argument("--arrow-scale", type=float, default=0.70,
@@ -176,7 +227,7 @@ def main() -> int:
     p.add_argument("--update-now", action="store_true",
                    help="check, download and stage an update right now, then exit (no live loop)")
     a = p.parse_args()
-    think.set_lang(getattr(a, "lang", "ru"))
+    think.set_lang(getattr(a, "lang", "en"))
 
     # --- v3.6: --update-now is a standalone command, no engine/screen needed ---
     if a.update_now:
@@ -244,12 +295,12 @@ def main() -> int:
         print("board quad (x0,y0,x1,y1,x2,y2,x3,y3):", [int(v) for v in det["quad"].reshape(-1)])
         cv_board.imwrite("diag_screen.png", frame)
         cv_board.imwrite("diag_board.png", det["warped"])
-        print("saved diag_screen.png (что видит программа) and diag_board.png (выпрямленная доска)")
+        print("saved diag_screen.png (what the program sees) and diag_board.png (the straightened board)")
         if det["score"] < 0.90:
-            print("\n[!] доска не найдена (score < 0.90): окно перекрывает доску? Подвиньте/сверните его,")
-            print("    либо задайте --bbox x0,y0,x1,y1 (координаты экрана) и запустите --diagnose ещё раз.")
+            print("\n[!] board not found (score < 0.90): a window is covering the board? Move or minimise it,")
+            print("    or pass --bbox x0,y0,x1,y1 (screen coordinates) and run --diagnose again.")
             return 1
-        print("\n[ok] доска найдена — live-режим должен работать")
+        print("\n[ok] board found - live mode should work")
         return 0
 
     if a.once:
@@ -269,10 +320,10 @@ def main() -> int:
     if not ok:
         print("\n[!] " + msg + "\n", file=sys.stderr)
         if a.once or not a.wait or a.backend == "mock":
-            print("    (подсказка: live-режим умеет ждать Ollama сам — запустите его без --no-wait, "
-                  "а Ollama поднимите в другом окне)", file=sys.stderr)
+            print("    (hint: live mode can wait for Ollama itself - run it without --no-wait, "
+                  "and start Ollama in another window)", file=sys.stderr)
             return 2
-        print("жду, пока Ollama поднимется (Ctrl+C — выход)...", flush=True)
+        print("waiting for Ollama to come up (Ctrl+C exits)...", flush=True)
         try:
             while True:
                 time.sleep(3)
@@ -290,10 +341,10 @@ def main() -> int:
         print("[ok] CNN loaded (no server needed)", flush=True)
 
     if a.backend == "ollama" and not a.once and not a.diagnose:
-        print("прогреваю модель (первый ответ самый долгий)...", flush=True)
+        print("warming up the model (the first answer is the slowest)...", flush=True)
         t0 = time.time()
         vision.warmup()
-        print(f"[ok] модель в памяти ({time.time() - t0:.1f} с)", flush=True)
+        print(f"[ok] model is in memory ({time.time() - t0:.1f} s)", flush=True)
 
     # v3.4: human bot mode -- our policy network instead of Stockfish for the move choice
     policy = None
@@ -352,16 +403,16 @@ def main() -> int:
 
     print(f"chess-vlm live v{VERSION}  ({os.path.dirname(os.path.abspath(live.__file__))})")
     print("chess-vlm live: watching the screen. Esc closes the overlay, Ctrl+C stops.")
-    print("  ВАЖНО: окно терминала не должно перекрывать доску — программа читает экран.")
+    print("  IMPORTANT: the terminal window must not cover the board - the program reads the screen.")
     try:
         _f = grabber.grab()
         _det = cv_board.find_board(_f, bbox_region)
-        print(f"  [check] доска на экране: score={_det['score']:.2f} ({_det['method']})")
+        print(f"  [check] board on screen: score={_det['score']:.2f} ({_det['method']})")
         if _det["score"] < 0.90:
-            print("  [check] ДОСКА НЕ НАЙДЕНА: окно перекрывает её или доска не в фокусе. "
-                  "Подвиньте окно, либо задайте --bbox x0,y0,x1,y1 (координаты экрана).")
+            print("  [check] BOARD NOT FOUND: a window covers it or the board is not in focus. "
+                  "Move the window, or pass --bbox x0,y0,x1,y1 (screen coordinates).")
     except Exception as _e:  # noqa: BLE001
-        print(f"  [check] не удалось проверить экран: {_e}")
+        print(f"  [check] could not check the screen: {_e}")
     print("  one big arrow = the best move (green = your move, blue = the opponent's move);")
     print("  the arrow is shown from depth %d and updates at once as the search deepens." % a.min_depth)
     print("  arrow size: %.2f of the old look; thin eval bar: %s; drawn-arrow review: removed (v3.3)" % (

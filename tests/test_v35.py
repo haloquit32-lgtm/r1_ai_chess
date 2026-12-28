@@ -38,11 +38,11 @@ def _board_warp(seed: int = 5):
 
 
 def test_knight_l_geometry():
-    print("\n[v3.5] Г-образная стрелка коня: длинная нога первой, скруглённый угол 90°")
-    assert arrow_style.knight_bend_square(chess.G1, chess.F3) == chess.G3      # как на референсе
+    print("\n[v3.5] L-shaped knight arrow: the long leg first, a rounded 90 degree corner")
+    assert arrow_style.knight_bend_square(chess.G1, chess.F3) == chess.G3      # as on the reference
     assert arrow_style.knight_bend_square(chess.B1, chess.C3) == chess.B3
-    assert arrow_style.knight_bend_square(chess.A1, chess.C2) == chess.C1      # длинная нога по горизонтали
-    assert arrow_style.knight_bend_square(chess.E2, chess.E4) is None          # не конь
+    assert arrow_style.knight_bend_square(chess.A1, chess.C2) == chess.C1      # the long leg along the rank
+    assert arrow_style.knight_bend_square(chess.E2, chess.E4) is None          # not a knight
     assert arrow_style.knight_bend_square(chess.E2, chess.E3) is None
     assert arrow_style.knight_bend_square(chess.A1, chess.H8) is None
 
@@ -60,7 +60,7 @@ def test_knight_l_geometry():
 
 
 def test_shape_taper_and_head():
-    print("\n[v3.5] форма: сужающийся хвост, широкое основание головы, скошенный наконечник")
+    print("\n[v3.5] shape: tapering tail, wide head base, bevelled tip")
     cell = 100.0
     shp = arrow_style.arrow_shape(arrow_style.arrow_path_screen("e2e4", QUAD_WARP), cell, 0.70)
     assert shp is not None
@@ -91,7 +91,7 @@ def test_shape_taper_and_head():
 
 
 def test_glow_look():
-    print("\n[v3.5] вид: полупрозрачный хвост виден на тёмной клетке, градиент, свечение вокруг")
+    print("\n[v3.5] look: the semi-transparent tail is visible on a dark square, gradient, glow around")
     warp = _board_warp()
     img = live.draw_sleek_arrow(warp, QUAD_WARP, "e2e4", (60, 190, 60), alpha=0.9)
     diff = np.abs(img.astype(np.int32) - warp.astype(np.int32)).sum(2).astype(np.float32)
@@ -125,7 +125,7 @@ def test_glow_look():
 
 
 def test_reader_roundtrip():
-    print("\n[v3.5] детектор стрелок читает все наши стрелки (прямые, конь L, перевёрнутая доска)")
+    print("\n[v3.5] the arrow detector reads all our arrows (straight, knight L, flipped board)")
     warp = _board_warp()
     for uci in ("e2e4", "d2d4", "f1b5", "a2a3", "h2h4", "g1f3", "b1c3", "g1h3", "b1a3", "a7a8q"):
         img = live.draw_sleek_arrow(warp, QUAD_WARP, uci, (60, 190, 60), alpha=0.85)
@@ -151,7 +151,7 @@ def test_reader_roundtrip():
 
 
 def test_tk_arrow():
-    print("\n[v3.5] Tk-стрелка: градиентные срезы вдоль пути + наконечник + овал хвоста")
+    print("\n[v3.5] Tk arrow: gradient slices along the path + the head + the tail oval")
     class FakeCanvas:
         def __init__(self):
             self.items = []
@@ -179,7 +179,7 @@ def test_tk_arrow():
 
 
 def test_live_human_arrows():
-    print("\n[v3.5] live --bot human: две стрелки из политики (guard выключен для проверки формы)")
+    print("\n[v3.5] live --bot human: two arrows from the policy (the guard is off to check the shape)")
     import test_v34 as T34
     from boardvlm.cnn_vision import CnnVision
     from boardvlm.autoplay import NullMouse
@@ -212,7 +212,7 @@ def test_live_human_arrows():
         assert len(st["arrows"]) == 2, st["arrows"]
         for a in st["arrows"]:
             assert chess.Move.from_uci(a) in sess.board.legal_moves, a
-        assert "чел." in st["label"], st["label"]
+        assert "human" in st["label"], st["label"]
         # the overlay state still carries the two boxes with hex colours
         assert len(st["boxes"]) == 2
     finally:

@@ -447,7 +447,7 @@ def test_opponent_turn_arrows():
         sess.engine = {1: {"multipv": 1, "depth": 20, "pv": ["g1f3", "g8f6"],
                            "score_kind": "cp", "score": 25}}
         st = sess.state()
-        assert st["in_game"] is True and st["opponent_turn"] is False and st["label"].startswith("твой ход:"), st["label"]
+        assert st["in_game"] is True and st["opponent_turn"] is False and st["label"].startswith("your move:"), st["label"]
         assert st["arrows_hex"] == [live.ARROW_HEX[0], live.ARROW_HEX[1]]
         sess.board.push_san("Nf3")           # now it is black's move
         # v3.2: the engine dict still holds the search of the PREVIOUS position (e2e4) - that
@@ -457,11 +457,11 @@ def test_opponent_turn_arrows():
         sess.engine = {1: {"multipv": 1, "depth": 20, "pv": ["g8f6", "d2d4"],
                            "score_kind": "cp", "score": -20}}
         st = sess.state()
-        assert st["opponent_turn"] is True and st["label"].startswith("соперник:"), st["label"]
+        assert st["opponent_turn"] is True and st["label"].startswith("opponent:"), st["label"]
         assert st["arrows_hex"] == [live.ARROW_HEX_OPP[0], live.ARROW_HEX_OPP[1]]
         sess.my_side = "b"                   # playing black, same position: it is my move now
         st = sess.state()
-        assert st["opponent_turn"] is False and st["label"].startswith("твой ход:"), st["label"]
+        assert st["opponent_turn"] is False and st["label"].startswith("your move:"), st["label"]
         print("   labels/colours follow the side to move")
     finally:
         sess.close()

@@ -4,6 +4,8 @@
 How it works
     1. `latest_release(repo)` asks GitHub for the newest published release:
        GET https://api.github.com/repos/<owner>/<repo>/releases/latest
+       If the API is rate-limited (HTTP 403, 60 requests/hour per IP) or unreachable, it falls
+       back to `version.txt` on the main branch and builds the asset URL from the tag.
     2. `check_for_update(current)` compares the tag (`v3.7` -> 3.7) with the running version.
     3. `download_asset()` streams the Windows zip (ChessVLM-win64.zip) and checks its SHA-256
        (the `digest` field of the GitHub asset, or the `<asset>.sha256` file next to it).
@@ -46,6 +48,9 @@ from typing import Callable
 DEFAULT_REPO = "haloquit32-lgtm/r1_ai_chess"
 
 API_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
+# fallback when the API is rate-limited / blocked: the plain version file on the main branch
+RAW_VERSION_URL = "https://raw.githubusercontent.com/{repo}/main/version.txt"
+RELEASE_DOWNLOAD = "https://github.com/{repo}/releases/download/{tag}/{asset}"
 ASSET_NAME = "ChessVLM-win64.zip"
 EXE_NAME = "chessvlm-live.exe"
 USER_AGENT = "chess-vlm-updater"
@@ -164,37 +169,79 @@ def _headers(token: str | None = None) -> dict:
     return h
 
 
+def latest_from_raw(repo: str, timeout: float = 6.0, raw_url: str | None = None) -> Release | None:
+    """Newest release WITHOUT the GitHub API: read `version.txt` from the main branch.
+
+    The release asset URL is deterministic, so the API is not needed at all:
+        https://raw.githubusercontent.com/<repo>/main/version.txt
+        https://github.com/<repo>/releases/download/v<version>/ChessVLM-win64.zip
+    This is the fallback for the GitHub API rate limit (HTTP 403, 60 requests/hour per IP)
+    and for networks where api.github.com is blocked while github.com works.
+    """
+    import requests
+
+    url = raw_url or RAW_VERSION_URL.format(repo=repo.strip())
+    try:
+        r = requests.get(url, headers={"User-Agent": USER_AGENT}, timeout=timeout)
+    except Exception as e:  # noqa: BLE001
+        raise UpdateError(f"version.txt is unreachable: {e}") from e
+    if r.status_code >= 400:
+        raise UpdateError(f"version.txt: HTTP {r.status_code}")
+    m = re.search(r"\b(\d+(?:\.\d+)*)\b", r.text)
+    if not m:
+        raise UpdateError("version.txt has no version number")
+    version = m.group(1)
+    tag = "v" + version
+    zip_url = RELEASE_DOWNLOAD.format(repo=repo.strip(), tag=tag, asset=ASSET_NAME)
+    return Release(version=version, tag=tag, asset_url=zip_url, asset_name=ASSET_NAME,
+                   sha256=None, sha_url=zip_url + ".sha256", size=0, notes="",
+                   page_url=f"https://github.com/{repo.strip()}/releases/tag/{tag}", repo=repo)
+
+
 def latest_release(repo: str, timeout: float = 6.0, token: str | None = None,
-                   api_url: str | None = None) -> Release | None:
-    """GET the newest published release.  Raises UpdateError on HTTP / network problems."""
+                   api_url: str | None = None, raw_url: str | None = None) -> Release | None:
+    """Newest published release: the GitHub API first, `version.txt` as the fallback.
+
+    Raises UpdateError on HTTP / network problems.
+    """
     import requests
 
     url = api_url or API_LATEST.format(repo=repo.strip())
     try:
         r = requests.get(url, headers=_headers(token), timeout=timeout)
     except Exception as e:  # noqa: BLE001
-        raise UpdateError(f"GitHub недоступен: {e}") from e
-    if r.status_code == 404:
-        raise UpdateError(f"релизы не найдены: {repo} (репозиторий публичный? есть ли Release?)")
-    if r.status_code == 403:
-        raise UpdateError("GitHub API: превышен лимит запросов (60/час на IP), попробуйте позже")
-    if r.status_code >= 400:
-        raise UpdateError(f"GitHub API {r.status_code}: {r.text[:120]}")
+        api_err: Exception = UpdateError(f"GitHub is unreachable: {e}")
+    else:
+        if r.status_code == 404:
+            api_err = UpdateError(f"no releases found: {repo} (is the repository public? is there a Release?)")
+        elif r.status_code == 403:
+            api_err = UpdateError("GitHub API: rate limit exceeded (60 requests/hour per IP), try again later")
+        elif r.status_code >= 400:
+            api_err = UpdateError(f"GitHub API {r.status_code}: {r.text[:120]}")
+        else:
+            try:
+                payload = r.json()
+            except Exception as e:  # noqa: BLE001
+                api_err = UpdateError(f"invalid JSON from GitHub: {e}")
+            else:
+                return parse_release(payload, repo=repo)
+    if api_url is not None:
+        raise api_err            # a custom API URL (tests, a mirror): no fallback
     try:
-        payload = r.json()
-    except Exception as e:  # noqa: BLE001
-        raise UpdateError(f"некорректный JSON от GitHub: {e}") from e
-    return parse_release(payload, repo=repo)
+        return latest_from_raw(repo, timeout=timeout, raw_url=raw_url)
+    except Exception:            # noqa: BLE001 - report the API error: it is the main path
+        raise api_err
 
 
 def check_for_update(current: str, repo: str | None = None, timeout: float = 6.0,
-                     token: str | None = None, api_url: str | None = None) -> Release | None:
+                     token: str | None = None, api_url: str | None = None,
+                     raw_url: str | None = None) -> Release | None:
     """Newest release if it is newer than `current`, else None."""
-    rel = latest_release(repo or default_repo(), timeout=timeout, token=token, api_url=api_url)
+    rel = latest_release(repo or default_repo(), timeout=timeout, token=token,
+                         api_url=api_url, raw_url=raw_url)
     if rel is None:
         return None
     return rel if is_newer(rel.version, current) else None
-
 
 # --------------------------------------------------------------------------- download
 def sha256_file(path) -> str:
@@ -236,7 +283,7 @@ def download_asset(url: str, dest, sha256: str | None = None, timeout: float = 3
     try:
         with requests.get(url, headers=_headers(), stream=True, timeout=timeout) as r:
             if r.status_code >= 400:
-                raise UpdateError(f"скачивание не удалось: HTTP {r.status_code}")
+                raise UpdateError(f"download failed: HTTP {r.status_code}")
             total = int(r.headers.get("Content-Length") or 0)
             with open(part, "wb") as f:
                 for chunk in r.iter_content(1 << 16):
@@ -258,14 +305,14 @@ def download_asset(url: str, dest, sha256: str | None = None, timeout: float = 3
             part.unlink()
         except OSError:
             pass
-        raise UpdateError(f"скачивание прервано: {e}") from e
+        raise UpdateError(f"download interrupted: {e}") from e
     got = h.hexdigest().lower()
     if sha256 and got != sha256.strip().lower():
         try:
             part.unlink()
         except OSError:
             pass
-        raise UpdateError(f"sha256 не совпал: ожидалось {sha256[:12]}…, получено {got[:12]}…")
+        raise UpdateError(f"sha256 mismatch: expected {sha256[:12]}, got {got[:12]}")
     os.replace(part, dest)
     return str(dest)
 
@@ -334,20 +381,23 @@ def _safe_extract(zf: zipfile.ZipFile, dest: Path) -> None:
     for info in zf.infolist():
         name = info.filename.replace("\\", "/")
         if name.startswith("/") or re.match(r"^[A-Za-z]:", name) or ".." in name.split("/"):
-            raise UpdateError(f"подозрительный путь в архиве: {info.filename!r}")
+            raise UpdateError(f"suspicious path in the archive: {info.filename!r}")
         target = (dest / name).resolve()
         if not str(target).startswith(str(dest)):
-            raise UpdateError(f"подозрительный путь в архиве: {info.filename!r}")
+            raise UpdateError(f"suspicious path in the archive: {info.filename!r}")
     zf.extractall(dest)
 
 
-def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME) -> str:
+def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME,
+                   wait_pid: int | None = None) -> str:
     """The .bat that swaps the folders after the app exits (pure text -> testable).
 
     `%1` = 1 -> start the new exe after the swap.
-    The swap is retried for ~40 seconds: Windows keeps the exe locked for a moment after
-    the process exits (and the user may still have a console window open), so a single
-    `move` is not reliable.  If anything fails, the old folder is restored.
+    `%2` = PID of the running app: the script waits until that process is gone before it
+    touches the folders.  Windows keeps the exe locked while the app is running, so the
+    swap can only happen AFTER the exit - doing it when the download finishes fails.
+    After that the swap is retried for ~40 seconds (Windows may keep the exe locked for a
+    moment longer).  If anything fails, the old folder is restored.
     """
     new_dir = str(Path(new_dir))
     install_dir = str(Path(install_dir))
@@ -358,11 +408,22 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME) -> str:
         "setlocal EnableExtensions",
         "rem chess-vlm self-update (generated by boardvlm/updater.py)",
         'set "RESTART=%~1"',
+        'set "WAITPID=%~2"',
         f'set "NEW={new_dir}"',
         f'set "INSTALL={install_dir}"',
         f'set "OLD={old_dir}"',
         f'set "EXE={exe_name}"',
         'set "TRIES=0"',
+        'set "WAITN=0"',
+        "",
+        ":waitpid",
+        'if "%WAITPID%"=="" goto wait',
+        'tasklist /FI "PID eq %WAITPID%" /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%WAITPID%" >nul',
+        "if errorlevel 1 goto wait",
+        "set /a WAITN+=1",
+        "if %WAITN% GEQ 3600 goto wait",
+        "ping -n 2 127.0.0.1 >nul",
+        "goto waitpid",
         "",
         ":wait",
         'if exist "%INSTALL%\\%EXE%" goto swap',
@@ -383,6 +444,7 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME) -> str:
         'if not exist "%INSTALL%\\%EXE%" goto restore',
         'if "%RESTART%"=="1" start "" "%INSTALL%\\%EXE%"',
         'rmdir /s /q "%OLD%" >nul 2>nul',
+        'cd /d "%TEMP%"',
         'rmdir /s /q "%~dp0" >nul 2>nul',
         "exit /b 0",
         "",
@@ -396,7 +458,8 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME) -> str:
     ])
 
 
-def stage_update(zip_path, install_dir, exe_name: str = EXE_NAME, log=None) -> Path:
+def stage_update(zip_path, install_dir, exe_name: str = EXE_NAME, log=None,
+                 wait_pid: int | None = None) -> Path:
     """Unpack `zip_path` into the staging folder and write apply_update.bat there.
 
     Returns the staging folder (it contains `new/` with the new version and the .bat).
@@ -419,39 +482,44 @@ def stage_update(zip_path, install_dir, exe_name: str = EXE_NAME, log=None) -> P
         with zipfile.ZipFile(zip_path) as zf:
             _safe_extract(zf, new)
     except zipfile.BadZipFile as e:
-        raise UpdateError(f"битый архив обновления: {e}") from e
+        raise UpdateError(f"corrupt update archive: {e}") from e
     exe = next((p for p in new.rglob(exe_name) if p.is_file()), None)
     if exe is None:
-        raise UpdateError(f"в архиве нет {exe_name} — это не сборка ChessVLM")
+        raise UpdateError(f"the archive has no {exe_name} - this is not a ChessVLM build")
     new_root = exe.parent
     bat = stage / "apply_update.bat"
-    bat.write_text(apply_bat_text(new_root, install, exe_name), encoding="utf-8")
+    bat.write_text(apply_bat_text(new_root, install, exe_name, wait_pid=wait_pid),
+                   encoding="utf-8")
     try:
         (stage / "pending.json").write_text(json.dumps({
             "new_root": str(new_root), "install": str(install), "exe": exe_name,
+            "wait_pid": wait_pid,
         }, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
     if log:
-        log(f"[update] распаковано в {new_root}")
+        log(f"[update] unpacked to {new_root}")
     return stage
 
 
 def launch_apply(stage, wait_pid: int | None = None, restart: bool = False) -> bool:
-    """Start apply_update.bat detached (Windows).  Returns True if it was started.
+    """Start apply_update.bat detached and without a console window (Windows).
 
-    `wait_pid` is accepted for compatibility: the .bat does not poll the PID, it retries
-    the folder move until the lock is gone (works even if the PID is reused).
+    Returns True if it was started.  `wait_pid` goes to the .bat as `%2`: the script polls
+    tasklist until that process has exited and only then swaps the folders.
     """
     bat = Path(stage) / "apply_update.bat"
     if not bat.is_file():
         return False
     if sys.platform != "win32":
         return False
-    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) | getattr(subprocess, "DETACHED_PROCESS", 0)
+    # CREATE_NO_WINDOW only: DETACHED_PROCESS must not be combined with it (Windows
+    # rejects the pair and a console window would flash on screen)
+    flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
     try:
         subprocess.Popen(
-            ["cmd", "/c", str(bat), "1" if restart else "0"],
+            ["cmd", "/c", str(bat), "1" if restart else "0",
+             "" if wait_pid is None else str(int(wait_pid))],
             creationflags=flags, close_fds=True, cwd=str(stage),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
         )
@@ -476,13 +544,13 @@ def auto_update(current: str, *, repo: str | None = None, install_dir=None,
     repo = (repo or default_repo()).strip()
     if not repo_configured(repo):
         res["status"] = "no_repo"
-        log("[update] репозиторий не настроен: впишите свой в boardvlm/updater.py (DEFAULT_REPO) "
-            "или передайте --repo owner/name")
+        log("[update] the repository is not configured: set DEFAULT_REPO in boardvlm/updater.py "
+            "or pass --repo owner/name")
         return res
     install = Path(install_dir) if install_dir else default_install_dir()
     if install is None:
         res["status"] = "not_frozen"
-        log("[update] запущено из исходников — автообновление только для exe (git pull)")
+        log("[update] running from source - auto-update works only for the exe (use git pull)")
         return res
     sp = Path(state_path) if state_path else state_path_default()
     state = read_state(sp)
@@ -500,19 +568,24 @@ def auto_update(current: str, *, repo: str | None = None, install_dir=None,
         return res
     if rel is None:
         res["status"] = "no_asset"
-        log("[update] в последнем релизе нет zip-сборки")
+        log("[update] the latest release has no zip build")
         return res
     res["latest"] = rel.version
     if not is_newer(rel.version, current):
         res["status"] = "up_to_date"
         write_state({**state, "last_check": now}, sp)
         return res
-    log(f"[update] доступна версия {rel.version} (у вас {current}) — скачиваю…")
+    log(f"[update] version {rel.version} is available (you have {current}) - downloading...")
+    wait_pid = pid if pid is not None else os.getpid()
     try:
         sha = rel.sha256 or (fetch_sha256(rel.sha_url) if rel.sha_url else None)
         tmp_zip = Path(tempfile.gettempdir()) / f"chessvlm-{rel.version}.zip"
         download_asset(rel.asset_url, tmp_zip, sha256=sha, timeout=max(timeout, 30.0))
-        stage = stage_update(tmp_zip, install, log=log)
+        stage = stage_update(tmp_zip, install, log=log, wait_pid=wait_pid)
+        try:
+            tmp_zip.unlink()          # the unpacked copy lives in the staging folder now
+        except OSError:
+            pass
     except Exception as e:  # noqa: BLE001
         res.update(status="error", error=str(e))
         write_state({**state, "last_attempt": now, "attempted": rel.version}, sp)
@@ -522,11 +595,11 @@ def auto_update(current: str, *, repo: str | None = None, install_dir=None,
     res.update(status="staged", version=rel.version, stage=str(stage), notes=rel.notes,
                page=rel.page_url)
     launcher = launch or launch_apply
-    if launcher(stage, wait_pid=(pid if pid is not None else os.getpid()), restart=restart):
+    if launcher(stage, wait_pid=wait_pid, restart=restart):
         res["status"] = "scheduled"
-        log(f"[update] версия {rel.version} установится после закрытия программы")
+        log(f"[update] version {rel.version} will be installed after the app is closed")
     else:
-        log(f"[update] версия {rel.version} распакована в {stage}; автозамена на этой ОС недоступна")
+        log(f"[update] version {rel.version} unpacked to {stage}; the swap is not available on this OS")
     return res
 
 
@@ -559,9 +632,9 @@ class UpdateThread(threading.Thread):
         r = self.result or {}
         st = r.get("status")
         if st == "scheduled":
-            self.log(f"[update] при следующем запуске будет версия {r.get('version')}")
+            self.log(f"[update] the next start will be version {r.get('version')}")
         elif st == "staged":
-            self.log(f"[update] новая версия {r.get('version')} лежит в {r.get('stage')}")
+            self.log(f"[update] the new version {r.get('version')} is in {r.get('stage')}")
         return self.result
 
 

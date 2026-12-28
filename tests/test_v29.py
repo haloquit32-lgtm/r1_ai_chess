@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Tests for v2.9.
 
-* русский «поток мыслей» в консоли (позиция, ход, оценка Stockfish, вариант)
-* фигура, которую тащат мышкой (кнопка зажата), — ещё НЕ ход
-* откат партии: старые стрелки сбрасываются сразу, позиция читается заново
-* стрелка выходит из центра ФИГУРЫ (маска фигуры), а не из центра клетки
-* кастомный король: сеть не узнала — король возвращается (и это видно в консоли)
+* the thought stream in the log (position, move, Stockfish evaluation, line)
+* a piece dragged with the mouse (button held) is NOT a move yet
+* game rewind: the old arrows are dropped at once, the position is read again
+* the arrow starts at the CENTRE OF THE PIECE (piece mask), not at the square centre
+* a custom king: the network did not recognise it - the king is restored (and the log says so)
 
 No real screen, no real mouse: frames are synthetic, `mouse_down` is a stub.
 """
@@ -85,40 +85,40 @@ def _until(sess, cond, timeout=5.0, pause=0.02):
 
 # ------------------------------------------------------------------ thoughts
 def test_thought_texts():
-    print("\n[v29] русская мысль: ход, позиция, оценка Stockfish, вариант")
-    assert think.ru_san("Nf3") == "Кf3" and think.ru_san("Qxf7#") == "Фxf7#"
-    assert think.ru_san("O-O") == "0-0 (короткая рокировка)"
+    print("\n[v29] thought stream: move, position, Stockfish evaluation, line")
+    assert think.ru_san("Nf3") == "Nf3" and think.ru_san("Qxf7#") == "Qxf7#"
+    assert think.ru_san("O-O") == "O-O (king-side castling)"
 
     b = chess.Board()
     after = b.copy()
     after.push_san("e4")
     mv = think.explain_move(b, after)
-    assert "Понял ход: e4" in mv and "пешка" in mv and "ход чёрных" in mv, mv
+    assert "Got the move: e4" in mv and "pawn" in mv and "black's turn" in mv, mv
     print("   ", mv)
 
     pos = think.explain_position(after, my_turn=False)
-    assert "Вижу позицию" in pos and "32" in pos and "Ходит соперник" in pos, pos
+    assert "I see a position" in pos and "32" in pos and "opponent's move" in pos, pos
     print("   ", pos.splitlines()[0])
 
     info = {"multipv": 1, "depth": 16, "pv": ["e7e5", "g1f3", "b8c6"], "score_kind": "cp", "score": 20}
     eng = think.explain_engine(after, info, my_turn=False)
-    assert "Думаю: глубина 16" in eng and "оценка -0.20" in eng, eng
-    assert "Лучший ход: e5" in eng and "Вариант: e5 Кf3 Кc6" in eng, eng
-    assert "соперника — стрелка синяя" in eng, eng
+    assert "Thinking: depth 16" in eng and "evaluation -0.20" in eng, eng
+    assert "Best move: e5" in eng and "Line: e5 Nf3 Nc6" in eng, eng
+    assert "opponent's move — the arrow is blue" in eng, eng
     print("   ", eng.splitlines()[0])
 
     mate = {"multipv": 1, "depth": 20, "pv": ["e7e5"], "score_kind": "mate", "score": -2}
     m = think.explain_engine(after, mate, my_turn=False)
-    assert "мат" in m and "через 2 хода" in m, m
+    assert "mate" in m and "mates in 2" in m, m
     print("   ", m.splitlines()[0])
 
     rew = think.explain_rewind(after, b)
-    assert "отмотали" in rew and "ход белых" in rew, rew
+    assert "rewound" in rew and "white to move" in rew, rew
     print("   ", rew)
 
 
 def test_thought_stream_in_console():
-    print("\n[v29] поток мыслей идёт в консоль на русском; --no-think его выключает")
+    print("\n[v29] the thought stream goes to the log in English; --no-think turns it off")
     rng = np.random.default_rng(3)
     r = synth.Renderer()
     start = _canvas(synth.board_to_labels(chess.Board()), rng, r)
@@ -128,12 +128,12 @@ def test_thought_stream_in_console():
         assert _until(sess, lambda: sess.board is not None and bool(sess.arrows))
         time.sleep(0.1)
         sess.step()
-        thought = [ln for ln in logs if ln.startswith("[мысль]")]
-        assert any("Вижу позицию" in ln for ln in thought), logs[-6:]
-        assert any("Думаю: глубина" in ln for ln in thought), logs[-6:]
-        assert any("Вариант:" in ln for ln in thought), logs[-6:]
-        assert all("мысль" not in ln or len(ln) > 8 for ln in logs)
-        print("   мысль:", next(ln for ln in thought if "Думаю" in ln)[:110])
+        thought = [ln for ln in logs if ln.startswith("[thought]")]
+        assert any("I see a position" in ln for ln in thought), logs[-6:]
+        assert any("Thinking: depth" in ln for ln in thought), logs[-6:]
+        assert any("Line:" in ln for ln in thought), logs[-6:]
+        assert all("thought" not in ln or len(ln) > 8 for ln in logs)
+        print("   thought:", next(ln for ln in thought if "Thinking" in ln)[:110])
     finally:
         sess.close()
 
@@ -143,15 +143,15 @@ def test_thought_stream_in_console():
         assert _until(sess, lambda: sess.board is not None and bool(sess.arrows))
         time.sleep(0.1)
         sess.step()
-        assert not any("[мысль]" in ln for ln in quiet), quiet[-5:]
-        print("   --no-think: ни одной строки [мысль]")
+        assert not any("[thought]" in ln for ln in quiet), quiet[-5:]
+        print("   --no-think: not a single [thought] line")
     finally:
         sess.close()
 
 
 # ------------------------------------------------------------------ dragging
 def test_no_move_while_dragging():
-    print("\n[v29] фигуру тащат (кнопка мыши зажата) — ход НЕ засчитывается, стрелки не меняются")
+    print("\n[v29] a piece is dragged (mouse button held) - the move is NOT counted, the arrows stay")
     rng = np.random.default_rng(9)
     r = synth.Renderer()
     b0 = chess.Board()
@@ -170,25 +170,25 @@ def test_no_move_while_dragging():
         assert sess.wait_idle(30)
         n0 = sess.stats["recognitions"]
         arrows0 = list(sess.arrows)
-        g.img = img1                             # фигуру «тащат»: на доске уже e4
-        time.sleep(0.16)                         # картинка стоит дольше settle_ms
+        g.img = img1                             # "dragging" a piece: the board already shows e4
+        time.sleep(0.16)                         # the frame stays longer than settle_ms
         sess.step()
-        assert sess.board.board_fen() == START_FEN, "ход засчитан, пока кнопка зажата"
-        assert sess.stats["recognitions"] == n0, "запущено распознавание, пока тащат"
-        assert list(sess.arrows) == arrows0, "стрелки поменялись, пока тащат"
-        assert any("кнопка мыши зажата" in ln for ln in logs if ln.startswith("[мысль]")), logs[-4:]
-        print("   пока кнопка зажата: позиция та же, стрелки те же")
-        held["v"] = False                        # отпустили — теперь ход
-        assert _until(sess, lambda: sess.board.board_fen() != START_FEN), "после отпускания ход не увиден"
+        assert sess.board.board_fen() == START_FEN, "the move was counted while the button is still held"
+        assert sess.stats["recognitions"] == n0, "recognition was triggered while dragging"
+        assert list(sess.arrows) == arrows0, "the arrows changed while dragging"
+        assert any("mouse button held" in ln for ln in logs if ln.startswith("[thought]")), logs[-4:]
+        print("   while the button is held: the same position, the same arrows")
+        held["v"] = False                        # released - now the move counts
+        assert _until(sess, lambda: sess.board.board_fen() != START_FEN), "the move was not seen after releasing"
         assert sess.board.board_fen() == b1.board_fen()
-        print("   отпустили фигуру -> ход e4 распознан")
+        print("   piece released -> the move e4 was recognised")
     finally:
         sess.close()
 
 
 # ------------------------------------------------------------------ rewind
 def test_rewind_clears_old_arrows():
-    print("\n[v29] откат партии: старые стрелки сбрасываются сразу, позиция читается заново")
+    print("\n[v29] rewind: the old arrows are dropped at once, the position is read again")
     rng = np.random.default_rng(13)
     r = synth.Renderer()
     b0 = chess.Board()
@@ -206,38 +206,38 @@ def test_rewind_clears_old_arrows():
         sess.step()
         assert sess.wait_idle(30)
         assert sess.board.board_fen() == b1.board_fen(), sess.board.fen()
-        assert _until(sess, lambda: bool(sess.arrows)), "стрелки к позиции после 1.e4 e5 не появились"
+        assert _until(sess, lambda: bool(sess.arrows)), "no arrows for the 1.e4 e5 position"
         old_arrow = sess.arrows[0][0]
-        print("   до отката: доска 1.e4 e5, стрелка", old_arrow)
+        print("   before the rewind: board 1.e4 e5, arrow", old_arrow)
 
-        g.img = img_start                        # отмотали партию к начальной позиции
+        g.img = img_start                        # rewound the game to the starting position
         saw_empty = False
         accepted = False
         t0 = time.time()
         while time.time() - t0 < 3.0:
             sess.step()
             if sess.arrows == []:
-                saw_empty = True                 # старое показание сброшено сразу
+                saw_empty = True                 # the old annotation is dropped at once
             if sess.board.board_fen() == START_FEN:
                 accepted = True
                 break
             time.sleep(0.02)
-        assert saw_empty, "старая стрелка так и висела, пока позиция читалась заново"
-        assert accepted, "откат не прочитан заново"
+        assert saw_empty, "the old arrow stayed while the position was read again"
+        assert accepted, "the rewind was not read again"
         assert all(a != old_arrow for a, _ in sess.arrows), (old_arrow, sess.arrows)
         assert _until(sess, lambda: sess.board.board_fen() == START_FEN and bool(sess.arrows)), \
-            "стрелки к отмотанной позиции не появились"
-        assert sess.board.turn == chess.WHITE, "после отката к началу ход белых"
-        assert any(ln.startswith("[мысль]") and "отмотали" in ln for ln in logs), \
-            [ln for ln in logs if "мысль" in ln][-4:]
-        print("   после отката: стрелки сброшены и пересчитаны для начальной позиции")
+            "no arrows for the rewound position"
+        assert sess.board.turn == chess.WHITE, "white to move after rewinding to the start"
+        assert any(ln.startswith("[thought]") and "rewound" in ln for ln in logs), \
+            [ln for ln in logs if "thought" in ln][-4:]
+        print("   after the rewind: the arrows are dropped and recalculated for the starting position")
     finally:
         sess.close()
 
 
 # ------------------------------------------------------------------ arrows
 def test_arrows_from_piece_centre():
-    print("\n[v3.3] стрелка ведёт ровно в центр клетки (и хвост, и остриё)")
+    print("\n[v3.3] the arrow leads exactly to the square centre (tail and tip)")
     rng = np.random.default_rng(4)
     r = synth.Renderer()
     warp = r.render(synth.board_to_labels(chess.Board()), rng, aug=False)
@@ -245,10 +245,10 @@ def test_arrows_from_piece_centre():
     assert p is not None
     cx, cy = (4 + 0.5) * 100.0, (7 - 1 + 0.5) * 100.0
     assert abs(p[0] - cx) < 8.0, p
-    assert p[1] > cy + 2.0, (p, cy)       # подставка пешки шире сверху -> центр фигуры ниже центра клетки
+    assert p[1] > cy + 2.0, (p, cy)       # the pawn base is wider on top -> the piece centre is below the square centre
     assert live.piece_center_warped(warp, chess.E4) is None
 
-    # v3.3: стрелка больше не «привязывается» к маске фигуры: оба конца - ровно центры клеток
+    # v3.3: the arrow is no longer "tied" to the piece mask: both ends are exact square centres
     pts = live.arrow_points_screen("e2e4", QUAD)
     exp0 = live.square_center_screen(chess.E2, QUAD)
     exp1 = live.square_center_screen(chess.E4, QUAD)
@@ -264,9 +264,9 @@ def test_arrows_from_piece_centre():
             to_sq = chess.parse_square(uci[2:4])
             c = live.square_center_screen(to_sq, QUAD, flipped=flip)
             assert abs(gp.p1[0] - c[0]) < 1e-6 and abs(gp.p1[1] - c[1]) < 1e-6, (uci, flip, gp.p1, c)
-    print("   остриё e2->e4:", tuple(round(x, 1) for x in g.p1), "== центр клетки", exp1)
+    print("   tip e2->e4:", tuple(round(x, 1) for x in g.p1), "== square centre", exp1)
 
-    # state(): стрелки рисуются без якорей; в state() их больше нет (позиция не начальная!)
+    # state(): the arrows are drawn without anchors; state() no longer has them (the position is not the start one!)
     b = chess.Board()
     b.push_san("e4")
     b.push_san("e5")
@@ -276,7 +276,7 @@ def test_arrows_from_piece_centre():
         assert _until(sess, lambda: sess.board is not None and sess.board.board_fen() == b.board_fen()
                       and bool(sess.arrows))
         st = sess.state()
-        assert "anchors" not in st, "v3.3: якорей фигур больше нет"
+        assert "anchors" not in st, "v3.3: no piece anchors any more"
         assert st["arrows"], st["arrows"]
         print("   state()['arrows']:", st["arrows"][:2])
     finally:
@@ -285,7 +285,7 @@ def test_arrows_from_piece_centre():
 
 # ------------------------------------------------------------------ custom king
 def _custom_king_renderer(seed: int, mode: str = "outline"):
-    """Тот же набор фигур, но король «чужой»: повёрнут, масштабирован, с обводкой."""
+    """The same piece set, but the king is "foreign": rotated, scaled, outlined."""
     r = synth.Renderer()
     rng = np.random.default_rng(seed)
     for k in (6, 12):
@@ -311,12 +311,12 @@ def _custom_king_renderer(seed: int, mode: str = "outline"):
 
 
 def test_king_recovery():
-    print("\n[v29] кастомный король: сеть не узнала короля — он возвращается, и это видно в консоли")
+    print("\n[v29] custom king: the network did not recognise the king - it is restored, and the log says so")
     v = CnnVision()
     labels = np.zeros((8, 8), np.int64)
-    labels[7, 4] = 5      # ферзь на e1 (король не распознан)
-    labels[0, 4] = 12     # чёрный король e8
-    labels[7, 7] = 4      # ладья h1
+    labels[7, 4] = 5      # queen on e1 (the king was not recognised)
+    labels[0, 4] = 12     # black king e8
+    labels[7, 7] = 4      # rook h1
     prob = np.zeros((8, 8, 13), np.float32)
     prob[..., 0] = 1.0
     prob[7, 4] = [0.05, 0, 0, 0, 0, 0.60, 0.35, 0, 0, 0, 0, 0, 0]
@@ -324,10 +324,10 @@ def test_king_recovery():
     prob[7, 7] = [0.01, 0, 0, 0, 0.99] + [0.0] * 8
     fixed, notes = v._fix_kings(labels, prob)
     assert int(fixed[7, 4]) == 6, fixed
-    assert notes and "Не вижу белого короля" in notes[0] and "e1" in notes[0], notes
+    assert notes and "No white king found" in notes[0] and "e1" in notes[0], notes
     print("   ", notes[0][:96])
 
-    # настоящая картинка: король нарисован «чужим» (повёрнут, масштаб, обводка)
+    # a real picture: the king is drawn "foreign" (rotated, scaled, outlined)
     start = chess.Board()
     lab = synth.board_to_labels(start)
     r = _custom_king_renderer(1, "outline")
@@ -335,36 +335,36 @@ def test_king_recovery():
     v2 = CnnVision()
     placement, _ = v2.read_fen(img)
     assert placement == start.board_fen(), placement
-    # Сеть v3.0 обучена на 63 наборах фигур и обычно узнаёт «чужого» короля сама (тогда
-    # подчистка не нужна и пометок нет). Если не узнала — подчистка обязана вернуть короля.
+    # The v3.0 network is trained on 63 piece sets and usually recognises a "foreign" king by itself (then
+    # no cleanup is needed and there are no notes). If it did not - the cleanup must restore the king.
     if v2.last_king_notes:
-        assert "короля" in v2.last_king_notes[0], v2.last_king_notes
-        print("   картинка с чужим королём прочитана как начальная позиция:",
-              "да" if placement == start.board_fen() else placement)
+        assert "king" in v2.last_king_notes[0], v2.last_king_notes
+        print("   a picture with a foreign king was read as the starting position:",
+              "yes" if placement == start.board_fen() else placement)
         print("   ", v2.last_king_notes[0][:96])
     else:
-        print("   чужой король узнан самой сетью (подчистка не понадобилась)")
+        print("   the foreign king was recognised by the network itself (no cleanup needed)")
 
-    # «чистое» чтение (recover_kings=False) доску не правит: сырой ответ сети остаётся как есть
+    # "pure" reading (recover_kings=False) does not touch the board: the raw network answer stays as it is
     raw, _ = v2.read_labels(img)
     assert int((raw == 6).sum()) + int((raw == 12).sum()) < 2 or raw.shape == (8, 8)
 
 
 def test_pipeline_shows_king_note():
-    print("\n[v29] пометка о короле попадает в warnings распознавания (видна в логе live)")
+    print("\n[v29] the king note lands in the recognition warnings (visible in the live log)")
     placement = "4k3/8/8/8/8/8/8/4K3"
 
     class Fake(BaseVision):
         def chat(self, system, user, image):
             return json.dumps({"fen": placement, "turn": "w", "confidence": 0.9,
-                               "notes": ["Не вижу белого короля: клетка e1 (чужой король) — считаю, что король там."]},
+                               "notes": ["No white king found: square e1 (a foreign king) - assuming the king is there."]},
                               ensure_ascii=False)
 
     img = np.zeros((800, 800, 3), np.uint8)
     rec = recognize(img, Fake(), tiles=1, log=lambda *a: None, warped=img, board_score=1.0)
     assert rec.board.is_valid()
-    assert any("Не вижу белого короля" in w for w in rec.warnings), rec.warnings
-    print("   warnings:", [w for w in rec.warnings if "короля" in w][0][:80])
+    assert any("No white king found" in w for w in rec.warnings), rec.warnings
+    print("   warnings:", [w for w in rec.warnings if "king" in w][0][:80])
 
 
 def main() -> int:

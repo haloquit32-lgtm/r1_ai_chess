@@ -22,11 +22,11 @@ from .vision import BaseVision
 
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cnn.npz")
 
-# индексы классов в synth.CLASSES = ".PNBRQKpnbrqk"
+# class indices in synth.CLASSES = ".PNBRQKpnbrqk"
 _KING_WHITE, _KING_BLACK = 6, 12
-_CLASS_RU = ["пусто", "белая пешка", "белый конь", "белый слон", "белая ладья", "белый ферзь",
-             "белый король", "чёрная пешка", "чёрный конь", "чёрный слон", "чёрная ладья",
-             "чёрный ферзь", "чёрный король"]
+_CLASS_RU = ["empty", "white pawn", "white knight", "white bishop", "white rook", "white queen",
+             "white king", "black pawn", "black knight", "black bishop", "black rook",
+             "black queen", "black king"]
 
 
 class CnnVision(BaseVision):
@@ -54,9 +54,9 @@ class CnnVision(BaseVision):
         self._orient: bool | None = None     # remembered orientation (None = not known yet)
         self._prev_raw: np.ndarray | None = None
         self.last_hl_cells: list[tuple[int, int]] = []   # squares read as the last-move highlight
-        # где в прошлый раз стояли короли: пригодится, если кастомную фигуру сеть не узнает
+        # where the kings stood last time: used when the network does not recognise a custom piece
         self._king_memory: dict[bool, tuple[int, int] | None] = {chess.WHITE: None, chess.BLACK: None}
-        self.last_king_notes: list[str] = []             # русские пометки «поправил короля»
+        self.last_king_notes: list[str] = []             # notes like "fixed the king"
 
     # ------------------------------------------------------------------ net
     def _forward(self, cells: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
@@ -102,9 +102,9 @@ class CnnVision(BaseVision):
     def read_labels(self, warped: np.ndarray, recover_kings: bool = False) -> tuple[np.ndarray, float]:
         """800x800 BGR board -> (labels 8x8, mean probability of the chosen class).
 
-        `recover_kings=True` (normal game recognition: read_fen / live) — если сеть не нашла
-        короля (например, на клетке кастомная фигура), вернуть его; см. _fix_kings().
-        По умолчанию False: «чистое» чтение доски, как есть (тесты, отладка).
+        `recover_kings=True` (normal game recognition: read_fen / live) - if the network did not find
+        a king (a custom piece on its square), put it back; see _fix_kings().
+        Default False: a "clean" reading of the board as it is (tests, debugging).
         """
         if isinstance(warped, np.ndarray) and warped.ndim == 2:
             warped = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)
@@ -115,9 +115,9 @@ class CnnVision(BaseVision):
         prob = e / e.sum(axis=1, keepdims=True)
         labels = prob.argmax(1).reshape(8, 8)
         conf = float(prob.max(axis=1).mean())
-        # клетки подсветки последнего хода: (1) цвет у краёв клеток против цвета той же
-        # клетки её чётности (работает почти всегда: tint виден сразу), (2) голова сети —
-        # запасной вариант, если геометрия не дала ровно двух клеток
+        # squares highlighted for the last move: (1) the colour at the cell edges against the
+        # colour of the same cell of the opposite parity (works almost always: the tint is
+        # visible at once), (2) the network head - a fallback when the geometry gave no two squares
         hl_mask = None
         geom_cells: list[tuple[int, int]] = []
         try:
@@ -129,8 +129,8 @@ class CnnVision(BaseVision):
             for r, c in geom_cells:
                 hl_mask[r, c] = True
         elif hl_logit is not None:
-            # сеть — только когда она уверена в ОБЕИХ клетках (иначе светлые фигуры
-            # «прогревают» голову, и она принимает их за подсветку)
+            # the network - only when it is sure about BOTH squares (otherwise the light pieces
+            # "warm up" the head and it takes them for the highlight)
             hl8 = hl_logit.reshape(8, 8)
             flat = hl8.reshape(-1)
             order = np.argsort(flat)[::-1][:2]
@@ -147,7 +147,7 @@ class CnnVision(BaseVision):
             labels = labels[::-1, ::-1].copy()
             if hl_mask is not None:
                 hl_mask = hl_mask[::-1, ::-1].copy()
-        # сеть могла не узнать кастомную фигуру (нестандартный король) -> вернём короля
+        # the network may not recognise a custom piece (an unusual king) -> put the king back
         self.last_king_notes = []
         if recover_kings:
             prob8 = prob.reshape(8, 8, len(synth.CLASSES))
@@ -163,19 +163,19 @@ class CnnVision(BaseVision):
         return chess.square_name(chess.square(int(rc[1]), 7 - int(rc[0])))
 
     def _fix_kings(self, labels: np.ndarray, prob8: np.ndarray) -> tuple[np.ndarray, list[str]]:
-        """Вернуть королей, которых сеть не увидела (кастомная фигура на короле).
+        """Put back the kings the network did not see (a custom piece on the king).
 
-        Игра позволяет менять вид фигур: нестандартного короля сеть может прочитать как
-        пустую клетку или другую фигуру -> в позиции «нет короля» -> она невалидна.
-        Тогда: (1) если король стоял на этом месте в прошлый раз и там всё ещё своя фигура —
-        считаем, что король там; (2) иначе берём фигуру, у которой вероятность класса
-        «король» наибольшая. Каждая такая догадка попадает в last_king_notes (по-русски).
+        The game lets you change the look of the pieces: an unusual king may be read by the network as
+        an empty square or another piece -> "no king" in the position -> it is invalid.
+        Then: (1) if the king stood on this square last time and it is still our piece there -
+        assume the king is there; (2) otherwise take the piece whose "king" class probability
+        is the highest. Every such guess goes to last_king_notes.
         """
         labels = labels.copy()
         notes: list[str] = []
         for color, k in ((chess.WHITE, _KING_WHITE), (chess.BLACK, _KING_BLACK)):
-            side = "белого" if color == chess.WHITE else "чёрного"
-            who = "белых" if color == chess.WHITE else "чёрных"
+            side = "white" if color == chess.WHITE else "black"
+            who = "white" if color == chess.WHITE else "black"
             own = (labels > 0) & (labels <= 6) if color == chess.WHITE else (labels >= 7)
             spots = [(int(r), int(c)) for r, c in np.argwhere(labels == k)]
             if len(spots) == 1:
@@ -189,13 +189,13 @@ class CnnVision(BaseVision):
                     alt = prob8[rc[0], rc[1]].copy()
                     alt[k] = -1.0
                     labels[rc] = int(alt.argmax())
-                    notes.append(f"Два короля у {who}: клетка {self._rc_name(rc)} больше похожа на "
-                                 f"«{_CLASS_RU[int(labels[rc])]}» — оставляю короля на {self._rc_name(best)}.")
+                    notes.append(f"Two kings for {who}: square {self._rc_name(rc)} looks more like "
+                                 f"\"{_CLASS_RU[int(labels[rc])]}\" - keeping the king on {self._rc_name(best)}.")
                 self._king_memory[color] = best
                 continue
-            # короля нет — где он скорее всего?
-            # кандидаты: свои фигуры и пустые клетки (кастомный король бывает похож на
-            # пустую клетку); берём клетку, где сеть видит «короля» сильнее всего
+            # no king - where is it most likely?
+            # candidates: our own pieces and empty squares (a custom king often looks like
+            # an empty square); take the square where the network sees "king" the strongest
             cand = [(float(prob8[r, c, k]), int(r), int(c))
                     for r, c in np.argwhere((labels == 0) | own)]
             if cand:
@@ -204,21 +204,21 @@ class CnnVision(BaseVision):
                 r_best, c_best = np.unravel_index(int(np.argmax(prob8[..., k])), prob8.shape[:2])
                 p_best = float(prob8[r_best, c_best, k])
             rec = (int(r_best), int(c_best))
-            how = f"похожесть на короля {p_best:.2f}"
+            how = f"looks like a king {p_best:.2f}"
             mem = self._king_memory.get(color)
             if mem is not None:
                 lab = int(labels[mem[0], mem[1]])
                 same = (0 < lab <= 6) if color == chess.WHITE else lab >= 7
-                # память — подсказка: если король стоял тут в прошлый раз и клетка не
-                # противоречит сети (похожесть близка к лучшей) — берём её
+                # memory is a hint: if the king stood here last time and the square does not
+                # contradict the network (the similarity is close to the best) - take it
                 if same and lab != k and float(prob8[mem[0], mem[1], k]) >= 0.75 * p_best:
                     rec = mem
-                    how = "король стоял здесь в прошлый раз"
+                    how = "the king stood here last time"
             was = int(labels[rec[0], rec[1]])
             labels[rec[0], rec[1]] = k
-            text = f"Не вижу {side} короля: клетка {self._rc_name(rec)}"
-            text += f" ({_CLASS_RU[was]})" if was else " (сеть считает её пустой)"
-            text += f" — считаю, что король там ({how})."
+            text = f"No {side} king found: square {self._rc_name(rec)}"
+            text += f" ({_CLASS_RU[was]})" if was else " (the network sees it as empty)"
+            text += f" - assuming the king is there ({how})."
             notes.append(text)
             self._king_memory[color] = rec
         return labels, notes

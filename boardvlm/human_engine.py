@@ -204,7 +204,7 @@ def guard_candidates(sf, board: chess.Board, cands: list[dict], depth: int = 10,
     The human policy alone blunders in ~24% of its top-1 moves: it has no search. Here each
     candidate is played on the board and the resulting position is evaluated by Stockfish at
     `depth`; candidates that lose more than `cp_limit` centipawns compared to the best of them
-    are dropped ("2 неплохих хода" instead of "1 ход + 1 зевок"). The policy's order is kept,
+    are dropped ("2 decent moves" instead of "1 move + 1 blunder"). The policy's order is kept,
     so the choice still looks human. At least two candidates are returned when possible.
 
     `sf` is any object with analyze(fen, depth=..., multipv=1) -> {"lines": [info, ...]}.

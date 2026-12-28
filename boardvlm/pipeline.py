@@ -140,7 +140,7 @@ def recognize(img_bgr: np.ndarray, vision: BaseVision, tiles: int = 2,
     vlm_turn = full.get("turn") if isinstance(full, dict) else None
     confidence = float(full.get("confidence", 0.0) or 0.0) if isinstance(full, dict) else 0.0
     if isinstance(full, dict) and isinstance(full.get("notes"), list):
-        warnings.extend(str(n) for n in full["notes"] if n)   # напр. «не вижу короля — считаю, что он на e1»
+        warnings.extend(str(n) for n in full["notes"] if n)   # e.g. "no white king found: square e1 - assuming the king is there"
     turn_known = bool(turn in ("w", "b") or vlm_turn in ("w", "b"))
     turn = turn or (vlm_turn if vlm_turn in ("w", "b") else "w")
     if turn == "w" and vlm_turn is None:

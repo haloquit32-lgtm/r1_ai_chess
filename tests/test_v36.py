@@ -10,7 +10,7 @@
       rejects a zip without the exe
     * the apply .bat: quotes paths, retries the move, restores the old folder on failure
     * auto_update: no_repo / not_frozen / up_to_date / scheduled / cooldown / error
-    * live.py: --version prints 3.6, --help lists the update flags
+    * live.py: --version prints the version, --help lists the update flags
 """
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def test_versions():
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
-    assert __version__ == "3.6"
+    assert updater.parse_version(__version__) >= (3, 6)
     print("   versions ok")
 
 
@@ -192,8 +192,17 @@ def test_http_roundtrip_and_stage():
             assert ':restore' in bat and "goto fail" in bat
             assert "failed.txt" in bat
             assert "RESTART" in bat
+            assert 'set "WAITPID=%~2"' in bat and "tasklist" in bat
             pend = json.loads((stage / "pending.json").read_text(encoding="utf-8"))
             assert pend["new_root"] == str(new_root) and pend["exe"] == EXE
+            assert pend["wait_pid"] is None
+            # staging with a PID: the .bat waits for it and pending.json records it
+            stage_pid = updater.stage_update(out, install, wait_pid=4242)
+            bat_pid = (stage_pid / "apply_update.bat").read_text(encoding="utf-8")
+            assert 'set "WAITPID=%~2"' in bat_pid
+            assert 'tasklist /FI "PID eq %WAITPID%" /FI "IMAGENAME eq %EXE%"' in bat_pid
+            assert "if errorlevel 1 goto wait" in bat_pid
+            assert json.loads((stage_pid / "pending.json").read_text(encoding="utf-8"))["wait_pid"] == 4242
             # staging again wipes the previous attempt
             stage2 = updater.stage_update(out, install)
             assert stage2 == stage and (stage2 / "new" / "ChessVLM" / EXE).is_file()
@@ -215,7 +224,7 @@ def test_http_roundtrip_and_stage():
                 updater.stage_update(slip, install)
                 raise AssertionError("expected UpdateError")
             except updater.UpdateError as e:
-                assert "путь" in str(e)
+                assert "path" in str(e)
             assert not (td / "evil.exe").exists()
     print("   http roundtrip + stage ok")
 
@@ -240,7 +249,7 @@ def test_auto_update_flow():
             calls: list[dict] = []
 
             def fake_launch(stage, wait_pid=None, restart=False):
-                calls.append({"stage": str(stage), "restart": restart})
+                calls.append({"stage": str(stage), "restart": restart, "wait_pid": wait_pid})
                 return True
 
             res = updater.auto_update("3.6", repo="me/chess-vlm", install_dir=install, api_url=api,
@@ -248,6 +257,7 @@ def test_auto_update_flow():
             assert res["status"] == "scheduled", res
             assert res["version"] == "3.7"
             assert calls and calls[0]["restart"] is False
+            assert calls[0]["wait_pid"] == os.getpid(), calls[0]     # the .bat waits for the running app
             assert Path(calls[0]["stage"]).is_dir()
             assert any("3.7" in m for m in logs)
             st = json.loads(state.read_text(encoding="utf-8"))
@@ -274,7 +284,7 @@ def test_auto_update_flow():
             res6 = updater.auto_update("3.6", repo="me/chess-vlm", install_dir=install,
                                        api_url=srv.url("nope.json"), state_path=state, force=True,
                                        log=logs.append, launch=fake_launch)
-            assert res6["status"] == "error" and ("не найдены" in res6["error"] or "404" in res6["error"]), res6
+            assert res6["status"] == "error" and ("found" in res6["error"] or "404" in res6["error"]), res6
         # repo not configured / not frozen
         res7 = updater.auto_update("3.6", repo="OWNER/chess-vlm", install_dir=td, force=True,
                                    log=lambda *_: None)
@@ -319,20 +329,25 @@ def test_bat_text_quoting():
     assert bat.count('move "%NEW%" "%INSTALL%"') == 1
     assert "ping -n 2 127.0.0.1" in bat
     assert "@echo off" in bat.splitlines()[0]
+    # the folders are touched only after the running app has exited
+    for part in (':waitpid', 'set "WAITPID=%~2"', 'if "%WAITPID%"=="" goto wait',
+                 'tasklist /FI "PID eq %WAITPID%"', 'find /I "%WAITPID%"',
+                 "if errorlevel 1 goto wait", "WAITN", 'cd /d "%TEMP%"'):
+        assert part in bat, part
+    assert bat.index(":waitpid") < bat.index(":swap") < bat.index('move "%INSTALL%" "%OLD%"')
     print("   bat text ok")
 
 
 def test_live_cli():
     env = dict(os.environ)
     env["CHESSVLM_UPDATE_REPO"] = ""
-    # the --help text contains Russian; on Windows a pipe is not UTF-8 by default,
-    # so force UTF-8 for both the child process and our decoding
+    # the text is ASCII; on Windows a pipe is not UTF-8 by default, so force UTF-8 on both sides
     env["PYTHONIOENCODING"] = "utf-8"
     env["PYTHONUTF8"] = "1"
     kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
     out = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--version"], **kw)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "chess-vlm 3.6", out.stdout
+    assert out.stdout.strip() == f"chess-vlm {__version__}", out.stdout
     h = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--help"], **kw)
     assert h.returncode == 0, h.stderr
     for flag in ("--update-now", "--update-check", "--update-restart", "--repo", "--version"):

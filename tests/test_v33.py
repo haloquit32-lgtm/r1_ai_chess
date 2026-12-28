@@ -81,7 +81,7 @@ def _session(grabber=None, **kw):
 
 # --------------------------------------------------------------------------- 1. removals
 def test_review_toast_launcher_removed():
-    print("\n[v3.3] разбор стрелки, тосты и лаунчер удалены; хоткей теперь в live.py")
+    print("\n[v3.3] arrow parsing, toasts and the launcher are removed; the hotkey now lives in live.py")
     import importlib.util
     for mod in ("boardvlm.review", "boardvlm.toast", "boardvlm.launcher_core"):
         assert importlib.util.find_spec(mod) is None, f"{mod} must be gone in v3.3"
@@ -120,7 +120,7 @@ def test_review_toast_launcher_removed():
 
 # --------------------------------------------------------------------------- 2. arrow geometry
 def test_arrow_points_to_square_centre():
-    print("\n[v3.3] остриё стрелки — ровно центр клетки назначения (и хвост — центр исходной)")
+    print("\n[v3.3] the arrow tip is exactly the destination square centre (and the tail the source centre)")
     bad = 0
     for flip in (False, True):
         for uci in ("e2e4", "g1f3", "f1b5", "a7a8q", "h2h4", "b1c3", "d2d4", "e7e5"):
@@ -145,7 +145,7 @@ def test_arrow_points_to_square_centre():
 
 # --------------------------------------------------------------------------- 3. thin eval bar
 def test_thin_eval_bar_like_rochess():
-    print("\n[v3.3] шкала оценки очень тонкая (как в RoChess), без текста и широкой рамки")
+    print("\n[v3.3] the eval bar is very thin (like RoChess), no text and no wide frame")
     frame = np.full((900, 1400, 3), 35, np.uint8)
     quad = np.array([[380, 50], [1180, 50], [1180, 850], [380, 850]], np.float32)
     for mode in ("left", "auto", "right"):
@@ -190,7 +190,7 @@ def test_thin_eval_bar_like_rochess():
 
 # --------------------------------------------------------------------------- 4. not in a game
 def test_not_in_game_no_arrows():
-    print("\n[v3.3] не в партии (начальная позиция, ход не сделан) -> стрелки не рисуются")
+    print("\n[v3.3] not in a game (starting position, no move made) -> no arrows are drawn")
     # unit: the session state
     sess = _session()
     try:
@@ -199,7 +199,7 @@ def test_not_in_game_no_arrows():
         sess.engine = {1: _info(20, ["e2e4", "e7e5"])}
         st = sess.state()
         assert st["in_game"] is False and st["arrows"] == [] and st["boxes"] == [], st["arrows"]
-        assert "не в партии" in st["label"], st["label"]
+        assert "not in a game" in st["label"], st["label"]
         assert sess.arrows == [("e2e4", 0)], "the search itself may go on; only the drawing is off"
 
         # a move was made -> a game is on -> arrows come back
@@ -210,7 +210,7 @@ def test_not_in_game_no_arrows():
         sess.engine = {1: _info(20, ["e7e5", "g1f3"])}
         st = sess.state()
         assert st["in_game"] is True and st["arrows"] == ["e7e5"], st["arrows"]
-        assert st["label"].startswith("соперник:")
+        assert st["label"].startswith("opponent:")
     finally:
         sess.close()
 
@@ -253,16 +253,16 @@ def test_not_in_game_no_arrows():
 
 # --------------------------------------------------------------------------- 5. hotkey parsing
 def test_bind_parse_and_title():
-    print("\n[v3.3] бинд: разбор комбинаций и человекочитаемое имя")
+    print("\n[v3.3] bind: parsing key combinations and the human-readable name")
     assert hotkeys.parse_bind("F8") == (0, 0x77)
     assert hotkeys.parse_bind("f1") == (0, 0x70)
     assert hotkeys.parse_bind("F12") == (0, 0x7B)
     mods, vk = hotkeys.parse_bind("ctrl+shift+p")
     assert mods == hotkeys.MOD_CONTROL | hotkeys.MOD_SHIFT and vk == ord("P"), (mods, vk)
     assert hotkeys.parse_bind("alt+5") == (hotkeys.MOD_ALT, ord("5"))
-    for off in ("off", "", None, "none", "нет"):
+    for off in ("off", "", None, "none", "no"):
         assert hotkeys.parse_bind(off) is None, off
-    for bad in ("bogus", "ctrl", "F25", "ctrl+", "абв"):
+    for bad in ("bogus", "ctrl", "F25", "ctrl+", "xyz"):
         try:
             hotkeys.parse_bind(bad)
         except ValueError:
@@ -287,7 +287,7 @@ def test_bind_parse_and_title():
 
 # --------------------------------------------------------------------------- 6. press -> drag
 def test_hotkey_drags_once_per_press():
-    print("\n[v3.3] бинд: нажал -> мышка перетащила лучший ход; ещё нажал -> следующий; сам — никогда")
+    print("\n[v3.3] bind: pressed -> the mouse dragged the best move; pressed again -> the next one; never by itself")
     mouse = NullMouse()
     logs = []
     sess = _session(play_mouse=mouse, play_depth=10, play_delay_ms=0,

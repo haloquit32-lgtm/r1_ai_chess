@@ -273,19 +273,19 @@ def check_backend(vision: BaseVision, timeout: float = 3.0) -> tuple[bool, str]:
             r.raise_for_status()
             names = [m.get("name", "") for m in (r.json().get("models") or [])]
         except requests.exceptions.ConnectionError:
-            return False, (f"Ollama не запущена: нет связи с {host}.\n"
-                           f"  Откройте ВТОРОЕ окно PowerShell и выполните:  ollama serve\n"
-                           f"  (это окно не закрывайте). Затем в нём же:  ollama pull {vision.model}")
+            return False, (f"Ollama is not running: no connection to {host}.\n"
+                           f"  Open a SECOND PowerShell window and run:  ollama serve\n"
+                           f"  (do not close that window). Then in the same window:  ollama pull {vision.model}")
         except requests.exceptions.Timeout:
-            return False, f"Ollama не отвечает за {timeout:.0f} с ({host}). Проверьте, что окно с 'ollama serve' открыто."
+            return False, f"Ollama did not answer in {timeout:.0f} s ({host}). Check that the 'ollama serve' window is open."
         except Exception as e:  # noqa: BLE001
-            return False, f"Не удалось проверить Ollama ({host}): {e}"
+            return False, f"Could not check Ollama ({host}): {e}"
         if _model_present(vision.model, names):
-            return True, f"Ollama OK, модель {vision.model} на месте ({host})"
-        have = ", ".join(names) if names else "нет ни одной"
-        return False, (f"Ollama работает ({host}), но модели {vision.model} нет.\n"
-                       f"  выполните:  ollama pull {vision.model}\n"
-                       f"  скачанные модели: {have}")
+            return True, f"Ollama OK, model {vision.model} is there ({host})"
+        have = ", ".join(names) if names else "none"
+        return False, (f"Ollama is running ({host}), but model {vision.model} is missing.\n"
+                       f"  run:  ollama pull {vision.model}\n"
+                       f"  models downloaded: {have}")
 
     if isinstance(vision, OpenAIVision):
         url = f"{vision.base_url}/models"
@@ -295,13 +295,13 @@ def check_backend(vision: BaseVision, timeout: float = 3.0) -> tuple[bool, str]:
             data = r.json()
             names = [m.get("id", "") for m in (data.get("data") or data.get("models") or [])]
         except requests.exceptions.ConnectionError:
-            return False, f"Нет связи с сервером модели: {vision.base_url}"
+            return False, f"No connection to the model server: {vision.base_url}"
         except Exception as e:  # noqa: BLE001
-            return False, f"Сервер модели {vision.base_url} ответил ошибкой: {e}"
+            return False, f"The model server {vision.base_url} answered with an error: {e}"
         if not names or vision.model in names:
-            return True, f"сервер модели OK ({vision.base_url})"
-        return False, (f"Модель {vision.model} не найдена на {vision.base_url}.\n"
-                       f"  доступные: {', '.join(names[:8])}")
+            return True, f"model server OK ({vision.base_url})"
+        return False, (f"Model {vision.model} was not found on {vision.base_url}.\n"
+                       f"  available: {', '.join(names[:8])}")
 
     return True, "backend OK"
 
@@ -311,16 +311,16 @@ def friendly_error(exc: BaseException, vision: BaseVision | None = None) -> str:
     model = getattr(vision, "model", "qwen3-vl:8b")
     if isinstance(exc, requests.exceptions.ConnectionError):
         if isinstance(vision, OllamaVision):
-            return (f"Ollama не запущена (нет связи с {_norm_host(vision.host)}).\n"
-                    f"  В отдельном окне PowerShell:  ollama serve\n"
-                    f"  затем:  ollama pull {model}")
+            return (f"Ollama is not running (no connection to {_norm_host(vision.host)}).\n"
+                    f"  In a separate PowerShell window:  ollama serve\n"
+                    f"  then:  ollama pull {model}")
         host = getattr(vision, "base_url", "?")
-        return f"Нет связи с сервером модели {host}. Проверьте, что он запущен и --base-url верный."
+        return f"No connection to the model server {host}. Check that it is running and --base-url is correct."
     if isinstance(exc, requests.exceptions.Timeout):
-        return f"Сервер модели не ответил вовремя. Если это Ollama на CPU — попробуйте модель поменьше (qwen3-vl:2b) или --tiles 1."
+        return f"The model server did not answer in time. If this is Ollama on CPU - try a smaller model (qwen3-vl:2b) or --tiles 1."
     if isinstance(exc, requests.exceptions.HTTPError):
         code = getattr(getattr(exc, "response", None), "status_code", None)
         if code == 404:
-            return f"Модель {model} не найдена на сервере. Скачайте её:  ollama pull {model}  (или укажите --model ...)"
-        return f"Сервер модели вернул HTTP {code}: {str(exc)[:200]}"
+            return f"Model {model} was not found on the server. Download it:  ollama pull {model}  (or pass --model ...)"
+        return f"The model server returned HTTP {code}: {str(exc)[:200]}"
     return str(exc)

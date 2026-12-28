@@ -1,6 +1,6 @@
 """Global hotkey for live mode (v3.3): press -> the program drags the best move once.
 
-Default bind: F8. Every press = one drag ("нажал бинд — перетащила, ещё раз нажал — следующую").
+Default bind: F8. Every press = one drag ("pressed the bind - it dragged, pressed again - the next one").
 The key is registered by the live process itself (there is no launcher any more).
 
 Windows: ctypes User32.RegisterHotKey in a dedicated thread (no extra packages).
@@ -38,7 +38,7 @@ def parse_bind(text: str | None) -> tuple[int, int] | None:
     if text is None:
         return None
     t = str(text).strip().lower().replace(" ", "")
-    if t in ("", "off", "none", "no", "0", "выкл", "нет"):
+    if t in ("", "off", "none", "no", "0"):
         return None
     parts = [p for p in t.split("+") if p]
     mods = 0
@@ -107,8 +107,8 @@ class GlobalHotkey:
         if parsed is None:
             return False
         if sys.platform != "win32":
-            self.log("[bind] глобальная клавиша работает только на Windows "
-                     "(на других системах ход можно делать через --play)")
+            self.log("[bind] the global hotkey works on Windows only "
+                     "(on other systems use --play to make the moves)")
             return False
         self._started.clear()
         self._ok = False
@@ -141,11 +141,11 @@ class GlobalHotkey:
         self._ok = ok
         self._started.set()
         if not ok:
-            self.log(f"[bind] не удалось занять клавишу {bind_title(self.bind)} "
-                     "(её уже использует другая программа?)")
+            self.log(f"[bind] could not take the key {bind_title(self.bind)} "
+                     "(is another program using it?)")
             return
-        self.log(f"[bind] клавиша {bind_title(self.bind)}: лучший ход мышкой "
-                 "(нажали — перетащила один ход, ещё раз — следующий)")
+        self.log(f"[bind] key {bind_title(self.bind)}: play the best move with the mouse "
+                 "(pressed - it dragged one move, again - the next one)")
         msg = wintypes.MSG()
         try:
             while u32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:

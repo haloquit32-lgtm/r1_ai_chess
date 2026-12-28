@@ -133,12 +133,12 @@ def square_center_warped(square: chess.Square, warped_size: int = WARP,
 
 def piece_center_warped(warp: np.ndarray, square: chess.Square, flipped: bool = False,
                         warped_size: int = WARP) -> tuple[float, float] | None:
-    """Центр фигуры на клетке (в координатах выпрямленной доски) или None, если клетка пустая.
+    """Centre of the piece on a square (in warped-board coordinates) or None if the square is empty.
 
-    Центр клетки и центр нарисованной фигуры — не одно и то же: у фигуры широкая подставка,
-    и её середина на пару пикселей ниже середины клетки. Поэтому берём маску фигуры (всё,
-    что по цвету отличается от клетки у краёв) и её bbox-центр: стрелка выходит ровно из
-    середины фигуры, а не из середины клетки.
+    The square centre and the centre of the drawn piece are not the same: a piece has a wide base,
+    and its middle sits a couple of pixels below the middle of the square. So we take the mask of
+    the piece (everything whose colour differs from the square edge colour) and its bbox centre:
+    the arrow starts exactly at the centre of the piece, not at the centre of the square.
     """
     if warp is None or getattr(warp, "ndim", 0) != 3:
         return None
@@ -169,7 +169,7 @@ def piece_center_warped(warp: np.ndarray, square: chess.Square, flipped: bool = 
                               int(stats[i, 3]), int(stats[i, 4]))
         if area < 0.015 * w * h:
             continue
-        if bw > 0.9 * w and bh > 0.9 * h:      # рамка по краю клетки, а не фигура
+        if bw > 0.9 * w and bh > 0.9 * h:      # the border along the cell edge, not the piece
             continue
         if best is None or area > best[4]:
             best = (x, y, bw, bh, area)
@@ -191,8 +191,8 @@ def arrow_points_screen(uci: str, quad_screen, origin=(0, 0), warped_size: int =
     """Screen coordinates (x0,y0),(x1,y1) of an arrow for a UCI move, or None.
 
     `flipped=True` when the board on screen is rotated 180 (black at the bottom).
-    `anchors` = (точка_откуда, точка_куда) в координатах выпрямленной доски (центры фигур);
-    None вместо точки — взять центр клетки."""
+    `anchors` = (from_point, to_point) in warped-board coordinates (piece centres);
+    None instead of a point - take the square centre."""
     try:
         a = chess.parse_square(uci[:2])
         b = chess.parse_square(uci[2:4])
@@ -411,26 +411,26 @@ def draw_arrows(frame_bgr: np.ndarray, quad_region, arrows, origin=(0, 0), thick
 
 
 # ------------------------------------------------------------------ position check
-_PROBLEM_RU = {
-    "missing king": "нет короля",
-    "too much material": "слишком много фигур",
-    "invalid position for standard chess": "недопустимая позиция",
-    "position is not legal": "позиция недопустима",
-    "position check failed": "не удалось проверить позицию",
-    "white has no king": "нет белого короля",
-    "black has no king": "нет чёрного короля",
-    "too many kings": "больше двух королей",
-    "too many white pawns": "слишком много белых пешек",
-    "too many black pawns": "слишком много чёрных пешек",
-    "pawn on rank 1 or 8": "пешка на последней линии",
-    "too many white pieces": "слишком много белых фигур",
-    "too many black pieces": "слишком много чёрных фигур",
-    "bad castling rights": "неверные права рокировки",
-    "invalid en-passant square": "неверное поле взятия на проходе",
-    "the side that just moved is in check": "сторона, которая ходила, под шахом",
-    "empty board": "пустая доска",
-    "too many checking pieces": "слишком много шахующих фигур",
-    "impossible check": "невозможный шах",
+_PROBLEM_EN = {
+    "missing king": "no king",
+    "too much material": "too many pieces",
+    "invalid position for standard chess": "invalid position",
+    "position is not legal": "illegal position",
+    "position check failed": "could not check the position",
+    "white has no king": "no white king",
+    "black has no king": "no black king",
+    "too many kings": "more than two kings",
+    "too many white pawns": "too many white pawns",
+    "too many black pawns": "too many black pawns",
+    "pawn on rank 1 or 8": "pawn on the last rank",
+    "too many white pieces": "too many white pieces",
+    "too many black pieces": "too many black pieces",
+    "bad castling rights": "bad castling rights",
+    "invalid en-passant square": "bad en-passant square",
+    "the side that just moved is in check": "the side that just moved is in check",
+    "empty board": "empty board",
+    "too many checking pieces": "too many checking pieces",
+    "impossible check": "impossible check",
 }
 
 
@@ -443,14 +443,14 @@ def board_problems(board: chess.Board | None) -> list[str]:
     Every position is checked here before it goes to the engine.
     """
     if board is None:
-        return ["нет позиции"]
+        return ["no position"]
     try:
         if board.is_valid():
             return []
         flags = fen_utils.status_flags(board) or ["position is not legal"]
     except Exception:  # noqa: BLE001
         flags = ["position check failed"]
-    return [_PROBLEM_RU.get(f, f) for f in flags]
+    return [_PROBLEM_EN.get(f, f) for f in flags]
 
 
 # ------------------------------------------------------------------ eval bar
@@ -959,11 +959,11 @@ class Cv2Overlay:
             return
         share = min(1.0, max(0.0, float(bar.get("share", 0.5))))
         h = y1 - y0
-        if flipped:                       # доска перевёрнута: белые сверху
+        if flipped:                       # the board is flipped: white at the top
             ys = int(round(y0 + share * h))
             cv2.rectangle(img, (x0, y0), (x1 - 1, ys - 1), (245, 245, 245), -1)
             cv2.rectangle(img, (x0, ys), (x1 - 1, y1 - 1), (28, 28, 28), -1)
-        else:                             # белые снизу, как на chess.com / RoChess
+        else:                             # white at the bottom, like chess.com / RoChess
             ys = int(round(y1 - share * h))
             cv2.rectangle(img, (x0, ys), (x1 - 1, y1 - 1), (245, 245, 245), -1)
             cv2.rectangle(img, (x0, y0), (x1 - 1, ys - 1), (28, 28, 28), -1)
@@ -1116,11 +1116,11 @@ class TkOverlay:
         if w < 2 or h < 20:
             return
         share = min(1.0, max(0.0, float(bar.get("share", 0.5))))
-        if flipped:                      # доска перевёрнута (играют чёрными) — белые сверху
+        if flipped:                      # the board is flipped (playing black) - white at the top
             ys = y0 + share * h
             c.create_rectangle(x0, y0, x1, ys, fill="#f5f5f5", outline="")
             c.create_rectangle(x0, ys, x1, y1, fill="#1c1c1c", outline="")
-        else:                            # белые снизу
+        else:                            # white at the bottom
             ys = y1 - share * h
             c.create_rectangle(x0, ys, x1, y1, fill="#f5f5f5", outline="")
             c.create_rectangle(x0, y0, x1, ys, fill="#1c1c1c", outline="")
@@ -1249,8 +1249,7 @@ class AnalysisWorker(threading.Thread):
     crashes on an invalid position (no king, bad castling rights), and a crashed engine used
     to stay in the session forever ("invalid argument" on every next move).
     """
-    ENGINE_RESTART_MSG = ("\u0434\u0432\u0438\u0436\u043e\u043a Stockfish \u0430\u0432\u0430\u0440\u0438\u0439\u043d\u043e \u0437\u0430\u0432\u0435\u0440\u0448\u0438\u043b \u0440\u0430\u0431\u043e\u0442\u0443 \u2014 "
-                          "\u043f\u0435\u0440\u0435\u0437\u0430\u043f\u0443\u0441\u043a\u0430\u044e \u0435\u0433\u043e")
+    ENGINE_RESTART_MSG = "the Stockfish engine crashed - restarting it"
 
     def __init__(self, gen: int, warped: np.ndarray | None, vision: BaseVision, sf_path: str,
                  q: "queue.Queue", tracker: BoardTracker, cfg: WorkerCfg,
@@ -1309,11 +1308,9 @@ class AnalysisWorker(threading.Thread):
         # "insufficient material" to is_game_over() and used to be silently swallowed
         problems = board_problems(board)
         if problems:
-            self.q.put(("error", self.gen, think._t(
-                "\u043f\u043e\u0437\u0438\u0446\u0438\u044f \u043d\u0435 \u0440\u0430\u0441\u043f\u043e\u0437\u043d\u0430\u043d\u0430 \u043a\u043e\u0440\u0440\u0435\u043a\u0442\u043d\u043e (" + ", ".join(problems)
-                + ") \u2014 \u0434\u0432\u0438\u0436\u043e\u043a \u043d\u0435 \u0437\u0430\u043f\u0443\u0441\u043a\u0430\u044e, \u0436\u0434\u0443 \u0441\u043b\u0435\u0434\u0443\u044e\u0449\u0438\u0439 \u0445\u043e\u0434",
-                "position was not recognised correctly (" + ", ".join(problems)
-                + ") - engine not started, waiting for the next move")))
+            self.q.put(("error", self.gen,
+                        "position was not recognised correctly (" + ", ".join(problems)
+                        + ") - engine not started, waiting for the next move"))
             return
         if board.is_game_over(claim_draw=False):
             return                    # v3.2: mate / stalemate - there is no move to suggest
@@ -1395,8 +1392,7 @@ class HumanWorker(AnalysisWorker):
             return
         try:
             if self.policy is None:
-                raise RuntimeError(think._t("\u043c\u043e\u0434\u0435\u043b\u044c \u0447\u0435\u043b\u043e\u0432\u0435\u043a\u0430 \u043d\u0435 \u0437\u0430\u0433\u0440\u0443\u0436\u0435\u043d\u0430",
-                                            "human model is not loaded"))
+                raise RuntimeError("human model is not loaded")
             k = 6 if self.guard else max(1, min(2, cfg.multipv))
             res = self.policy.analyse(board, k=k)
             cands = list(res.get("candidates") or [])
@@ -1511,7 +1507,7 @@ class LiveSession:
         self._arrows_pending_at = 0.0
         self.board = None
         self.rec: Recognition | None = None
-        self.status = "ищу доску…"
+        self.status = "looking for the board…"
         self.engine: dict[int, dict] = {}
         self.arrows: list[tuple[str, int]] = []   # (uci, color index)
         self._col_state: dict[str, tuple[float, float, float]] = {}   # displayed RGB per move
@@ -1543,11 +1539,11 @@ class LiveSession:
         self._play_tries: dict[str, tuple[int, float]] = {}
         self._eng_first_at: float | None = None
         self._rewind_prev = None
-        # русский «поток мыслей» в консоль (--no-think выключает)
+        # thought stream to the log (--no-think turns it off)
         self.think_enabled = bool(think)
         self._think_eng_key = None
         self._think_eng_at = 0.0
-        # зажата ли левая кнопка мыши: пока зажата — фигуру ещё тянут, ход не засчитываем
+        # is the left mouse button held: while it is, the piece is still being dragged, do not count the move
         self.mouse_down = mouse_down or left_button_down
         self._drag_logged = False
 
@@ -1579,14 +1575,14 @@ class LiveSession:
         self._restart_at = 0.0
         self.stats.update({"arrows": 0, "engine_restarts": 0})
 
-    # -- мысли вслух -------------------------------------------------------
+    # -- thoughts out loud -------------------------------------------------------
     def _say(self, text: str) -> None:
-        """Русская мысль в консоль (одна строка — одна мысль)."""
+        """One thought per line into the log."""
         if not self.think_enabled or not text:
             return
         for line in str(text).splitlines():
             if line.strip():
-                self.log(think._t("[мысль] ", "[thought] ") + line.strip())
+                self.log("[thought] " + line.strip())
 
     def _mouse_held(self) -> bool:
         try:
@@ -1595,7 +1591,7 @@ class LiveSession:
             return False
 
     def _think_engine(self, board: chess.Board) -> None:
-        """Что думает Stockfish — в консоль, без спама: сменился ход или подросла глубина."""
+        """What Stockfish is thinking: to the log, without spam: the move changed or the depth grew."""
         if not self.think_enabled:
             return
         info = self.engine.get(1)
@@ -1632,8 +1628,7 @@ class LiveSession:
             sf = self.sf
             if sf is not None and not sf.alive():
                 self.sf = None
-                self.log("[live] " + think._t("Stockfish не жив — запускаю новый процесс",
-                                              "Stockfish is dead - starting a new process"))
+                self.log("[live] Stockfish is dead - starting a new process")
                 try:
                     sf.kill()
                 except Exception:
@@ -1723,20 +1718,20 @@ class LiveSession:
         self._cancel_worker()
         self.gen += 1
         self.stats["recognitions"] += 1
-        # позиция, которая была до этого: если работник увидит «сброс» (откат партии),
-        # он сможет сказать, что именно отмотали
+        # the position that was on the board before: if the worker sees a "reset" (the game was rewound),
+        # it can say exactly what the game went back to
         self._rewind_prev = self.board.copy() if self.board is not None else None
-        # старое показание к прежней позиции больше не подходит: пока читаем заново —
-        # стрелок нет (иначе после отката партии на доске висит стрелка «из прошлого»)
+        # the old picture of the previous position is no longer valid: while we re-read, there is
+        # no arrow (otherwise an "old" arrow would hang on the board after a rewind)
         self.arrows = []
         self.engine = {}
         self._eng_depth = -1
         self._eng_pending = {}
         self._arrows_pending = None
         self._arrow_cand = None
-        self.status = "распознаю позицию…"
+        self.status = "reading the position…"
         self._worker_t0 = time.time()
-        self.log("[live] доска изменилась → распознаю позицию (VLM)…")
+        self.log("[live] the board changed -> reading the position (VLM)…")
         cls = HumanWorker if self.bot == "human" else AnalysisWorker
         kw = {"policy": self.policy, "guard": self.human_guard, "guard_depth": self.human_guard_depth,
               "guard_cp": self.human_guard_cp} if cls is HumanWorker else {}
@@ -1755,11 +1750,8 @@ class LiveSession:
         probs = board_problems(board)
         if probs:
             self._cancel_worker()
-            self._report(think._t(
-                "позиция не распознана корректно (" + ", ".join(probs)
-                + ") — движок не запускаю, жду следующий ход",
-                "position was not recognised correctly (" + ", ".join(probs)
-                + ") - engine not started, waiting for the next move"))
+            self._report("position was not recognised correctly (" + ", ".join(probs)
+                         + ") - engine not started, waiting for the next move")
             self.arrows = []
             self.engine = {}
             self._eng_depth = -1
@@ -1808,10 +1800,9 @@ class LiveSession:
             self._engine_fail_fen = fen
             self._engine_fail = 0
         self._engine_fail += 1
-        self.log(f"[live] {think._t('движок упал', 'engine died')}: {err}")
+        self.log(f"[live] engine died: {err}")
         if self._engine_fail > 3:
-            self._report(think._t("Stockfish раз за разом падает на этой позиции — жду следующий ход",
-                                  "Stockfish keeps crashing on this position - waiting for the next move"))
+            self._report("Stockfish keeps crashing on this position - waiting for the next move")
             return
         self.report_engine_restart()
         self._restart_at = time.time() + 0.4
@@ -1822,8 +1813,7 @@ class LiveSession:
         self._arrows_pending = None
 
     def report_engine_restart(self) -> None:
-        self._report(think._t("движок Stockfish упал — перезапускаю на текущей позиции",
-                              "Stockfish crashed - restarting it on the current position"))
+        self._report("Stockfish crashed - restarting it on the current position")
         self.stats["engine_restarts"] += 1
 
     def _maybe_restart_engine(self, now: float) -> None:
@@ -1836,9 +1826,8 @@ class LiveSession:
             return
         if self.worker is not None and self.worker.is_alive():
             return
-        self.log("[live] " + think._t("перезапускаю Stockfish на текущей позиции",
-                                      "restarting Stockfish on the current position"))
-        self._start_engine_worker(board.copy(), think._t("перезапуск движка", "engine restart"))
+        self.log("[live] restarting Stockfish on the current position")
+        self._start_engine_worker(board.copy(), "engine restart")
 
     def close(self) -> None:
         self.done = True
@@ -1894,7 +1883,7 @@ class LiveSession:
                     if over:
                         self.status = over
                 dt = time.time() - getattr(self, "_worker_t0", time.time())
-                self.log(f"[live] {self.status}: {board.fen()}  ({dt:.1f} с)")
+                self.log(f"[live] {self.status}: {board.fen()}  ({dt:.1f}s)")
                 for w in (rec.warnings[:2] if rec is not None else []):
                     self.log(f"[live] ! {w}")
                 if rec is not None and self.board is not None:
@@ -2012,11 +2001,11 @@ class LiveSession:
         kind, val = score_to_white(info, "w" if (self.board is not None and self.board.turn) else "b")
         ev = format_score(kind, val)
         depth = info.get("depth", "?")
-        tag = think._t("чел.", "human") if info.get("human") else f"d{depth}"
+        tag = "human" if info.get("human") else f"d{depth}"
         text = f"{san or pv[0]}   {ev}   {tag}"
         if self.board is None:
             return text
-        return ("соперник: " if self._opp_turn() else "твой ход: ") + text
+        return ("opponent: " if self._opp_turn() else "your move: ") + text
 
     def _target_colours(self, shown, opp: bool):
         """[(uci, idx, rgb, delta_cp or None)]: colour by eval drop vs. the best line."""
@@ -2050,7 +2039,7 @@ class LiveSession:
         if self.board is not None and self.board.is_checkmate():
             # v3.2: the game is over - the bar shows the winner, not the last search
             share = 0.0 if self.board.turn else 1.0     # board.turn = the mated side
-            self._bar_last = {"share": share, "text": think._t("мат", "mate"),
+            self._bar_last = {"share": share, "text": "mate",
                               "at": time.time()}
             placement = self._bar_placement()
             if placement is None:
@@ -2127,7 +2116,7 @@ class LiveSession:
             "opponent_turn": opp,
             "in_game": in_game,
             "label": self._label() if in_game or self.board is None
-                     else think._t("не в партии — стрелки не рисую", "not in a game - no arrows"),
+                     else "not in a game - no arrows",
             "status": self.status,
             "flipped": self.flipped,
             "fen": self.board.fen() if self.board is not None else None,
@@ -2172,7 +2161,7 @@ class LiveSession:
             return False, False
         try:
             labels, conf = vision.read_labels(warp, recover_kings=True)
-        except TypeError:        # старушка-читалка без восстановления короля
+        except TypeError:        # legacy reader without king recovery
             labels, conf = vision.read_labels(warp)
         if conf < 0.60:
             return False, False
@@ -2195,8 +2184,8 @@ class LiveSession:
             self.tracker.board = prev
             return False, False
         if status.startswith("reset"):
-            # положение изменилось не одним ходом: откат партии / перестановка. Принять его
-            # можно только если позиция вообще законная (иначе пусть решает полный работник)
+            # the position changed by more than one move: a rewind of the game / a rearrangement.
+            # We take it only if the position is legal at all (otherwise the full worker decides)
             if not allow_reset or not board.is_valid():
                 self.tracker.board = prev
                 return False, False
@@ -2218,7 +2207,7 @@ class LiveSession:
         """Hotkey: drag the best move once. Every press = one drag (press again -> next move)."""
         with self._move_lock:
             self._move_requests += 1
-        self._say(think._t("Клавиша: делаю лучший ход мышкой.", "Hotkey: playing the best move."))
+        self._say("Hotkey: playing the best move.")
 
     def _play_move(self) -> None:
         """--play: drag the best move automatically; or one drag per hotkey press (v3.3)."""
@@ -2274,7 +2263,7 @@ class LiveSession:
         except Exception:  # noqa: BLE001
             san = uci
         if len(uci) >= 5:                       # promotion: the site shows a piece chooser
-            self.log(f"[play] {san}: promotion — сделайте этот ход сами")
+            self.log(f"[play] {san}: promotion - play this move yourself")
             self._play_tries[key] = (2, now)
             self._manual_pending = False
             return
@@ -2285,7 +2274,7 @@ class LiveSession:
             self._play_tries[key] = (2, now)
             self._manual_pending = False
             return
-        self._say(f"Делаю ход мышкой: {think.ru_san(san)} "
+        self._say(f"Playing the move with the mouse: {think.ru_san(san)} "
                   f"({chess.square_name(mv.from_square)} -> {chess.square_name(mv.to_square)}).")
         ok = drag_move(self.play_mouse, p_from, p_to)
         self.log(f"[play] {'dragged' if ok else 'failed'}: {san}  {p_from} -> {p_to}")
@@ -2301,14 +2290,14 @@ class LiveSession:
         if self.last_warp is None:
             return False
         if self._mouse_held():
-            # кнопка мыши зажата: фигуру ещё держат (перетаскивание). Кадр, где она уже
-            # на новой клетке, — это ещё не сделанный ход: ждём, пока её отпустят.
+            # the mouse button is held: the piece is still being dragged. A frame where it is already
+            # on the new square is not a finished move yet: we wait until it is released.
             self._settle_warp = warp.copy()
             self._settle_at = now
             if not self._drag_logged:
                 self._drag_logged = True
-                self._say("Вижу: кнопка мыши зажата — фигуру перетаскивают. Ход не засчитываю, "
-                          "пока её не отпустят.")
+                self._say("I see the mouse button held - a piece is being dragged. Not counting the move "
+                          "until it is released.")
             return True
         self._drag_logged = False
         if self.settle_ms <= 0:
@@ -2347,8 +2336,8 @@ class LiveSession:
                 # no board on screen (a window covers it?): do not send a random crop to the VLM
                 self.quad = None
                 self._report(
-                    f"доска не найдена (score {score:.2f}). Окно не должно перекрывать доску — "
-                    f"подвиньте/сверните его, либо задайте --bbox x0,y0,x1,y1 (координаты экрана)")
+                    f"board not found (score {score:.2f}). A window must not cover the board - "
+                    f"move or minimise it, or pass --bbox x0,y0,x1,y1 (screen coordinates)")
                 self._drain()
                 self.overlay.update(self.state())
                 return
@@ -2417,8 +2406,8 @@ class LiveSession:
                 else:
                     if not handled and self.tracker.board is not None:
                         try:
-                            # не один ход (откат/перестановка) -> сюда не берём: пусть полный
-                            # работник прочитает позицию (он же сбросит старые стрелки)
+                            # not a single move (a rewind / a rearrangement) -> do not take it here: the full
+                            # worker will read the position (it also drops the old arrows)
                             handled, moved = self._cnn_sync(warp, allow_reset=False)
                         except Exception:  # noqa: BLE001 - the CNN read is an optimisation
                             handled, moved = False, False
@@ -2488,7 +2477,7 @@ class LiveSession:
                 self.step()
                 time.sleep(max(0.005, self.poll_ms / 1000.0))
         except KeyboardInterrupt:
-            self.log("\n[live] остановлено пользователем")
+            self.log("\n[live] stopped by the user")
         finally:
             self.close()
 

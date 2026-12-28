@@ -230,7 +230,7 @@ def test_live_session(shots):
     assert s_start["turn"] == "w" and s_start["fen"].startswith("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP")
     # v3.3: the initial position is not a game yet -> no arrows are drawn there
     assert s_start["arrows"] == [] and s_start.get("in_game") is False, s_start["arrows"]
-    assert "не в партии" in s_start["label"], s_start["label"]
+    assert "not in a game" in s_start["label"], s_start["label"]
     # duplicates: nothing re-recognised, arrows stay
     assert s_dup["fen"] == s_start["fen"] and s_dup["arrows"] == s_start["arrows"]
     # position 2: after 1.e4 -> the tracker flips the turn although the VLM always says "w"
@@ -354,12 +354,12 @@ def test_backend_backoff(shots):
     logs = []
     session = live.LiveSession(grabber, DeadVision(), ENGINE, tiles=1, multipv=1, movetime_ms=200,
                                poll_ms=10, overlay=RecordOverlay(), log=logs.append,
-                               health=lambda: (False, "Ollama не запущена: нет связи с http://localhost:11434.\n  ollama serve"),
+                               health=lambda: (False, "Ollama is not running: no connection to http://localhost:11434.\n  ollama serve"),
                                backoff_s=0.5)
     session.step()
     assert session.stats["recognitions"] == 0
     assert session._pending is True and session.last_warp is None
-    assert "Ollama не запущена" in session.status
+    assert "Ollama is not running" in session.status
     n_logs = len(logs)
     for _ in range(3):
         session.step()
@@ -386,7 +386,7 @@ def test_occluded_board(shots):
     session.step()
     assert session.stats["recognitions"] == 0, session.stats
     assert vision.calls == 0, "VLM must not be called for an occluded board"
-    assert "доска не найдена" in session.state()["status"], session.state()["status"]
+    assert "board not found" in session.state()["status"], session.state()["status"]
     assert session.quad is None
     session.close()
     print("   status:", session.state()["status"][:60], "...")

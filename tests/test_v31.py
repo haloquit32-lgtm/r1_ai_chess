@@ -171,7 +171,7 @@ def test_invalid_board_never_reaches_engine():
         ok = sess._start_engine_worker(b, "bad board")
         assert ok is False, "the engine must NOT be started on an illegal position"
         assert sess.sf is None, "no Stockfish process may be spawned for it"
-        assert "нет короля" in sess.status, sess.status
+        assert "no king" in sess.status, sess.status
         # the worker itself also refuses (a known_board that slipped through)
         w = live.AnalysisWorker(sess.gen + 1, None, sess.vision, ENGINE, sess.q, sess.tracker,
                                 sess.cfg, known_board=b, engine_getter=sess._get_engine,
@@ -224,7 +224,7 @@ def test_engine_crash_recovery():
         assert sess.stats["engine_restarts"] >= 1
         assert sess.board.board_fen() == b.board_fen(), "the position must be kept"
         assert "invalid argument" not in sess.status.lower() and "errno" not in sess.status.lower()
-        assert any("перезапускаю" in ln or "restart" in ln for ln in logs), logs[-5:]
+        assert any("restarting" in ln or "restart" in ln for ln in logs), logs[-5:]
         print(f"   engine pid {pid1} -> {sess.sf.proc.pid}, arrows {sess.arrows}, "
               f"restarts {sess.stats['engine_restarts']}")
     finally:

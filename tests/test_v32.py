@@ -77,7 +77,7 @@ def _warp(board=None, seed=5):
 
 # --------------------------------------------------------------------------- 6. eval bar
 def test_eval_bar_left_sticky_and_mate():
-    print("\n[v3.2] шкала оценки: только слева, не пропадает пока движок думает, мат -> победитель")
+    print("\n[v3.2] eval bar: left only, stays while the engine thinks, mate -> the winner")
     old_lang = think.get_lang()
     think.set_lang("ru")
     sess = _session()
@@ -115,7 +115,7 @@ def test_eval_bar_left_sticky_and_mate():
         assert sess.board.is_checkmate()
         sess.engine = {1: _info(18, ["g6h6"], score=0)}
         mate_bar = sess.state()["eval_bar"]
-        assert mate_bar["share"] == 1.0 and "мат" in mate_bar["text"].lower(), mate_bar
+        assert mate_bar["share"] == 1.0 and "mate" in mate_bar["text"].lower(), mate_bar
         # white is mated: black wins -> share 0.0
         sess.board = chess.Board("7K/6q1/6k1/8/8/8/8/8 w - - 0 1")
         assert sess.board.is_checkmate()
@@ -131,7 +131,7 @@ def test_eval_bar_left_sticky_and_mate():
 
 # --------------------------------------------------------------------------- 7. arrow detector
 def test_arrow_detector_v32():
-    print("\n[v3.2] детектор стрелок: любой цвет, несколько стрелок, пересечение, перевёрнутая доска")
+    print("\n[v3.2] arrow detector: any colour, several arrows, crossing, flipped board")
     warp, _ = _warp(chess.Board())
     # single arrow, four colours (green, red, purple, yellow) - the mask is a pixel difference
     for uci, rgb in (("e2e4", (60, 190, 60)), ("g1f3", (40, 40, 200)),
@@ -179,7 +179,7 @@ def test_arrow_detector_v32():
 
 # --------------------------------------------------------------------------- 9. stale pv bug
 def test_stale_hint_is_never_repeated():
-    print("\n[v3.2] баг «повторяет уже сыгранный ход»: устаревшее pv не рисуется и не подписывается")
+    print("\n[v3.2] the \"repeats an already played move\" bug: a stale pv is not drawn and not labelled")
     sess = _session()
     try:
         b = chess.Board()
@@ -254,7 +254,7 @@ def _rec(b):
 
 
 def test_castling_tracker_and_text():
-    print("\n[v3.2] рокировка: O-O и O-O-O распознаются трекером и объясняются по-русски")
+    print("\n[v3.2] castling: O-O and O-O-O are recognised by the tracker and explained")
     # a tracked board has no castling rights (a screenshot does not show them)
     t = live.BoardTracker()
     b = chess.Board()
@@ -268,12 +268,12 @@ def test_castling_tracker_and_text():
     b.push_uci("e1g1")                                 # white castles short
     after, st = t.update(_rec(b))
     assert after.board_fen() == b.board_fen() and after.turn == chess.BLACK, (st, after.fen())
-    assert "O-O" in st and ("castling" in st or "рокировка" in st), st
+    assert "O-O" in st and "castling" in st, st
     assert after.piece_at(chess.G1).piece_type == chess.KING and after.piece_at(chess.F1).piece_type == chess.ROOK
     assert after.piece_at(chess.E1) is None and after.piece_at(chess.H1) is None
-    # the move is explained (the console says "0-0 (короткая рокировка)")
+    # the move is explained (the console says "O-O (king-side castling)")
     txt = think.explain_move(before, after)
-    assert "рокировка" in txt.lower() or "castling" in txt.lower(), txt
+    assert "castling" in txt.lower(), txt
     # black castles short too (a few more moves first)
     for mv in ("f8e7", "f1e1", "b7b5", "a4b3", "d7d6", "c2c3"):
         b.push_uci(mv)
@@ -299,7 +299,7 @@ def test_castling_tracker_and_text():
     assert "O-O-O" in st and "castling" in st, st
     assert after.piece_at(chess.C1).piece_type == chess.KING and after.piece_at(chess.D1).piece_type == chess.ROOK
     txt = think.explain_move(before, after)
-    assert "рокировка" in txt.lower() or "castling" in txt.lower(), txt
+    assert "castling" in txt.lower(), txt
     # a king's two-square jump without a rook is NOT castling: the tracker must not invent it
     b3 = chess.Board("4k3/8/8/8/8/8/8/4K3 w - - 0 1")
     after_fen = "4k3/8/8/8/8/8/8/5K2"                  # king e1->f1 only: not castling
@@ -309,28 +309,28 @@ def test_castling_tracker_and_text():
 
 # --------------------------------------------------------------------------- 11. check / mate / stalemate
 def test_check_mate_stalemate():
-    print("\n[v3.2] шах, мат, пат: движок не запускается на конце игры, статус объясняет")
+    print("\n[v3.2] check, mate, stalemate: the engine is not started at the end of the game, the status explains")
     old_lang = think.get_lang()
     think.set_lang("ru")
     try:
         mate = chess.Board("7k/6Q1/6K1/8/8/8/8/8 b - - 0 1")          # black mated by white
         assert mate.is_checkmate() and live.board_problems(mate) == []
         over = think.game_over_text(mate)
-        assert "Мат" in over and "белые" in over, over
+        assert "Checkmate" in over and "White" in over, over
         stale = chess.Board("7k/5Q2/6K1/8/8/8/8/8 b - - 0 1")        # black has no move, no check
         assert stale.is_stalemate()
-        assert "Пат" in think.game_over_text(stale), think.game_over_text(stale)
+        assert "Stalemate" in think.game_over_text(stale), think.game_over_text(stale)
         chk = chess.Board("4k3/8/8/8/8/8/4Q3/4K3 b - - 0 1")         # check, but moves exist
         assert chk.is_check() and not chk.is_checkmate() and live.board_problems(chk) == []
-        assert "Шах" in think.check_text(chk), think.check_text(chk)
+        assert "Check" in think.check_text(chk), think.check_text(chk)
         assert think.check_text(mate) == "" and think.check_text(stale) == ""
-        # a checking move is explained with "Шах!" in the console text
+        # a checking move is explained with "Check!" in the log text
         pre = chess.Board("4k3/8/8/8/8/8/8/4Q1K1 w - - 0 1")
         post = pre.copy()
         post.push_uci("e1e7")
         assert post.is_check()
         txt = think.explain_move(pre, post)
-        assert "Шах" in txt, txt
+        assert "Check" in txt, txt
         # the engine is REFUSED on mate / stalemate: no arrows, the status is the result
         sess = _session()
         try:
@@ -348,9 +348,9 @@ def test_check_mate_stalemate():
             ok = sess._start_engine_worker(chk)
             assert ok is True, sess.status
             sess._cancel_worker()
-            # the label after a check: still the move, the "Шах!" text goes to the console
+            # the label after a check: still the move, the "Check!" text goes to the log
             txt = think.explain_position(chk)
-            assert "Шах" in txt or "шах" in txt.lower(), txt
+            assert "Check" in txt or "check" in txt.lower(), txt
         finally:
             sess.close()
     finally:
@@ -360,7 +360,7 @@ def test_check_mate_stalemate():
 
 # --------------------------------------------------------------------------- 12. training report
 def test_train_report_tools():
-    print("\n[v3.2] tools/train_cnn.py: отчёт о качестве (по классам, худший класс, реальные скриншоты)")
+    print("\n[v3.2] tools/train_cnn.py: the quality report (per class, worst class, real screenshots)")
     import train_cnn
     weights = os.path.join(ROOT, "boardvlm", "data", "cnn.npz")
     rep = train_cnn.real_screenshots_report(weights)

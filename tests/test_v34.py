@@ -3,7 +3,7 @@
 
     * board encoding / move index round trip
     * HumanPolicy: top-2 legal candidates, probabilities, deterministic, value in [-1, 1]
-    * live mode --bot human: 2 arrows from the policy (no Stockfish), label says "чел.",
+    * live mode --bot human: 2 arrows from the policy (no Stockfish), label says "human",
       the hotkey drags the top-1 candidate once per press
     * dataset builder + trainer smoke test on a tiny slice of real games (if present)
     * Stockfish evaluation helpers (mate score -> cp, cp loss)
@@ -72,7 +72,7 @@ def _stub_weights(path: str, hidden: int = 16, seed: int = 3):
 
 
 def test_encoding():
-    print("\n[v3.4] кодирование позиции: 18 плоскостей, фигуры, очередь хода, рокировка, взятие на проходе")
+    print("\n[v3.4] position encoding: 18 planes, pieces, side to move, castling, en passant")
     b = chess.Board()
     x = HE.encode_board(b)
     assert x.shape == (HE.INPUT_DIM,) == (1152,) and x.dtype == np.float32
@@ -99,7 +99,7 @@ def test_encoding():
 
 
 def test_policy_analyse():
-    print("\n[v3.4] HumanPolicy: top-2 легальных хода, вероятности, детерминизм, value в [-1, 1]")
+    print("\n[v3.4] HumanPolicy: top-2 legal moves, probabilities, determinism, value in [-1, 1]")
     d = tempfile.mkdtemp()
     w = os.path.join(d, "stub.npz")
     _stub_weights(w)
@@ -132,7 +132,7 @@ def test_policy_analyse():
 
 
 def test_live_human_bot():
-    print("\n[v3.4] live --bot human: две стрелки из политики, подпись «чел.», бинд тянет top-1")
+    print("\n[v3.4] live --bot human: two arrows from the policy, the 'human' label, the bind drags top-1")
     d = tempfile.mkdtemp()
     w = os.path.join(d, "stub.npz")
     _stub_weights(w)
@@ -165,7 +165,7 @@ def test_live_human_bot():
         expect = [c["uci"] for c in eng.analyse(sess.board, k=2)["candidates"]]
         assert st["arrows"] == expect, (st["arrows"], expect)
         assert len(st["boxes"]) == 2
-        assert "чел." in st["label"], st["label"]
+        assert "human" in st["label"], st["label"]
         assert sess.engine[1].get("human") is True and sess.engine[2].get("human") is True
         # the hotkey: one press -> the mouse drags the top-1 candidate once
         sess.quad = QUAD
@@ -186,7 +186,7 @@ def test_live_human_bot():
 
 
 def test_train_smoke():
-    print("\n[v3.4] обучение на маленьком куске реальных партий: датасет -> эпоха -> честные метрики")
+    print("\n[v3.4] training on a small slice of real games: dataset -> epoch -> honest metrics")
     games = os.path.join(ROOT, "data", "human", "games_2300.jsonl")
     if not os.path.isfile(games):
         print("   skipped: data/human/games_2300.jsonl is not here")
@@ -222,7 +222,7 @@ def test_train_smoke():
 
 
 def test_guard():
-    print("\n[v3.4] guard: зевок политики отбрасывается, порядок «человеческих» ходов сохраняется")
+    print("\n[v3.4] guard: a policy blunder is dropped, the order of 'human' moves is kept")
     from boardvlm.engine import Stockfish
     from boardvlm.human_engine import guard_candidates
     b = chess.Board("6k1/8/8/4p3/8/8/8/3Q2K1 w - - 0 1")     # Qd4?? exd4
@@ -253,7 +253,7 @@ def test_guard():
 
 
 def test_eval_helpers():
-    print("\n[v3.4] оценка Stockfish: mate -> cp, потеря в сантипешках")
+    print("\n[v3.4] Stockfish score: mate -> cp, loss in centipawns")
     import eval_human as E
     assert E.score_cp({"score_kind": "cp", "score": 35}) == 35.0
     assert E.score_cp({"score_kind": "mate", "score": 3}) == 9970.0

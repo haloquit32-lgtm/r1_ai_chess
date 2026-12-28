@@ -44,6 +44,14 @@ jobs:
           }
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
+      - name: Check version.txt == boardvlm/version.py
+        shell: pwsh
+        run: |
+          # version.txt is the fallback the in-app updater reads without the GitHub API
+          $txt = (Get-Content version.txt -Raw).Trim()
+          Write-Host "version.txt: $txt   version.py: $env:APP_VERSION"
+          if ($txt -ne $env:APP_VERSION) { throw "version.txt ($txt) does not match boardvlm/version.py ($env:APP_VERSION)" }
+
       - name: Download Stockfish 17.1 (Windows avx2)
         shell: pwsh
         run: |
@@ -71,8 +79,12 @@ jobs:
         run: |
           if (-not (Test-Path dist/ChessVLM/chessvlm-live.exe)) { throw "chessvlm-live.exe was not built" }
           $out = & dist/ChessVLM/chessvlm-live.exe --version 2>&1 | Out-String
-          Write-Host $out
-          if ($out -notmatch "chess-vlm $env:APP_VERSION") { throw "exe --version mismatch: $out" }
+          Write-Host "stdout: $out"
+          # the exe is a windowed app (console=False): its output goes to the log file
+          $log = Join-Path $env:LOCALAPPDATA "ChessVLM\chessvlm.log"
+          $logText = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
+          Write-Host "log: $logText"
+          if (($out + $logText) -notmatch "chess-vlm $env:APP_VERSION") { throw "exe --version mismatch (stdout: $out / log: $logText)" }
 
       - name: Pack ChessVLM-win64.zip + sha256
         shell: pwsh

@@ -80,11 +80,11 @@ class PyAutoGuiMouse(MouseBase):
 
 
 def left_button_down() -> bool:
-    """Зажата ли левая кнопка мыши прямо сейчас.
+    """Is the left mouse button held right now.
 
-    Нужна live-режиму: пока кнопка зажата, фигуру ещё тянут (перетаскивание), и кадр с
-    фигурой на новой клетке — это ещё НЕ сделанный ход. Windows: GetAsyncKeyState;
-    в остальных системах (и в тестах) считаем, что кнопка не нажата.
+    Needed by live mode: while the button is held the piece is still being dragged and a
+    frame with the piece on the new square is NOT a finished move yet. Windows: GetAsyncKeyState;
+    on other systems (and in tests) we assume the button is not pressed.
     """
     if sys.platform != "win32":
         return False

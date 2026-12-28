@@ -7,7 +7,7 @@ Build (on Windows, from the project folder):
     pyinstaller --noconfirm chessvlm.spec        (or just double-click build_exe.bat)
 
 Result:  dist/ChessVLM/
-    chessvlm-live.exe     live mode: screen -> CNN -> Stockfish -> arrows   (console app)
+    chessvlm-live.exe     live mode: screen -> CNN -> Stockfish -> arrows   (windowed, no console)
     _internal/            python runtime, boardvlm code, CNN weights, Stockfish, ...
 
 The weights (boardvlm/data/*.npz) are bundled under `boardvlm/data` (cnn_vision.py / synth.py
@@ -77,7 +77,7 @@ exe_live = EXE(  # noqa: F821
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
-    console=True,
+    console=False,          # windowed: no console window, the log goes to %LOCALAPPDATA%\ChessVLM\chessvlm.log
 )
 
 coll = COLLECT(  # noqa: F821

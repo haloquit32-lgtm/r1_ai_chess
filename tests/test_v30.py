@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Tests for v3.0.
 
-* доска любого цвета и любого размера на экране (не только «коричневая на весь экран»):
-  бирюзовая, сиреневая, серая, тёмная, жёлтая; 520, 300 и 180 px; на светлом и тёмном фоне
-* фигуры разных наборов (lichess 2D-наборы + псевдо-3D): стартовая позиция и случайные позиции
-* сквозная проверка: цветная доска 300 px в углу экрана -> find_board -> CNN -> все 64 клетки
-* двуязычная «мысль» (ru/en) и описание объектов на экране (доска, тема, подсветка, панели)
+* a board of any colour and any size on the screen (not only "a brown board over the whole screen"):
+  teal, purple, grey, dark, yellow; 520, 300 and 180 px; on a light and a dark background
+* pieces of different sets (lichess 2D sets + pseudo-3D): the starting position and random positions
+* end to end: a 300 px coloured board in the corner of the screen -> find_board -> CNN -> all 64 squares
+* the thought stream (English only) and the description of the objects on the screen (board, theme, highlight, panels)
 """
 from __future__ import annotations
 
@@ -37,16 +37,16 @@ def _screen(board_img: np.ndarray, side: int, x: int, y: int, bg: int,
 
 
 def test_board_any_colour_any_size():
-    print("\n[v30] доска любого цвета и размера: 8 тем x 3 размера")
+    print("\n[v30] a board of any colour and size: 8 themes x 3 sizes")
     themes = [  # (light BGR, dark BGR, page background)
-        ((240, 220, 200), (110, 150, 200), 245),   # голубая
-        ((220, 205, 240), (150, 110, 180), 245),   # сиреневая
-        ((238, 238, 238), (118, 118, 118), 30),    # серая на тёмной странице
-        ((200, 200, 200), (80, 80, 80), 200),      # тёмно-серая
-        ((230, 240, 225), (110, 160, 110), 60),    # зелёная на тёмной странице
-        ((250, 240, 210), (235, 200, 140), 60),    # жёлтая, низкий контраст
-        ((212, 232, 246), (96, 82, 58), 245),      # «старая бумага»
-        ((255, 255, 255), (0, 0, 0), 128),         # чёрно-белая
+        ((240, 220, 200), (110, 150, 200), 245),   # light blue
+        ((220, 205, 240), (150, 110, 180), 245),   # purple
+        ((238, 238, 238), (118, 118, 118), 30),    # grey on a dark page
+        ((200, 200, 200), (80, 80, 80), 200),      # dark grey
+        ((230, 240, 225), (110, 160, 110), 60),    # green on a dark page
+        ((250, 240, 210), (235, 200, 140), 60),    # yellow, low contrast
+        ((212, 232, 246), (96, 82, 58), 245),      # "old paper"
+        ((255, 255, 255), (0, 0, 0), 128),         # black and white
     ]
     r = synth.Renderer()
     rng = np.random.default_rng(2026)
@@ -65,12 +65,12 @@ def test_board_any_colour_any_size():
             n += 1
             if det["score"] < 0.9 or err > 3.0:
                 bad.append((ti, side, round(det["score"], 2), round(err, 1), det["method"]))
-    assert not bad, f"не найдены/смещены: {bad}"
-    print(f"   {n} экранов: все доски найдены, ошибка углов <= 3 px, score >= 0.90")
+    assert not bad, f"missing/misplaced: {bad}"
+    print(f"   {n} screens: every board found, corner error <= 3 px, score >= 0.90")
 
 
 def test_real_screens():
-    print("\n[v30] настоящие скриншоты: rochess / chess.com / demo")
+    print("\n[v30] real screenshots: rochess / chess.com / demo")
     for name in ("rochess_e4.jpg", "chesscom_start.jpg", "demo_e4.png"):
         img = cv_board.imread(os.path.join(DATA, name))
         det = cv_board.find_board(img)
@@ -78,11 +78,11 @@ def test_real_screens():
         q = cv_board.order_points(det["quad"])
         side = float(np.linalg.norm(q[1] - q[0]))
         assert 900 < side < 1100, (name, side)
-        print(f"   {name}: score {det['score']:.2f}, сторона {side:.0f} px")
+        print(f"   {name}: score {det['score']:.2f}, side {side:.0f} px")
 
 
 def test_pieces_other_styles():
-    print("\n[v30] фигуры других наборов: стартовая позиция и случайная позиция")
+    print("\n[v30] pieces of other sets: the starting position and a random position")
     r = synth.Renderer()
     v = CnnVision(flip_detect=False)
     rng = np.random.default_rng(31)
@@ -99,11 +99,11 @@ def test_pieces_other_styles():
             worst = min(worst, acc)
             assert acc >= 0.90, (name, acc)
         print(f"   {name}: ok")
-    print(f"   худшая точность по клеткам: {worst:.3f}")
+    print(f"   worst per-square accuracy: {worst:.3f}")
 
 
 def test_end_to_end_coloured_small_board():
-    print("\n[v30] сквозная проверка: цветная доска 300 px в углу экрана -> find_board -> CNN")
+    print("\n[v30] end to end: a 300 px coloured board in the corner of the screen -> find_board -> CNN")
     r = synth.Renderer()
     v = CnnVision(flip_detect=False)
     rng = np.random.default_rng(77)
@@ -123,64 +123,52 @@ def test_end_to_end_coloured_small_board():
         pred, _ = v.read_labels(det["warped"])
         acc = float((pred == lab).mean())
         assert acc >= 0.90, (name, acc)
-        print(f"   {name}: доска найдена (ошибка {err:.1f} px), фигуры {acc:.3f}")
+        print(f"   {name}: board found (error {err:.1f} px), pieces {acc:.3f}")
 
 
 def test_no_board_on_plain_screen():
-    print("\n[v30] пустой экран: доска не находится (никаких ложных срабатываний)")
+    print("\n[v30] empty screen: no board is found (no false positives)")
     for bg in (245, 30):
         img = np.full((1080, 1920, 3), bg, np.uint8)
         det = cv_board.find_board(img)
         assert det["score"] < 0.9, (bg, det["score"], det["method"])
-    print("   светло-серый и тёмный экран: score < 0.90")
+    print("   light grey and dark screen: score < 0.90")
 
 
-def test_scene_description_ru_en():
-    print("\n[v30] описание экрана словами (ru / en): доска, тема, подсветка, объекты вокруг")
+def test_scene_description():
+    print("\n[v30] screen description in words: board, theme, highlight, objects around")
     img = cv_board.imread(os.path.join(DATA, "rochess_e4.jpg"))
-    try:
-        think.set_lang("ru")
-        ru = scene.describe(img)
-        think.set_lang("en")
-        en = scene.describe(img)
-    finally:
-        think.set_lang("ru")
-    assert "Доска: квадрат" in ru and "Тема доски" in ru and "светлые клетки #" in ru, ru
+    think.set_lang("ru")             # the language flag is accepted and ignored: English only
+    en = scene.describe(img)
     assert "Board: a" in en and "Board theme" in en and "light squares #" in en, en
-    assert re.search(r"#[0-9A-Fa-f]{6}", ru) and re.search(r"#[0-9A-Fa-f]{6}", en)
-    assert ("панель" in ru or "полоса" in ru) and ("panel" in en or "strip" in en), (ru, en)
-    assert "в (" not in en and "экран" not in en, en
-    print("   ru:", ru.splitlines()[3][:70])
+    assert re.search(r"#[0-9A-Fa-f]{6}", en)
+    assert "panel" in en or "strip" in en, en
+    assert not re.search(r"[\u0400-\u04FF]", en), en
     print("   en:", en.splitlines()[3][:70])
 
 
-def test_think_bilingual():
-    print("\n[v30] «мысль» на двух языках")
+def test_think_english_only():
+    print("\n[v30] the thought stream is English only")
     b = chess.Board()
     b.push_san("e4"); b.push_san("e5"); b.push_san("Nf3")
     info = {"depth": 12, "score_kind": "cp", "score": 30, "pv": ["d2d4", "e5d4", "f3d4"]}
-    try:
-        think.set_lang("en")
-        assert "I see a position" in think.explain_position(b)
-        b1 = chess.Board(); b1.push_san("e4")
-        assert "Got the move" in think.explain_move(chess.Board(), b1)
-        assert "Thinking: depth" in think.explain_engine(b, info, my_turn=True)
-        assert "pawn" in think.piece_ru(chess.Piece.from_symbol("P"))
-        think.set_lang("ru")
-        assert "Вижу позицию" in think.explain_position(b)
-        assert "Понял ход" in think.explain_move(chess.Board(), b1)
-        assert "Думаю: глубина" in think.explain_engine(b, info, my_turn=True)
-        assert "пешка" in think.piece_ru(chess.Piece.from_symbol("P"))
-        assert think.set_lang("en-US") == "en" and think.set_lang("xx") == "en"
-    finally:
-        think.set_lang("ru")
-    print("   ru и en переключаются через --lang")
+    assert think.get_lang() == "en"
+    assert think.set_lang("ru") == "en" and think.set_lang("xx") == "en"
+    b1 = chess.Board(); b1.push_san("e4")
+    texts = [think.explain_position(b), think.explain_move(chess.Board(), b1),
+             think.explain_engine(b, info, my_turn=True)]
+    assert "I see a position" in texts[0] and "Got the move" in texts[1], texts
+    assert "Thinking: depth" in texts[2]
+    assert "pawn" in think.piece_ru(chess.Piece.from_symbol("P"))
+    for txt in texts:
+        assert not re.search(r"[\u0400-\u04FF]", txt), txt
+    print("   English only")
 
 
 def main() -> int:
     for fn in (test_board_any_colour_any_size, test_real_screens, test_pieces_other_styles,
                test_end_to_end_coloured_small_board, test_no_board_on_plain_screen,
-               test_scene_description_ru_en, test_think_bilingual):
+               test_scene_description, test_think_english_only):
         fn()
     print("\nV3.0 TESTS PASSED")
     return 0

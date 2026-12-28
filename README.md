@@ -1,652 +1,176 @@
-# chess-vlm — скриншот шахматной доски → FEN → Stockfish
+# chess-vlm — chess board screenshot → FEN → Stockfish
 
-## v3.6 — автообновление через GitHub Releases
+Live assistant for chess on screen: it reads the board with a local CNN (no server),
+asks Stockfish and draws the best move as an arrow over the board.
 
-Приложение само проверяет релизы на GitHub, в фоне скачивает новую сборку
-(`ChessVLM-win64.zip`), сверяет SHA-256, распаковывает её рядом с собой и подменяет
-папку `ChessVLM` при выходе — следующий запуск уже новая версия. Ничего не меняется
-посреди партии.
+## v3.6.1 — rollback to the 3.6 Python build, auto-update fixed, English only, no console
+
+This release is the v3.6 code base (the C++ rewrite of v4.x is dropped) with three fixes:
+
+* **Auto-update works again.** The swap script now waits for the running app to exit
+  (it polls `tasklist` for the app's PID) before it touches the folders: Windows keeps
+  `chessvlm-live.exe` locked while the program is open, so the old "swap right after the
+  download" always failed. If `api.github.com` is rate-limited (HTTP 403) or unreachable,
+  the updater falls back to `version.txt` on the `main` branch and the deterministic
+  release asset URL, so no GitHub API quota is needed at all.
+* **English only.** Every string, log line, help text and document is English; the
+  `--lang` flag is accepted and ignored.
+* **No console window.** The Windows build is a windowed app (`console=False`). Its log
+  is written to `%LOCALAPPDATA%\ChessVLM\chessvlm.log`; `python live.py` from a terminal
+  still prints to the terminal as before.
+
+## Quick start (run from source)
 
 ```powershell
-chessvlm-live.exe --version       # chess-vlm 3.6
-chessvlm-live.exe --update-now    # проверить и скачать обновление сейчас, выйти
-chessvlm-live.exe --update-check off   # выключить фоновую проверку
-chessvlm-live.exe --update-restart     # после подмены запустить новую версию заново
-chessvlm-live.exe --repo vasya/chess-vlm   # какой репозиторий смотреть
-```
-
-- код: `boardvlm/updater.py` (проверка релиза, скачивание, sha256, распаковка,
-  генерация `apply_update.bat` с откатом), `boardvlm/version.py` — единственное место,
-  где живёт версия (`3.6`);
-- сборка и публикация релиза: `.github/workflows/release.yml` — на тег `vX.Y` GitHub
-  Actions собирает exe, пакует `ChessVLM-win64.zip` + `.sha256` и создаёт Release;
-- **пошаговая инструкция, что залить на GitHub, какие галочки включить и как выпускать
-  версию — в `AUTO_UPDATE.md`**;
-- в `chessvlm.spec` добавлены `human_policy.npz` (раньше exe с `--bot human` не
-  находил веса) и hiddenimports новых модулей;
-- тесты: `python tests/test_v36.py` (без сети — локальный HTTP-сервер).
-
-## v3.5 — стрелки как на референсе + бот-«человек»
-
-**Стрелки** (`boardvlm/arrow_style.py`): сужающийся хвост, градиент от полупрозрачного хвоста
-к яркому острию, мягкое свечение (bloom), скошенный наконечник; ход коня — Г-образная стрелка
-со скруглённым углом 90° (длинная нога первой: g1 → g3 → f3).
-
-**Два бота** (`--bot stockfish|human`):
-- `--bot stockfish` — как раньше, Stockfish;
-- `--bot human` — политика, обученная на 9 981 партии chess.com игроков 2300+ (без GM/IM):
-  top-1 26.2 %, top-2 40.0 % на отложенных партиях; показывает 2 хода-кандидата;
-- `--human-guard on` (по умолчанию) — неглубокий Stockfish отбрасывает зевки политики
-  (потеря > 80 сп от лучшего кандидата), порядок «человеческих» ходов сохраняется.
-
-```bash
-python live.py --bot human                  # 2 неплохих хода, выбираешь сам
-python live.py --bot human --human-guard off
-python live.py --bot stockfish
-```
-
-«Глаза» — своя маленькая CNN (64 клетки → 13 классов, ~8 мс на доску, без сервера) + «мозг» от Stockfish.
-Скриншот партии → распознанная позиция → лучший ход, оценка и варианты.
-Старый вариант «глаз» на Qwen-VL (Ollama) остался как `--backend ollama`.
-
-```
-screenshot.png
-   │
-   ├─ 1. геометрия (OpenCV, без нейросетей)     boardvlm/cv_board.py
-   │     контур доски → перспективное выпрямление в 800×800
-   │     проверка «шахматности» (чередование 8×8) → score 0..1
-   │
-   ├─ 2. чтение фигур                           boardvlm/cnn_vision.py
-   │     CNN по умолчанию: 64 кропа 24×24 → 13 классов (пусто + 6 своих + 6 чужих)
-   │     веса boardvlm/data/cnn.npz (~220 КБ), чистый numpy, ~8 мс на доску
-   │     (альтернатива: Qwen-VL через boardvlm/vision.py, --backend ollama)
-   │
-   ├─ 3. валидация (python-chess)                boardvlm/fen_utils.py
-   │     один король на сторону, ≤8 пешек, пешки не на 1/8 линии,
-   │     сторона, которая только что ходила, не под шахом
-   │     невалидно → модель получает текст ошибки и перечитывает доску
-   │     (до 2 попыток), затем детерминированный repair
-   │
-   ├─ 4. Stockfish (UCI)                         boardvlm/engine.py
-   │     MultiPV, оценка из перспективы белых, PV в SAN
-   │
-   └─ 5. вывод                                   boardvlm/render.py
-         JSON + PNG распознанной доски + стрелки лучших ходов
-```
-
-## Локальная нейросеть (CNN) — как устроена и как переобучить на свою тему
-
-- 64 клетки вырезаются из выровненной доски (800×800 → 8×8 по 100 px) и уменьшаются до 24×24.
-- Сеть: conv 3×3 (12 каналов) → maxpool → conv 3×3 (24) → maxpool → FC 64 → 13 классов
-  (пусто, P N B R Q K, p n b r q k). ~59 тыс. параметров, веса `boardvlm/data/cnn.npz`.
-- Обучение — только на синтетике: спрайты 12 фигур вырезаны из твоего же скриншота
-  начальной позиции (`boardvlm/data/sprites.npz`), плюс 63 набора фигур lichess в
-  `boardvlm/data/styles.npz` (их собирает `tools/fetch_styles.py`), а `boardvlm/synth.py` собирает из них
-  случайные позиции и добавляет то, что бывает на экране: подсветку последнего хода и
-  выбранной клетки, точки легальных ходов, полупрозрачные стрелки, координаты, курсор,
-  сдвиг сетки на 1–4 px, масштаб доски 300–800 px, JPEG-шум, яркость/контраст/гамму.
-- Точность (сеть 3.0): 99.6 % клеток в среднем по 63 наборам фигур (худший набор 95.3 %),
-  98.1 % на 24 случайных партиях с полной аугментацией (чужие фигуры, стрелки, JPEG),
-  0 ошибок на чистых досках (24 партии), и точное чтение твоего скриншота при масштабе доски от 0.5× до 1.0× и поверх
-  подсветки/стрелок/точек. Скорость: ~8 мс на доску (CPU, 1 поток).
-- Перевёрнутая доска (игра за чёрных, кнопка «перевернуть» на сайте): сеть читает доску как
-  есть, а `CnnVision` сам понимает, что она развёрнута на 180° (белые армии сверху, чёрные снизу),
-  и разворачивает клетки обратно; направление запоминается, чтобы в эндшпиле не путаться, а ручной
-  «переворот» доски во время партии ловится по тому, что позиция становится ровно на 180° повёрнутой
-  версией предыдущей. Стрелки и локальный поиск хода при этом тоже разворачиваются (`flipped`).
-- Чей ход: сайты подсвечивают последние два хода (полупрозрачный цвет на двух клетках). `CnnVision`
-  находит эти клетки (`cv_board.highlight_squares`): одна пустая — куда пошла фигура, на другой
-  стоит только что сходившая фигура → ход у противоположного цвета. Так же из кадра убирается
-  «шум» подсветки при локальном поиске хода (иначе каждая смена подсветки выглядела как изменение доски).
-- Ограничение: сеть знает одну тему фигур (ту, чей скриншот был в `sprites.npz`).
-  Другая тема/сайт — пересобрать спрайты и переобучить (~5–8 мин на CPU):
-
-```bash
-# скриншот именно НАЧАЛЬНОЙ позиции, доска должна быть видна целиком
-python tools/make_sprites.py shot_start.png
-python tools/train_cnn.py --boards 420 --val-boards 40 --epochs 14
-python tests/test_cnn.py
-```
-
-## Быстрый старт
-
-### 1. Зависимости и Stockfish
-
-```bash
 pip install -r requirements.txt
+# Stockfish (Windows): setup_windows.ps1 puts it into bin\stockfish\
+# or download stockfish-windows-x86-64-avx2.exe by hand and drop it into bin\stockfish\
+python live.py                  # local CNN reader, transparent overlay, Stockfish arrows
 ```
 
-**Windows (PowerShell)** — одна команда, скачивает и распаковывает Stockfish, проверяет UCI и Ollama:
+Nothing else is needed: the CNN weights (`boardvlm/data/cnn.npz`) and the piece sprites
+are in the repository.
+
+### Optional: a VLM backend instead of the CNN
 
 ```powershell
-powershell -ExecutionPolicy Bypass -File .\setup_windows.ps1
-```
-
-Вручную (если скрипт не хочется). Важно: в PowerShell **нет** `&&`, `mkdir -p` и `curl -LO`
-(`curl` там — алиас `Invoke-WebRequest`), поэтому команды другие:
-
-```powershell
-New-Item -ItemType Directory -Force -Path bin | Out-Null
-Invoke-WebRequest -Uri https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-avx2.zip -OutFile bin\sf.zip
-Expand-Archive bin\sf.zip -DestinationPath bin -Force
-# получится bin\stockfish\stockfish-windows-x86-64-avx2.exe
-```
-
-**Linux / macOS:**
-
-```bash
-mkdir -p bin && cd bin
-curl -LO https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-ubuntu-x86-64-avx2.tar
-tar xf stockfish-ubuntu-x86-64-avx2.tar     # получится bin/stockfish/stockfish-ubuntu-x86-64-avx2
-cd ..
-```
-
-Бинарник под другую ОС/CPU берите со страницы релизов
-(для старых CPU — `sse41-popcnt`, для новых — `avx2`/`bmi2`/`avx512`).
-`cli.py` сам находит движок: `bin/stockfish/stockfish-windows-*.exe` (Windows),
-`bin/stockfish/stockfish-ubuntu-*` (Linux), `bin/stockfish/stockfish-macos-*` (macOS) или `stockfish` в PATH.
-Другой путь — `--engine C:\path\to\stockfish.exe`.
-
-### 2. Нейросеть-читалка (ничего ставить не нужно)
-
-Веса уже в архиве: `boardvlm/data/cnn.npz`. Ни Ollama, ни сервера, ни GPU.
-
-### 2a. Qwen-VL локально (опционально, только для `--backend ollama`)
-
-**Ollama (проще всего):**
-
-```bash
-ollama serve &                 # в PowerShell: просто  ollama serve  (в отдельном окне)
-ollama pull qwen3-vl:8b        # или qwen3-vl:4b / qwen3-vl:2b / qwen2.5vl:7b
-```
-
-**llama.cpp / vLLM / LM Studio / любой OpenAI-совместимый сервер:**
-
-```bash
-llama-server -m Qwen3-VL-8B-Instruct-Q4_K_M.gguf --mmproj mmproj-Qwen3-VL-8B-Instruct-f16.gguf --port 8080
-# или vllm serve Qwen/Qwen3-VL-8B-Instruct --port 8080
-```
-
-### 3. Запуск
-
-```bash
-# по умолчанию: локальная CNN, без сервера
-python cli.py screenshot.png --png out.png
-
-# локальный Qwen через Ollama (медленнее, ~секунды на кадр)
-python cli.py screenshot.png --backend ollama --model qwen3-vl:8b
-
-# OpenAI-совместимый сервер
-python cli.py screenshot.png --backend openai --base-url http://localhost:8080/v1 --model qwen3-vl-8b-instruct
-
-# проверить всё, кроме нейросети (мок-VLM, доска берётся из --mock-fen)
-python cli.py screenshot.png --backend mock \
-  --mock-fen "r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4" \
-  --out result --png result.png
-```
-
-Вывод:
-
-```
-[1/4] recognising position with OllamaVision (tiles=2) ...
-      FEN: r1bqk1nr/pppp1ppp/2n5/2b1p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w - - 0 1
-      method=vlm-tiled-2x2  confidence=0.93  board_score=1.00
-[3/4] analysing (movetime=2000ms, multipv=3) ...
-      best: c3 (c2c3)  eval(white)=+0.26  depth 21  nodes=1862626
-
-=== top lines (Stockfish, eval from White's side) ===
-  1. c3       +0.26  depth 21   pv: c3 Nf6 b4 Bb6 d3 a6 a4 h6
-  2. d3       +0.23  depth 21   pv: d3
-  3. Nc3      +0.19  depth 20   pv: Nc3 Nf6 d3 h6 Be3 Bb4 Qd2 d6
-```
-
-## Ключевые флаги
-
-| флаг | зачем |
-|---|---|
-| `--tiles 1\|2\|4` | 1 — вся доска одним запросом; 2 — 4 квадранта (по умолчанию, хороший баланс); 4 — 16 блоков 2×2 (точнее, но 17 запросов к VLM) |
-| `--bbox x0,y0,x1,y1` | ручная рамка доски, если авто-детект не нашёл (например, доска под перспективой, 3D, или обрезана) |
-| `--turn w\|b` | чей ход, если в скриншоте это не видно (VLM отвечает `null` → по умолчанию белые) |
-| `--castling KQkq` | права на рокировку — на скриншоте их не видно; по умолчанию `-` |
-| `--en-passant e3` | поле взятия на проходе, если известно |
-| `--movetime` / `--depth` | время на поиск (мс) или фиксированная глубина |
-| `--multipv N` | сколько лучших линий показать (по умолчанию 1 — одна стрелка лучшего хода) |
-| `--min-depth N` | в live-режиме стрелка появляется только после этой глубины Stockfish (по умолчанию 12: первая же стрелка — надёжный ход) |
-| `--play` | авто-ход: на вашем ходу мышь сама перетаскивает лучшую фигуру (нажимает, ведёт, отпускает) |
-| `--play-depth N` | авто-ход не раньше этой глубины (по умолчанию 12) |
-| `--play-delay MS` | пауза после появления лучшего хода перед перетаскиванием (по умолчанию 150 мс) |
-| `--play-dry-run` | с `--play`: только печатать ход и координаты, мышь не трогать |
-| `--out PREFIX` | `PREFIX.json` + `PREFIX_recognized.png` (что именно «увидела» модель — проверяется глазами) |
-| `--lang ru\|en` | язык «потока мыслей» в live-режиме: `ru` (по умолчанию, `[мысль]`) или `en` (`[thought]`) |
-| `--arrow-scale 0.70` | размер стрелок: `0.70` — 70 % от старого вида (по умолчанию, v3.3), `1.0` — как в 2.x |
-| `--eval-bar auto\|left\|right\|off` | тонкая вертикальная шкала оценки слева от доски (как в RoChess, ~6 px на доске 800 px): `auto`/`left`/`right` — всегда слева, `off` — выключить |
-| `--hide-arrows` | стартовать со скрытыми стрелками-подсказками |
-| `--bind-play F8` | глобальная горячая клавиша (Windows, по умолчанию `F8`): нажали — мышка один раз перетаскивает лучший ход, нажали ещё раз — следующий; `off` — выключить; можно `ctrl+shift+p` и т.п. Регистрирует сам live-процесс (лаунчера больше нет) |
-| `--png FILE` | аннотированная доска со стрелками |
-| `--debug-tiles DIR` | сохранить выпрямленную доску и все тайлы — видно, что уходит в VLM |
-
-## Насколько это точно
-
-Точность зависит от модели и от того, сколько квадратов попадает в один запрос.
-Один запрос на 64 квадрата — самая слабая точка VLMs; поэтому по умолчанию
-доска режется на 4 квадранта (16 квадратов на запрос) и ответы склеиваются.
-
-Измерить на своём железе и своей модели:
-
-```bash
-python tools/eval_accuracy.py --backend ollama --model qwen3-vl:8b --n 20 --tiles 2
-python tools/eval_accuracy.py --backend ollama --model qwen3-vl:8b --n 20 --tiles 1
-python tools/eval_accuracy.py --backend ollama --model qwen3-vl:8b --n 20 --tiles 4
-```
-
-Скрипт генерирует случайные легальные позиции, рендерит их как скриншоты,
-прогоняет распознавание и печатает:
-
-* `exact_match` — доля позиций, распознанных пиксель-в-пиксель;
-* `mean_square_accuracy` — средняя доля правильных из 64 клеток;
-* `turn_accuracy` — угадан ли ход.
-
-Так же сравниваются `qwen3-vl:2b` / `4b` / `8b` / `32b` и `qwen2.5vl:7b`.
-
-## Требования к железу (грубо, для локального запуска)
-
-| модель | 4-bit GGUF | bf16 |
-|---|---|---|
-| Qwen3-VL 2B | ~3–4 ГБ VRAM | ~5 ГБ |
-| Qwen3-VL 4B | ~4–6 ГБ | ~9 ГБ |
-| Qwen3-VL 8B | ~6–8 ГБ | ~16–17 ГБ |
-| Qwen3-VL 32B | ~20–24 ГБ | ~65 ГБ |
-| Qwen3-VL 30B-A3B (MoE) | ~18–20 ГБ | ~60 ГБ |
-| Qwen2.5-VL 3B / 7B | ~3 / ~6 ГБ | ~7 / ~16 ГБ |
-
-Без GPU тоже работает: `qwen3-vl:4b`/`2b` через Ollama на CPU — медленно (секунды-десятки секунд на запрос),
-но для одной доски это приемлемо. Stockfish на 2 ядрах считает ~20 глубина за 1–2 с.
-
-## Что НЕ определяется по скриншоту (важно для честной оценки)
-
-* **Права на рокировку** — не видны; по умолчанию `-`. В дебюте это слегка меняет оценку
-  (движок может не предложить рокировку как «рокировку», но ход короля/ладьи всё равно увидит).
-  Передайте `--castling KQkq`, если партия начата с начальной позиции и ни король, ни ладьи не двигались.
-* **Взятие на проходе** — по умолчанию `-`; передайте `--en-passant e3`.
-* В live-режиме очередь хода после первого кадра определяется автоматически по разнице позиций (`BoardTracker`), а права на рокировку и взятие на проходе обновляются вместе с ходами.
-* **Счётчик полуходов / номер хода** — не важны для оценки.
-* **Перевёрнутая доска** (чёрные снизу): авто-детект ориентируется на координаты/стандартную раскладку;
-  если доска перевёрнута, передайте `--bbox` и проверьте `--out` картинку. Поле `turn` VLM читает по часам/подсветке.
-* **3D-доски, доски под углом, с сильными бликами, стрелками и подсветкой последнего хода** —
-  геометрия может не найтись (score < 0.90 → предупреждение в выводе). Тогда `--bbox` вручную,
-  а лучше — скриншот 2D-доски.
-* **Варианты** (Chess960, Crazyhouse, Atomic и т.п.) — не поддерживаются: только классические шахматы.
-
-## Live-режим: смотреть экран и рисовать стрелки
-
-Не «скриншот → ответ», а постоянный цикл: приложение смотрит на экран, замечает, что доска
-изменилась (кто-то сходил), распознаёт новую позицию и рисует поверх доски стрелки лучших ходов.
-Stockfish при этом не «думает один раз», а считает бесконечно (`go infinite`) — оценка и глубина
-обновляются на лету, пока позиция не сменилась.
-
-```powershell
-# Windows: прозрачный оверлей поверх экрана, доска находится сама (CNN, без сервера)
-python live.py
-
-# старый вариант с Qwen-VL
+# local Qwen-VL through Ollama (slower, seconds per frame)
+ollama pull qwen3-vl:8b
 python live.py --backend ollama --model qwen3-vl:8b
 
-# следить только за частью экрана (меньше нагрузка) и одним запросом к VLM на ход (быстрее)
-python live.py --backend ollama --model qwen3-vl:8b --region 0,0,1280,800 --tiles 1
+# OpenAI-compatible server (vLLM, LM Studio, ...)
+python live.py --backend openai --base-url http://localhost:8080/v1 --model Qwen/Qwen3-VL-8B-Instruct
 
-# если авто-детект не находит доску — задать её прямоугольник в координатах экрана
-python live.py --backend ollama --model qwen3-vl:8b --bbox 400,100,1040,740
-
-# обычное окно OpenCV вместо прозрачного оверлея (любая ОС)
-python live.py --backend ollama --model qwen3-vl:8b --overlay cv2
-
-# без экрана: одна картинка, результат в PNG (удобно для отладки)
-python live.py --backend mock --mock-fen "<FEN>" --image shot.png --once --png out.png
+# offline smoke test: no network, no model; the board is taken from --mock-fen
+python live.py --backend mock --mock-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR w KQkq - 0 1" --once --png out.png
 ```
 
-Что видно на экране: **зелёная** стрелка — лучший ход, **оранжевая** — второй, **серая** — третий;
-подпись у верхнего левого угла доски: `Nf3  +0.25  d18` (ход, оценка от белых, глубина).
-`Esc` закрывает оверлей, `Ctrl+C` в консоли останавливает цикл.
+## Key flags
 
-### Как это устроено
-
-| шаг | что происходит | где |
-|---|---|---|
-| захват | экран (или его часть) снимается каждые `--poll` мс (по умолчанию 300) | `live.MssGrabber` / `PilGrabber` |
-| изменение | выпрямленная доска сравнивается с прошлой по 64 клеткам: ход меняет ≥1–2 клетки, шум/JPEG — 0; пока не изменилось — VLM не вызывается | `live.board_changed` |
-| распознавание | Qwen-VL читает новую позицию (`--tiles 1` = 1 запрос, `2` = 5 запросов, точнее, но медленнее) | `pipeline.recognize` |
-| чей ход | первый кадр / сброс: по подсветке последнего хода (две подсвеченные клетки: пустая — «откуда», с фигурой — «куда»; фигура подсказывает цвет → ход у соперника); если подсветки нет — белые. Дальше трекер сам ведёт очередь из разницы позиций (был ход → очередь переходит) и исправляет сторону хода на следующем же ходу, если первый кадр угадал неверно. Рокировка и взятие на проходе — тоже здесь | `live.BoardTracker` |
-| движок | Stockfish `go infinite` в фоновом потоке; каждая новая глубина приходит в UI | `live.AnalysisWorker` |
-| стрелки | UCI-ход → центр клетки на выровненной доске → гомография → координаты экрана; если доска перевёрнута (игра за чёрных) — клетки разворачиваются на 180° обратно | `live.arrow_points_screen` |
-
-При смене позиции старый поиск немедленно останавливается (`stop`), его результаты отбрасываются
-по номеру поколения — стрелки всегда относятся к той доске, что сейчас на экране.
-
-### Честно про задержку
-
-* VLM-распознавание — самое медленное звено: `qwen3-vl:8b` на GPU ≈ 1–4 с на запрос (с `--tiles 1`),
-  на CPU — десятки секунд; `qwen3-vl:2b/4b` заметно быстрее. Пока идёт распознавание, старые стрелки
-  остаются на экране, а подпись показывает «распознаю позицию…».
-* Что уже встроено, чтобы было быстрее:
-  * `--keep-alive 30m` — Ollama не выгружает модель после 5 минут простоя (перезагрузка весов — это и
-    есть та пауза в 10–40 с перед «следующим» ходом), плюс модель прогревается при запуске («прогреваю модель…»);
-  * **локальный детект хода** — если позиция уже известна, ход определяется по разнице клеток доски
-    (две клетки поменялись → ищем единственный легальный ход → отдаём Stockfish) без VLM: стрелки
-    обновляются за ~0.2–0.5 с. VLM нужен только на первом кадре и когда разница неоднозначна
-    (рокировка, превращение, отмена хода, анимация); `--no-local` отключает этот путь;
-  * `--img-size 512` — отправить в модель картинку поменьше (меньше vision-токенов → быстрее prefill).
-* Stockfish после этого обновляет оценку каждые ~0.1–0.5 с: видно, как глубина растёт (`d18 → d19 → …`),
-  а лучший ход иногда меняется.
-* Если `--movetime 2000` — движок думает 2 с и останавливается; `0` (по умолчанию) — думает, пока не сменится позиция.
-
-### Флаги live-режима
-
-| флаг | зачем |
+| flag | what it does |
 |---|---|
-| `--region x0,y0,x1,y1` | следить только за этой областью экрана (в пикселях) |
-| `--bbox x0,y0,x1,y1` | прямоугольник доски в координатах **экрана** (если авто-детект не справился) |
-| `--overlay auto\|tk\|cv2\|none` | `tk` — прозрачное окно поверх всего (Windows), `cv2` — обычное окно, `none` — только консоль |
-| `--tiles 1\|2\|4` | сколько запросов к VLM на ход: 1 — быстро, 2/4 — точнее |
-| `--keep-alive 30m` | сколько Ollama держит модель в памяти (убирает перезагрузку весов между ходами) |
-| `--img-size 512` | слать в VLM картинку этого размера (быстрее; по умолчанию 0 = как есть) |
-| `--no-local` | отключить быстрый локальный детект хода (всегда спрашивать VLM) |
-| `--movetime N` | сколько мс думать над позицией; `0` — бесконечно, пока не сменится доска |
-| `--poll N` | как часто снимать экран, мс (300 по умолчанию) |
-| `--change-threshold 0.01` | доля из 64 клеток, которая считается «ходом» (по умолчанию 1 клетка) |
-| `--turn w\|b` | чей ход на **первом** кадре (дальше трекер ведёт сам) |
-| `--castling KQkq` | права на рокировку на первом кадре — тогда движок будет их учитывать и обновлять |
-| `--multipv N` | сколько стрелок рисовать (1–3) |
-| `--image FILE` | следить за файлом-картинкой вместо экрана (перечитывается на каждом шаге) |
-| `--once` | один кадр и выход; с `--png` сохраняет размеченную картинку |
-| `--diagnose` | снять один кадр, напечатать score детектора и сохранить `diag_screen.png` / `diag_board.png` |
+| `--backend cnn\|ollama\|openai\|mock` | reader: local CNN (default, milliseconds per board) or a VLM server |
+| `--tiles 1\|2\|4` | VLM only: 1 = whole board per request, 2 = 4 quadrants (default), 4 = 16 tiles |
+| `--bbox x0,y0,x1,y1` | manual board box in screen coordinates (when auto-detect fails: 3D board, cut edge) |
+| `--region x0,y0,x1,y1` | watch only part of the screen |
+| `--turn w\|b`, `--castling KQkq`, `--en-passant e3` | position details that are not visible on a screenshot |
+| `--movetime MS`, `--depth N` | Stockfish search time / fixed depth |
+| `--multipv N` | how many best lines to show (default 1 — one arrow) |
+| `--min-depth N` | live mode: draw the arrow only after this Stockfish depth (default 12) |
+| `--play` | auto-play: on your turn the mouse drags the best move itself |
+| `--play-depth N`, `--play-delay MS`, `--play-dry-run` | auto-play depth, pause before dragging, print-only mode |
+| `--arrow-scale F` | arrow size relative to the old look (default 0.70) |
+| `--eval-bar auto\|left\|right\|off` | thin vertical evaluation bar next to the board |
+| `--bind-play F8` | global hotkey: one press drags the best move once (Windows) |
+| `--hide-arrows` | start with the arrows hidden |
+| `--bot human` | pick the move with the human-policy network (two arrows, `--human-guard off` to disable the blunder guard) |
+| `--no-opponent-arrows` | show nothing while it is the opponent's move |
+| `--overlay auto\|tk\|cv2\|none` | transparent always-on-top window (Windows), a normal OpenCV window, or no overlay |
+| `--no-think` | do not print the thought stream to the log |
+| `--diagnose` | grab one frame, report what the detector sees, save `diag_screen.png` / `diag_board.png` |
+| `--once --png out.png` | analyse one frame and save the annotated picture |
+| `--version` | print the version and exit |
+| `--repo owner/name` | GitHub repository for auto-update (default: `haloquit32-lgtm/r1_ai_chess`) |
+| `--update-check on\|off` | background update check in live mode (default on) |
+| `--update-now` | check, download and stage an update right now, then exit |
+| `--update-restart` | after the swap on exit, start the new version again |
+| `--lang en\|ru` | deprecated, ignored: the app is English only |
 
-### Самое важное: окно не должно перекрывать доску
-
-Программа **читает экран** — то есть видит ровно то, что видно вам. Если окно VS Code / терминала
-лежит поверх доски, она видит редактор, а не доску: стрелок не будет, а в консоли появится
-`доска не найдена (score 0.50)`. Варианты:
-
-* подвинуть/свернуть окно VS Code после запуска (скрипт продолжает работать, оверлей остаётся поверх всего);
-* запускать `live.py` в отдельном маленьком окне PowerShell, поставленном на свободное место (например, поверх панели Analysis слева), а не над доской;
-* второй монитор: терминал на одном, доска на другом (`--region` с координатами монитора доски).
-
-Проверить, что именно видит программа:
+## Live mode: watch the screen and draw arrows
 
 ```powershell
-python live.py --diagnose
+python live.py
 ```
 
-Он снимает один кадр, печатает `score` (1.0 = доска найдена, < 0.90 = не найдена / перекрыта),
-сохраняет `diag_screen.png` (кадр, как его видит программа) и `diag_board.png` (выпрямленную доску)
-и выходит. Если доска перекрыта — сначала уберите окно, потом запускайте live.
+* The board is found automatically (Canny contours + a checkerboard score, then the corners
+  are refined on the grid contrast). Score below 0.90 means "no board on screen" and nothing
+  is sent to the engine.
+* The position is re-read whenever the window moves or is resized; a broken reading is
+  rejected and the last valid position stays.
+* Side to move and the last move come from the site's two tinted squares, with the CNN's
+  own highlight head as a fallback; every next position is matched as one legal move.
+* While the left mouse button is held (a piece is being dragged) the position is not
+  accepted: the frame is not a finished move yet.
+* The arrow is drawn from square centre to square centre (a knight arrow is L-shaped),
+  green for your move, blue for the opponent's move. The thin evaluation bar sits left of
+  the board.
+* `--play` drags the best move for you; `--bind-play F8` does one move per key press.
+* `--bot human` shows two candidate moves from the human-policy network (`boardvlm/data/human_policy.npz`).
 
-### Windows и оверлей
+## How accurate it is
 
-* Прозрачный оверлей — окно Tk без рамки, всегда поверх, с цветовым ключом `-transparentcolor`:
-  сквозь него видно игру, клики проходят в игру. Нужен обычный Python с tkinter (входит в установщик с python.org).
-* Скрипт вызывает `SetProcessDpiAwareness(2)`, чтобы координаты `mss` и Tk совпадали при масштабе 125/150%.
-* Если окно игры в полноэкранном эксклюзивном режиме — оверлей может быть не виден: переключите игру в
-  «окно без рамки» (borderless).
-* Если стрелки не там, где доска: сначала `--overlay cv2` и `--once --png out.png` — на картинке видно,
-  что распозналось и куда легли стрелки; затем `--bbox`.
-* Два монитора: захват идёт с основного; для второго задайте `--region` с его координатами (могут быть
-  отрицательными, например `--region -1920,0,0,1080`).
+* Board detection: 24 synthetic screens (8 colour themes x 3 sizes), corner error <= 3 px,
+  score >= 0.90; the real screenshots in `tests/data` are detected as well.
+* Piece reading (CNN on the warped 800x800 board): ~99% of squares on the synthetic
+  renderings of 63 piece sets, 90%+ on real screenshots.
+* It is a hint tool, not a cheating engine for rated games: use it where engine assistance
+  is allowed.
 
-## Windows: частые грабли
+## What a screenshot cannot tell you
 
-| симптом | причина / что сделать |
-|---|---|
-| `Лексема "&&" не является допустимым разделителем` | это Windows PowerShell 5.1 — `&&` не поддерживается. Выполняйте команды по одной или запустите `setup_windows.ps1` |
-| `Не удается найти параметр "LO"` у `curl -LO` | в PowerShell `curl` = `Invoke-WebRequest`, флагов `-LO` у него нет. Используйте `Invoke-WebRequest -Uri ... -OutFile ...` |
-| `FileNotFoundError: screenshot.png` | файла нет в текущей папке. Положите скриншот рядом с `cli.py` или укажите полный путь в кавычках: `python cli.py "C:\Users\you\Desktop\shot.png" ...` |
-| `[error] Stockfish binary not found` | не скачан бинарник под Windows. Запустите `setup_windows.ps1`, передайте `--engine C:\...\stockfish.exe` или задайте переменную окружения `STOCKFISH` с полным путём к exe |
-| `cannot reach the vision backend at http://localhost:11434` | не запущен Ollama: в отдельном окне `ollama serve`, затем `ollama pull qwen3-vl:8b` |
-| окно PowerShell с `ollama serve` закрыли — и всё отвалилось | это и есть сервер. Держите его открытым, а команды `cli.py` запускайте во втором окне |
-| `python live.py` — окно есть, стрелок не видно | полноэкранный эксклюзивный режим игры скрывает оверлей — включите «окно без рамки»; или проверьте `--overlay cv2` |
-| в консоли `доска не найдена (score 0.50)` | окно перекрывает доску: подвиньте/сверните его, затем `python live.py --diagnose` для проверки; либо `--bbox x0,y0,x1,y1` (координаты экрана) |
-| `[error] screen capture unavailable` | нет доступа к экрану (например, нет графической сессии); на Windows обычно не встречается, поставьте `pip install mss` |
-| стрелки нарисованы, но не на доске | авто-детект взял не тот прямоугольник: `--bbox x0,y0,x1,y1` в координатах экрана; проверить можно `--once --png out.png` |
+Castling rights, the en-passant square and the half-move clock are not visible on a board
+picture; they are tracked from the moves seen (`--castling`, `--en-passant` seed the first
+frame). If the opponent's move happened off-screen, press the rewind (the position is
+re-read from scratch) — see `--once` / `--diagnose` for a quick check.
 
-## Как это устроено внутри (коротко)
+## Auto-update
 
-* `boardvlm/live.py` + `live.py` — live-режим: захват экрана, детекция изменения доски, фоновый поток «VLM → Stockfish-стрим», гомография стрелок, оверлеи (Tk/OpenCV/консоль).
+See [AUTO_UPDATE.md](AUTO_UPDATE.md). In short:
 
-* `boardvlm/cv_board.py` — находит доску по контуру, выпрямляет перспективу, режет на тайлы.
-  Тема-независимо: проверяется чередование цветов 8×8 (`checkerboard_score`), а не конкретные цвета сайта.
-* `boardvlm/vision.py` — клиенты Ollama и OpenAI-совместимый, промпты, JSON-разбор ответа,
-  `MockVision` для тестов без нейросети.
-* `boardvlm/fen_utils.py` — извлечение FEN из произвольного текста, проверка легальности,
-  авто-переворот очереди хода, детерминированный repair.
-* `boardvlm/engine.py` — UCI-обёртка Stockfish: MultiPV, cp/mate, PV.
-* `boardvlm/render.py` — рендер доски (DejaVu Sans, шахматные глифы) и стрелки.
-* `tests/test_pipeline.py` — 20+ проверок без нейросети: геометрия, склейка тайлов,
-  типичные ошибки VLM, Stockfish, аннотация.
-
-```bash
-python tests/test_pipeline.py     # всё должно быть зелёным, ~30–60 с
+```powershell
+chessvlm-live.exe --version         # chess-vlm 3.6.1
+chessvlm-live.exe --update-now      # check, download, stage, exit
+chessvlm-live.exe --update-check off
 ```
 
-## Что нового в 3.3 (без разбора стрелок и лаунчера, стрелки 70 %, тонкая шкала, центр клетки, бинд на ход)
+In live mode the app checks GitHub Releases in the background, downloads
+`ChessVLM-win64.zip`, verifies SHA-256, unpacks it next to the installed folder and writes
+`apply_update.bat`. The script waits for the app to exit, then swaps `ChessVLM` →
+`ChessVLM.old`, `new` → `ChessVLM`, and restores the old folder if anything fails. Nothing
+is replaced while you are playing: the next start is the new version.
 
-* **Убран разбор хода по нарисованной стрелке.** Раньше, если нарисовать стрелку на доске, всплывало уведомление «Лучший ход / Неточность / Ошибка…».
-  Эта функция удалена целиком (`boardvlm/review.py`, `boardvlm/toast.py`, флаги `--no-review`, `--review-ms`, `--no-notify`, `--notify-sec`, `--no-anim`).
-  Сама стрелка на доске по-прежнему не считается ходом (её распознаёт `arrow_reader` и игнорирует), но ничего не оценивается и не всплывает.
-* **Убран лаунчер.** `launcher.py`, `boardvlm/launcher_core.py`, `start_launcher.bat` и флаг `--ctl` удалены (вернёмся к нему позже).
-  `chessvlm.spec` и `build_exe.bat` теперь собирают только `chessvlm-live.exe`.
-* **Размер стрелок по умолчанию — 70 %** (`ARROW_SCALE = 0.70`, `--arrow-scale 0.70`).
-* **Стрелка ведёт ровно в центр клетки.** Убрано «укорочение» острия на 6 % клетки и привязка к маске фигуры (якоря `anchors` больше не считаются):
-  и хвост, и остриё — точные центры клеток из гомографии (проверено на всех 64 клетках, в т.ч. на перевёрнутой доске).
-* **Шкала оценки очень тонкая, как в RoChess.** Ширина ~6 % клетки (≈6 px на доске 800 px, было ≈34 px), без широкой рамки и без текста;
-  белая и тёмная доли, тонкая обводка. Как и раньше — только слева.
-* **Не в партии — стрелки не рисуются.** Пока на доске начальная позиция и ход ещё не сделан (анализ/расстановка/пустая доска),
-  программа считает, что партии нет: стрелки скрыты, в подписи «не в партии — стрелки не рисую». Как только позиция отличается от начальной — стрелки снова показываются.
-  В `state()` появился ключ `in_game`.
-* **Бинд: нажал — перетащила лучший ход.** Глобальная горячая клавиша `--bind-play F8` (Windows, `RegisterHotKey` в самом live-процессе —
-  `boardvlm/hotkeys.py`). Одно нажатие = одно перетаскивание лучшего хода мышью; нажали ещё раз (после ответа соперника/новой позиции) — следующий ход,
-  и так сколько угодно. Нажатие в ход соперника ждёт вашего хода. Перетаскивание — тот же `drag_move`, что и в `--play` (для `--play` поведение не изменилось).
-* **Тесты:** новый `tests/test_v33.py` (удалённые модули/флаги, 0.70, центр клетки, тонкая шкала, «не в партии», разбор бинда, одно перетаскивание на нажатие);
-  старые наборы (`test_v28`…`test_v32`, `test_cnn`, `test_live`, `test_pipeline`) обновлены и зелёные.
+## Local CNN: how it works and how to retrain on your theme
 
-## Что нового в 3.2 (лаунчер с горячими клавишами, шкала оценки слева, стрелки любого цвета, рокировка / шах / мат)
+* `boardvlm/cnn_vision.py` — the network (13 classes: empty + 6 white + 6 black pieces),
+  reads the warped board square by square; `recover_kings` puts a king back when the
+  network does not recognise a custom piece.
+* `boardvlm/synth.py` — the renderer that produced the training data (piece sprites, board
+  palettes, highlights, augmentation).
+* `tools/fetch_styles.py`, `tools/make_sprites.py`, `tools/train_cnn.py` — build a dataset
+  for your own piece set / board theme and train a new `boardvlm/data/cnn.npz`.
+* Take the screenshot on the **starting position** with the whole board visible.
 
-* **Лаунчер `launcher.py`** (на Windows — `ChessVLM.exe`, собирается `build_exe.bat`; запуск — `start_launcher.bat`): тёмное окно с боковым меню.
-  * **Запуск** — кнопки «Запустить» / «Остановить», лог live-режима, строка активных горячих клавиш.
-  * **Настройки → Вид** — шкала оценки (выкл / слева), размер стрелок, уведомления (вкл/выкл, длительность, анимация), разбор стрелок (вкл/выкл, время оценки),
-    MultiPV, минимальная глубина, язык, «поток мыслей», стрелки соперника, дополнительные аргументы командной строки. Хранится в `~/.chess-vlm/settings.json`,
-    при запуске превращается в флаги `live.py` (пустые/неверные значения отбрасываются, числа зажимаются в разумные пределы).
-  * **Настройки → Бинды** — глобальные горячие клавиши (по умолчанию **F8** — стрелки-подсказки показать/скрыть, **F9** — пауза/продолжить анализ,
-    **F10** — шкала оценки вкл/выкл, **F11** — уведомления, **F12** — поток мыслей в консоли). Хранится в `~/.chess-vlm/binds.json`;
-    комбинация задаётся в окне лаунчера. Клавиши регистрирует сам лаунчер и снимает их при закрытии окна — они работают, только пока лаунчер запущен
-    (если глобальная регистрация недоступна, работает запасной вариант: клавиши в окне лаунчера).
-  * Горячая клавиша пишет команду в `~/.chess-vlm/ctl.txt`; `live.py --ctl <файл>` читает его с последней позиции и применяет (`LiveSession._poll_control`):
-    `arrows` → спрятать/показать стрелки, `model` → пауза/продолжить анализ (на паузе стрелки и движок выключены), `evalbar`, `notify`, `think`, `review`, `quit`.
-    Если лаунчер перезаписал файл — чтение начинается с начала, старые команды не повторяются.
-  * Вся логика без окна — в `boardvlm/launcher_core.py` (настройки, бинды, `ctl.txt`, `HotkeyManager`, `LiveRunner` — дочерний процесс live с чтением stdout/stderr и остановкой).
-    Она покрыта тестами без экрана.
+## Build the Windows exe
 
-* **Шкала оценки — только слева и не мигает.** `--eval-bar auto|left|right|off`: `auto` и `right` теперь означают «слева». Если доска прижата к левому краю кадра,
-  шкала прижимается к краю (раньше пропадала на кадр и возвращалась — выглядело как мигание). Пока движок считает следующий ход, шкала держит последнее
-  значение (`EVAL_BAR_STICKY_S = 8` с, новое значение заменяет его сразу), а на мате показывает победителя (1.0 — белые, 0.0 — чёрные), а не последний поиск.
+```powershell
+build_exe.bat          # or: pip install pyinstaller; pyinstaller --noconfirm chessvlm.spec
+```
 
-* **Детектор нарисованных стрелок: любой цвет, несколько сразу, пересечения, перевёрнутая доска.** Маска разницы теперь с гистерезисом: сид — пиксели, отличающиеся
-  больше чем на порог (30), к ним подтягиваются связанные пиксели слабее (от ~14) — антиалиасная кайма светлой стрелки на светлом и синей на тёмном больше не
-  «съедает» голову (раньше такие стрелки читались как «нет хода»). Проверка головы перенесена с самого острия (0.10 клетки — там 1–2 пикселя) на тело головы
-  (0.16–0.46), а «стрелка дошла до цели» проверяется на 0.09–0.30 клетки от центра цели. До `MAX_ARROWS = 8` стрелок за раз, пересекающиеся стрелки находятся
-  обе. Новое: найденные стрелки должны объяснять ≥ 60 % изменившихся пикселей — иначе это не стрелки, а смена позиции (раньше переход между партиями
-  читался как «стрелки h1–h3, h2–h4», и сессия держала старую позицию).
+Result: `dist\ChessVLM\chessvlm-live.exe` (windowed, no console) + `_internal\`.
+GitHub Actions does the same on a tag push and publishes `ChessVLM-win64.zip` + `.sha256`.
 
-* **Разбор стрелок — любая фигура, каждая стрелка один раз.** Стрелка с фигуры стороны, которая сейчас не ходит (ход соперника), оценивается с его стороны
-  (`note=«соперник»`, позиция до хода считается отдельно); «Такого хода нет» — только если ход действительно невозможен. Нарисованные разом несколько стрелок
-  оцениваются все (после паузы `ARROW_CONFIRM_S = 0.12` с, пока форма не «устоялась»); каждая новая стрелка оценивается один раз, в том числе добавленная
-  поверх уже нарисованных.
+## Tests
 
-* **Баг «повторяет уже сыгранный ход».** pv движка, нелегальный на текущей доске (остался от предыдущей позиции), больше не рисуется и не подписывается как
-  лучший ход — подпись показывает статус. Новая позиция сбрасывает глубину поиска (`_eng_depth = -1`), незавершённый набор MultiPV и стрелки; первый же ответ
-  движка по новой позиции показывается сразу. Пустой/мусорный pv отбрасывается без падений.
+```powershell
+python tests/test_v29.py       # thought stream, dragging, rewind, arrow geometry
+python tests/test_v30.py       # board of any colour/size, scene description, English only
+python tests/test_v32.py       # eval bar, arrow detector, castling, check/mate
+python tests/test_v33.py       # arrows, hotkey parsing
+python tests/test_v34.py       # human policy, guard, score conversion
+python tests/test_v35.py       # arrow look, knight arrow, arrow reader
+python tests/test_v36.py       # auto-update: version, release parsing, HTTP round-trip, staging, .bat
+```
 
-* **Рокировка.** Трекер понимает O-O и O-O-O (на скриншоте права рокировки не видны, поэтому кандидаты перебираются с выдачей права нужной ладье и проверкой
-  легальности); в консоли и в разборе хода — «0-0 (короткая рокировка)» / «0-0-0 (длинная рокировка)». Прыжок короля на две клетки без ладьи рокировкой не считается.
+`tests/test_v36.py` runs without the network (a local HTTP server) and checks the update
+flow end to end: download, SHA-256, unpack, `apply_update.bat`, cooldown, error paths.
 
-* **Шах, мат, пат.** `think.check_text` («Шах! Ходят белые — надо уйти из-под шаха»), `think.game_over_text` («Мат! Победили белые», «Пат — ничья», ничья по
-  материалу/75 ходов/пятикратному повторению). На мате/пате движок не запускается: статус — результат партии, стрелки и оценка сбрасываются; шах добавляется
-  в текст разбора хода. Проверка легальности позиции теперь идёт раньше `is_game_over()`: недособранная доска без короля раньше молча принималась за
-  «недостаточный материал».
+## Troubleshooting
 
-* **Надёжность движка.** Если Stockfish убили или он упал (закрылся его stdout), воркер это замечает (`iter_updates` дожидается процесса и бросает `EngineError`)
-  и сессия перезапускает движок на текущей позиции — раньше воркер мог тихо завершиться, и стрелки пропадали навсегда.
-
-* **CNN: честный отчёт и переобучение.** `tools/train_cnn.py`: `real_screenshots_report` исправлен (путь к `tests/data`), итоговый отчёт — по классам, худший
-  класс, частые ошибки, реальные скриншоты — пишется в `tests/out/cnn_report.json`. Переобучение на 1400 досках (кандидат `tests/out/cnn_v32_new.npz`):
-  val — фигуры 99.10 %, подсветка 91.57 % (recall 0.53); но на реальных скриншотах подсветка стала хуже (пропала на `rochess_e4_e5`, лишние клетки на
-  `demo_e5`), поэтому в комплекте оставлены веса `boardvlm/data/cnn.npz` (v3.1): 64/64 на всех пяти реальных скриншотах.
-
-* **Тесты:** `tests/test_v32.py` — лаунчер (настройки, бинды, `ctl.txt`, дочерний процесс), горячие клавиши → live, шкала оценки, детектор стрелок, разбор стрелок,
-  устаревшее pv, рокировка, шах/мат/пат, отчёт CNN. Старые наборы (`test_v28`…`test_v31`, `test_cnn`, `test_live`, `test_pipeline`) зелёные.
-
-## Что нового в 3.1 (стрелки чуть меньше, разбор своего хода по стрелке, шкала оценки, движок больше не «умирает»)
-
-* **Стрелки компактнее.** `--arrow-scale 0.85` — размер по умолчанию (хвост 10.5 → 8.9 px, наконечник 31 → 26 px на доске 800 px);
-  `--arrow-scale 1.0` вернёт прежний вид 2.x.
-* **Стрелка-вопрос: «хороший ход или зевок?».** Нарисуйте стрелку на доске правой кнопкой мыши (как подсказка на chess.com) —
-  программа прочитает ход, оценит его отдельным лёгким Stockfish'ем (`--review-ms 500`) и покажет уведомление над доской:
-  «Лучший ход!», «Отличный ход», «Хороший ход», «Неточность», «Ошибка», «Грубая ошибка», «Упущена победа» — с оценкой
-  «было → стало» и потерей в пешках. Если ход невозможен — «Такого хода нет» и причина («e2→e5 · эта фигура так не ходит»,
-  «нет фигуры», «ходят чёрные»). Стрелка не перезапускает распознавание позиции; подсветка последнего хода и точки за стрелку
-  не считаются.
-* **Уведомление (toast)** выезжает сверху (0.18 с), держится 3 с (`--notify-sec`), уезжает; новое ждёт 0.5 с и выезжает.
-  `--no-anim` — без анимации, `--no-notify` — только консоль, `--no-review` — не оценивать нарисованные стрелки.
-* **Шкала оценки** как на chess.com: вертикальная полоса слева от доски (если там свободно, иначе справа; поверх доски — никогда),
-  белая часть — перевес белых, подпись `+1.50` / `#3`. `--eval-bar auto|left|right|off`.
-* **Движок больше не «умирает».** Stockfish 17.1 падает (SIGSEGV) на нелегальной позиции (например, без короля) — раньше после этого
-  каждая следующая стрелка показывала «[Errno 22] Invalid argument» и всё замирало. Теперь нелегальная позиция в движок
-  не отправляется (в консоли: «позиция не распознана корректно (нет короля) — движок не запускаю, жду следующий ход»),
-  а упавший процесс перезапускается на той же позиции.
-* **Скорость:** распознавание нарисованной стрелки ~5–8 мс вместо ~25–40; проверка «доска ли это ещё» — через кадр;
-  Tk-оверлей не перерисовывает холст, если состояние не изменилось.
-
-## Что нового в 3.0 (доска любого цвета и размера, фигуры разных наборов, мысль на двух языках, объекты на экране)
-
-* **Доска ищется на любой цветовой теме и в любом размере.** Раньше детектор опирался на «большую
-  светлую область» — на сиреневой, голубой, тёмной доске в маленьком окне он терялся и падал на
-  заглушку «центрированный квадрат». Теперь:
-  * `checkerboard_score` измеряет цвет **рамки** клетки (медиана по периметру), а не среднюю яркость
-    клетки целиком: фигура в центре больше не путает «светлая/тёмная» — цвет доски может быть любым
-    (зелёный, синий, сиреневый, серый, деревянный, чёрно-белый, жёлтый);
-  * кандидаты в доски — контуры Canny **и** связные области «светлее фона» **и** «темнее фона»,
-    квадратность проверяется по сторонам (0.8…1.25), минимальная сторона — 6% меньшей стороны
-    экрана (доска ~70 px на 1080p), доска может стоять в любом углу;
-  * границы уточняются по 14 внутренним линиям сетки (контраст полосок по обе стороны линии,
-    шаг от 2% до 0.05% стороны) — углы садятся на сетку с точностью ~1 px, а фигуры не размазываются
-    по границам клеток.
-  * Проверено: 15 тем × 4 размера (800 / 520 / 320 / 180 px) на светлом и тёмном фоне — 60/60.
-* **Фигуры 63 наборов.** `tools/fetch_styles.py` собирает 2D-наборы фигур lichess (cburnett, merida,
-  staunty, california, alpha, fantasy, kosal, …) + псевдо-3D варианты (градиент + фаска, как у
-  «объёмных»/деревянных наборов) в `boardvlm/data/styles.npz`. `synth.Renderer` в 80% обучающих
-  досок рисует фигуры чужим набором (`render(..., style=i)` — конкретным), CNN дообучена на этих
-  данных — одна и та же сеть читает и твой скриншот, и chess.com/lichess с другими фигурами.
-* **Сеть «думает» на двух языках.** `--lang en` (или `think.set_lang("en")`) — весь поток мыслей
-  идёт по-английски с пометкой `[thought]` (по умолчанию — русский, `[мысль]`).
-* **Что ещё есть на экране — словами.** `python -m boardvlm.scene screenshot.png [--lang en]`
-  печатает: размер экрана и доски, где стоит доска и какую часть экрана занимает, цвет клеток
-  (hex + название), подсвеченные клетки/последний ход, фигуры по типам и материал, а также крупные
-  объекты вокруг доски (панели, полосы, прямоугольники — с координатами и долей экрана).
-* **Тесты:** `tests/test_v30.py` (цвета/размеры досок, реальные скриншоты, чужие наборы фигур,
-  сквозная проверка «цветная доска 300 px в углу → CNN», пустой экран, описание экрана ru/en).
-
-## Что нового в 2.9 (русский «поток мыслей», защита от перетаскивания, стрелки от центра фигуры, кастомный король)
-
-* **Нейросеть «думает вслух» — по-русски, в консоли.** Каждая строка начинается с `[мысль]`:
-  что видно на доске (сколько фигур, материал, последний ход по подсветке, чей ход), какой ход понят
-  (`Понял ход: e4 (пешка; e2 -> e4). Теперь ход чёрных.`), что говорит Stockfish
-  (`Думаю: глубина 14, оценка +0.35 (небольшой перевес белых). Лучший ход: Кf3 (конь g1->f3).`)
-  и главный вариант (`Вариант: Кf3 Кc6 Сb5 ...`). Выключается флагом `--no-think`; язык — `--lang ru|en`.
-  Модуль: `boardvlm/think.py`.
-* **Перетаскивание фигуры — ещё не ход.** Пока левая кнопка мыши зажата (Windows, `GetAsyncKeyState`),
-  live-режим не засчитывает кадр, даже если фигура уже стоит на новой клетке: позиция, стрелка и
-  сторона («мой ход / ход соперника») не меняются, пока фигуру не отпустят. В консоли:
-  `Вижу: кнопка мыши зажата — фигуру перетаскивают. Ход не засчитываю, пока её не отпустят.`
-* **Откат партии.** Позиция, изменившаяся не одним ходом, читается заново; старые стрелки
-  сбрасываются сразу же (не висят поверх отмотанной позиции), а в консоли появляется
-  `Позиция сменилась не одним ходом: ... Похоже, партию отмотали или переставили. Читаю доску заново`.
-  После отката к начальной позиции ход всегда белых.
-* **Стрелка выходит из центра ФИГУРЫ.** Якорь стрелки теперь — центр силуэта фигуры (маска фигуры
-  по цвету против клетки, `piece_center_warped`), а не геометрический центр клетки: у пешек и фигур
-  с широкой подставкой хвост стрелки чуть ниже (на реальных скриншотах ~5–7 px), как «прям от центра фигуры».
-  Если клетка пустая (например, поле «куда» у тихого хода) — берётся центр клетки.
-* **Кастомный король (и другие нестандартные фигуры).** Если сеть не нашла короля (чужой скин короля
-  прочитан как пустая клетка или другая фигура), он возвращается на место:
-  (1) там, где король стоял в прошлый раз и клетка не противоречит сети; (2) иначе — где вероятность
-  класса «король» наибольшая (свои фигуры и пустые клетки). Каждая догадка — строкой в консоли:
-  `Не вижу белого короля: клетка e1 (белый ферзь) — считаю, что король там (...).`
-  Позиция «нет короля» больше не признаётся невалидной.
-* **Сеть дообучена** на «чужих наборах фигур» (масштаб/поворот/сдвиг спрайта, обводка): точность
-  по клеткам 0.9993, а кастомный король с поворотом/обводкой узнаётся с 16/16 (было 0/16).
-  Подсветка последнего хода определяется по цвету у краёв клеток (надёжнее головы сети),
-  голова сети — запасной вариант.
-* **Тесты:** `tests/test_v29.py`.
-
-## Что нового в 2.8 (одна стрелка, авто-ход, CNN-сверка)
-
-* **Одна стрелка — только лучший ход.** По умолчанию рисуется один ход (`--multipv 1`), без «облака» из трёх стрелок;
-  при углублении поиска стрелка сразу перескакивает на новый лучший ход, если он сменился.
-* **`--min-depth` (по умолчанию 12).** Стрелка не появляется, пока Stockfish не дойдёт до этой глубины: первая же
-  показанная стрелка — уже надёжный ход. `--arrow-settle-ms` по умолчанию 0 (переключение мгновенное; 100–200 вернёт сглаживание от мигания).
-* **Стрелка перерисована**: закруглённый хвост, голова с «зазубринами», градиент от хвоста к острию, тёмная обводка и
-  мягкая тень; ~6 мс на отрисовку. Варианты для OpenCV-оверлея (`draw_sleek_arrow`) и Tk (`draw_sleek_arrow_tk`) выглядят одинаково.
-* **CNN-сверка без перезапуска распознавания.** Когда пиксели на доске изменились, локальная сеть сама читает позицию:
-  настоящий ход применяется к трекеру (одним легальным ходом или по подсветке), а если сменились только подсветка,
-  точки-подсказки или анимация — позиция та же, стрелки и движок не перезапускаются. Если вместе с пикселями сменились
-  и клетки подсветки, решение снова за CNN: «подсветка переехала, а фигуры остались на месте» больше не принимается за ход.
-  Раз в ~0.4 с CNN на всякий случай сверяет позицию, даже если пиксели «молчат».
-* **Авто-ход мышкой: `--play`.** На вашем ходу программа сама перетаскивает лучшую фигуру: наводит курсор, нажимает,
-  плавно ведёт и отпускает — один ход на позицию. `--play-depth` (12), `--play-delay` (150 мс), `--play-dry-run` (только
-  печатать ход и координаты). Кнопка мыши отпускается даже при ошибке посреди перетаскивания (`boardvlm/autoplay.py`).
-* **Веса CNN обновлены (v32).** Фигуры — 100% на валидации; голова подсветки обучена с весом для редкого класса
-  (recall по клеткам ~0.50 вместо 0 — раньше она «схлопывалась» в «подсветки нет»). Держит насыщенность 0.7–1.3,
-  яркость 0.75–1.2 и сдвиг тона ±40: 0 ошибок на 7680 клетках 120 случайных досок. На крайней насыщенности 1.5
-  всё ещё путает одного слона f8.
-* **Тесты:** `tests/test_v28.py` — одна стрелка, `--min-depth`, геометрия и пиксели стрелки, события мыши, авто-ход,
-  CNN-сверка (включая «только подсветка — не ход» на настоящем скриншоте).
-
-## Что нового в 2.7 (скорость)
-
-* Реакция после хода — ~200–230 мс вместо ~470: `--settle-ms` 250→80, `--arrow-settle-ms`
-  300→120, `--poll` 80→30. CNN читает доску ~14 мс, дело было в паузах ожидания.
-* Пропущенный кадр (два быстрых хода подряд) восстанавливается по подсветке последнего
-  хода (откуда→куда): `move e4 e5 (by highlight)`, права на рокировку сохраняются.
-* Локальный детектор хода сверяется с подсветкой: несовпадение = пропуск кадра →
-  полное чтение CNN + восстановление по подсветке.
-
-## Что нового в 2.6
-
-* **Подсветка последнего хода распознаётся нейросетью.** У CNN вторая голова «клетка
-  подсвечена» (фиолетовая тема RoChess, жёлтая chess.com); по двум подсвеченным клеткам
-  определяется, кто только что сходил, — значит, чей ход. После 1.e4 — чёрные,
-  после 1.e4 e5 — белые. Рокировки и взятия на проходе учтены.
-* **Вместо стрелок — обводки клеток**: откуда (тоньше) и куда (толще). Лучший ход —
-  зелёный, затем цвет плавно уходит в жёлтый/оранжевый/красный по просадке оценки
-  относительно лучшей линии. В ход соперника обводки синие, подпись «соперник: …».
-* Цвета меняются плавно (сглаживание за несколько кадров), наборы ходов — только
-  целиком для одной глубины и с выдержкой `--arrow-settle-ms`.
-* Краш-тесты: мусорные кадры, битые ходы, NaN, пустая доска — ничего не падает.
-
-## Что нового в 2.5 (по видео с багами)
-
-* **Стрелки не прыгают.** Набор вариантов публикуется только когда вся глубина поиска
-  готова (раньше pv1 новой глубины смешивался с pv2 старой), и новый набор должен
-  продержаться `--arrow-settle-ms` (300 мс), прежде чем сменить картинку.
-* **Перетаскивание фигуры не считается ходом.** Позиция анализируется только если она
-  простояла на экране `--settle-ms` (250 мс): промежуточные кадры драга игнорируются.
-* **Чей ход — видно.** Ход соперника рисуется синим и подписывается `соперник: …`,
-  свой — зелёным/оранжевым и `твой ход: …`. Сторона задаётся `--side w|b` (по умолчанию:
-  перевёрнутая доска = чёрные). `--no-opponent-arrows` — в ход соперника не рисовать.
-* **По умолчанию две стрелки** (`--multipv 2`).
-* **Сторона хода не сбрасывается в «белые»** после reset, если в кадре нет подсветки
-  последнего хода.
-
-## Идеи для развития
-
-* Кэш распознавания по хэшу картинки (повторные скриншоты одной партии — мгновенно).
-* Дообучение маленькой модели (Qwen3-VL-2B) на синтетике: рендер случайных позиций → FEN
-  (данные генерируются этим же `render.py` за минуты).
-* Веб-обёртка: загрузил скриншот → получил стрелку и оценку.
+* **"board not found (score < 0.90)"** — a window covers the board, or the board is cut off.
+  Run `python live.py --diagnose`, look at `diag_screen.png`, or pass `--bbox x0,y0,x1,y1`.
+* **No arrows** — the position must be a real game position (not the start) and the depth
+  must reach `--min-depth` (default 12). `--once` prints the FEN and the best move.
+* **No console window / where is the log** — `%LOCALAPPDATA%\ChessVLM\chessvlm.log`.
+* **Update did not apply** — close the app completely; the swap happens after the exit.
+  The staging folder is `.chessvlm-update` next to `ChessVLM`; a failed attempt leaves
+  `failed.txt` there.
