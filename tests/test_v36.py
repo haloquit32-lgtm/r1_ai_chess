@@ -10,7 +10,7 @@
       rejects a zip without the exe
     * the apply .bat: quotes paths, retries the move, restores the old folder on failure
     * auto_update: no_repo / not_frozen / up_to_date / scheduled / cooldown / error
-    * live.py: --version prints 3.6, --help lists the update flags
+    * live.py: --version prints the current version, --help lists the update flags
 """
 from __future__ import annotations
 
@@ -116,7 +116,7 @@ def test_versions():
         raise AssertionError("expected ValueError")
     except ValueError:
         pass
-    assert __version__ == "3.6"
+    assert updater.parse_version(__version__) >= (3, 6)
     print("   versions ok")
 
 
@@ -332,7 +332,7 @@ def test_live_cli():
     kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
     out = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--version"], **kw)
     assert out.returncode == 0, out.stderr
-    assert out.stdout.strip() == "chess-vlm 3.6", out.stdout
+    assert out.stdout.strip() == f"chess-vlm {__version__}", out.stdout
     h = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--help"], **kw)
     assert h.returncode == 0, h.stderr
     for flag in ("--update-now", "--update-check", "--update-restart", "--repo", "--version"):
