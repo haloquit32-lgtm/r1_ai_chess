@@ -325,12 +325,15 @@ def test_bat_text_quoting():
 def test_live_cli():
     env = dict(os.environ)
     env["CHESSVLM_UPDATE_REPO"] = ""
-    out = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--version"],
-                         capture_output=True, text=True, timeout=120, env=env)
+    # the --help text contains Russian; on Windows a pipe is not UTF-8 by default,
+    # so force UTF-8 for both the child process and our decoding
+    env["PYTHONIOENCODING"] = "utf-8"
+    env["PYTHONUTF8"] = "1"
+    kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
+    out = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--version"], **kw)
     assert out.returncode == 0, out.stderr
     assert out.stdout.strip() == "chess-vlm 3.6", out.stdout
-    h = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--help"],
-                       capture_output=True, text=True, timeout=120, env=env)
+    h = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--help"], **kw)
     assert h.returncode == 0, h.stderr
     for flag in ("--update-now", "--update-check", "--update-restart", "--repo", "--version"):
         assert flag in h.stdout, flag
