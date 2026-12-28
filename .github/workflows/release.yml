@@ -1,15 +1,15 @@
 name: release
 
-# Builds the C++ Windows exes (chessvlm.exe + NursultanClient.exe), runs the C++ tests and
-# publishes a GitHub Release.
-# Trigger: push a tag like v4.0, or run it by hand from the Actions tab.
+# Builds the Windows exe and publishes a GitHub Release.
+# Trigger: push a tag like v3.6  (git tag v3.6 && git push origin v3.6)
+# Or run it by hand from the Actions tab (workflow_dispatch).
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: write          # needed for GITHUB_TOKEN to create the Release
 
 concurrency:
   group: release-${{ github.ref }}
@@ -19,34 +19,30 @@ jobs:
   windows-exe:
     runs-on: windows-latest
     timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
     steps:
       - uses: actions/checkout@v4
 
-      - name: Read version + check the tag
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
         shell: pwsh
         run: |
-          $ver = (Get-Content version.txt -Raw).Trim()
-          Write-Host "version.txt: $ver   ref: $env:GITHUB_REF_NAME"
+          python -m pip install -q -r requirements.txt pyinstaller
+
+      - name: Check tag == boardvlm/version.py
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path boardvlm/version.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "version.py: $ver   ref: $env:GITHUB_REF_NAME"
           if ($env:GITHUB_REF_TYPE -eq 'tag' -and "v$ver" -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match version.txt ($ver). Bump the version and re-tag."
+            throw "Tag $env:GITHUB_REF_NAME does not match boardvlm/version.py ($ver). Bump the version and re-tag."
           }
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
-
-      - name: Configure (CMake)
-        shell: pwsh
-        run: cmake -S . -B build -A x64
-
-      - name: Build Release
-        shell: pwsh
-        run: cmake --build build --config Release --parallel
-
-      - name: C++ core tests
-        shell: pwsh
-        run: |
-          $t = "build/bin/Release/chessvlm_tests.exe"
-          if (-not (Test-Path $t)) { throw "tests exe not built" }
-          & $t .
-          if ($LASTEXITCODE -ne 0) { throw "C++ tests failed" }
 
       - name: Download Stockfish 17.1 (Windows avx2)
         shell: pwsh
@@ -62,27 +58,21 @@ jobs:
           Copy-Item $exe.FullName $dst
           Get-Item $dst | Select-Object Name, Length
 
-      - name: Stage dist/ChessVLM
+      - name: Updater tests
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path dist/ChessVLM/data, dist/ChessVLM/bin/stockfish | Out-Null
-          Copy-Item build/bin/Release/chessvlm.exe dist/ChessVLM/
-          Copy-Item build/bin/Release/NursultanClient.exe dist/ChessVLM/
-          Copy-Item data/cnn.bin dist/ChessVLM/data/
-          Copy-Item bin/stockfish/stockfish-windows-x86-64-avx2.exe dist/ChessVLM/bin/stockfish/
-          Copy-Item README.md dist/ChessVLM/README.md
-          Get-ChildItem dist/ChessVLM -Recurse -File | Select-Object FullName, Length
+        run: python tests/test_v36.py
 
-      - name: Smoke test the built exes
+      - name: Build exe (PyInstaller)
+        shell: pwsh
+        run: python -m PyInstaller --noconfirm --clean chessvlm.spec
+
+      - name: Smoke test the built exe
         shell: pwsh
         run: |
-          if (-not (Test-Path dist/ChessVLM/chessvlm.exe)) { throw "chessvlm.exe was not built" }
-          if (-not (Test-Path dist/ChessVLM/NursultanClient.exe)) { throw "NursultanClient.exe was not built" }
-          $out = & dist/ChessVLM/chessvlm.exe --version 2>&1 | Out-String
+          if (-not (Test-Path dist/ChessVLM/chessvlm-live.exe)) { throw "chessvlm-live.exe was not built" }
+          $out = & dist/ChessVLM/chessvlm-live.exe --version 2>&1 | Out-String
           Write-Host $out
-          if ($out -notmatch "r1chess AI $env:APP_VERSION") { throw "exe --version mismatch: $out" }
-          $out = & dist/ChessVLM/chessvlm.exe --help 2>&1 | Out-String
-          Write-Host $out
+          if ($out -notmatch "chess-vlm $env:APP_VERSION") { throw "exe --version mismatch: $out" }
 
       - name: Pack ChessVLM-win64.zip + sha256
         shell: pwsh
@@ -93,42 +83,6 @@ jobs:
           Write-Host (Get-Content ChessVLM-win64.zip.sha256)
           Write-Host ("zip size: {0:N0} MB" -f ((Get-Item ChessVLM-win64.zip).Length / 1MB))
 
-      - name: Build Windows installer (Inno Setup)
-        shell: pwsh
-        run: |
-          choco install innosetup --no-progress -y
-          $iscc = @(
-            "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
-            "$env:ProgramFiles\Inno Setup 6\ISCC.exe"
-          ) | Where-Object { Test-Path $_ } | Select-Object -First 1
-          if (-not $iscc) { throw "ISCC.exe (Inno Setup) not found" }
-          Push-Location installer
-          try {
-            & $iscc "/DAppVersion=$env:APP_VERSION" "chessvlm.iss"
-            if ($LASTEXITCODE -ne 0) { throw "ISCC failed with exit code $LASTEXITCODE" }
-          } finally { Pop-Location }
-          $setup = "installer/Output/ChessVLM-setup-$env:APP_VERSION.exe"
-          if (-not (Test-Path $setup)) { throw "installer was not built" }
-          Copy-Item $setup "ChessVLM-setup-$env:APP_VERSION.exe"
-          $h = (Get-FileHash "ChessVLM-setup-$env:APP_VERSION.exe" -Algorithm SHA256).Hash.ToLower()
-          "$h  ChessVLM-setup-$env:APP_VERSION.exe" | Out-File "ChessVLM-setup-$env:APP_VERSION.exe.sha256" -Encoding ascii -NoNewline
-          Write-Host (Get-Content "ChessVLM-setup-$env:APP_VERSION.exe.sha256")
-          Write-Host ("setup size: {0:N0} MB" -f ((Get-Item "ChessVLM-setup-$env:APP_VERSION.exe").Length / 1MB))
-
-      - name: Smoke test the installer (silent install)
-        shell: pwsh
-        run: |
-          $dir = "$env:RUNNER_TEMP\ChessVLM-install"
-          $p = Start-Process -FilePath "ChessVLM-setup-$env:APP_VERSION.exe" -PassThru -Wait -ArgumentList "/VERYSILENT", "/SUPPRESSMSGBOXES", "/NORESTART", "/DIR=$dir"
-          if ($p.ExitCode -ne 0) { throw "installer exit code $($p.ExitCode)" }
-          foreach ($f in @("$dir\chessvlm.exe", "$dir\NursultanClient.exe", "$dir\data\cnn.bin")) {
-            if (-not (Test-Path $f)) { throw "installer did not install $f" }
-          }
-          $out = & "$dir\chessvlm.exe" --version 2>&1 | Out-String
-          Write-Host $out
-          if ($out -notmatch "r1chess AI $env:APP_VERSION") { throw "installed exe --version mismatch: $out" }
-          Write-Host "installed files: $((Get-ChildItem $dir -Recurse -File | Measure-Object).Count)"
-
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
@@ -136,8 +90,6 @@ jobs:
           files: |
             ChessVLM-win64.zip
             ChessVLM-win64.zip.sha256
-            ChessVLM-setup-${{ env.APP_VERSION }}.exe
-            ChessVLM-setup-${{ env.APP_VERSION }}.exe.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
           draft: false

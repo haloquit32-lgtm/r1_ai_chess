@@ -1,0 +1,367 @@
+"""CNN board reader: 64 square crops -> 13 classes (empty + 6 white + 6 black pieces).
+
+Trained on synthetic boards rendered from the sprites of the user's own theme
+(tools/make_sprites.py + boardvlm/synth.py + tools/train_cnn.py).
+A full board takes ~30 ms on CPU, no server, no VLM.
+
+It plugs into the existing pipeline as a BaseVision: `chat()` answers the "read the whole
+board" prompt with a JSON FEN, so `pipeline.recognize()` (validation, repair), the board
+tracker, Stockfish and the overlay all stay untouched.
+"""
+from __future__ import annotations
+
+import json
+import os
+
+import chess
+import cv2
+import numpy as np
+
+from . import cv_board, synth
+from .vision import BaseVision
+
+WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cnn.npz")
+
+# индексы классов в synth.CLASSES = ".PNBRQKpnbrqk"
+_KING_WHITE, _KING_BLACK = 6, 12
+_CLASS_RU = ["пусто", "белая пешка", "белый конь", "белый слон", "белая ладья", "белый ферзь",
+             "белый король", "чёрная пешка", "чёрный конь", "чёрный слон", "чёрная ладья",
+             "чёрный ферзь", "чёрный король"]
+
+
+class CnnVision(BaseVision):
+    def __init__(self, weights: str | None = None, flip_detect: bool = True):
+        path = weights or WEIGHTS
+        if not os.path.isfile(path):
+            raise FileNotFoundError(f"CNN weights not found: {path} (run tools/train_cnn.py)")
+        d = np.load(path)
+        self.size = int(d["size"]) if "size" in d else 24
+        keys = ["W1", "b1", "W2", "b2", "W3", "b3", "W4", "b4"]
+        # optional second head: "this square is tinted as the site's last-move highlight"
+        self.has_hl_head = "W4h" in d.files and "b4h" in d.files
+        if self.has_hl_head:
+            keys += ["W4h", "b4h"]
+        self.p = {k: d[k].astype(np.float32) for k in keys}
+        self.flip_detect = flip_detect
+        self.calls = 0
+        self.last_ms = 0.0
+        # set by read_labels(): was the board on screen rotated 180 (black at the bottom)?
+        self.last_flipped = False
+        # side to move guessed from the site's last-move highlight ("w"/"b") or None
+        self.last_turn = None
+        # the move the site's highlight shows: "e2e4" (uci, from+to) or None
+        self.last_move = None
+        self._orient: bool | None = None     # remembered orientation (None = not known yet)
+        self._prev_raw: np.ndarray | None = None
+        self.last_hl_cells: list[tuple[int, int]] = []   # squares read as the last-move highlight
+        # где в прошлый раз стояли короли: пригодится, если кастомную фигуру сеть не узнает
+        self._king_memory: dict[bool, tuple[int, int] | None] = {chess.WHITE: None, chess.BLACK: None}
+        self.last_king_notes: list[str] = []             # русские пометки «поправил короля»
+
+    # ------------------------------------------------------------------ net
+    def _forward(self, cells: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
+        """cells (N, s, s, 3) uint8 -> (piece logits (N, 13), highlight logits (N,) or None)."""
+        x = np.ascontiguousarray(cells.astype(np.float32).transpose(0, 3, 1, 2) / 127.5 - 1.0)
+        p = self.p
+        h = self._conv(x, p["W1"], p["b1"])
+        h = np.maximum(h, 0)
+        h = self._pool(h)
+        h = self._conv(h, p["W2"], p["b2"])
+        h = np.maximum(h, 0)
+        h = self._pool(h)
+        flat = h.reshape(h.shape[0], -1)
+        h = np.maximum(flat @ p["W3"] + p["b3"], 0)
+        logits = h @ p["W4"] + p["b4"]
+        hl = (h @ p["W4h"] + p["b4h"]).reshape(-1) if self.has_hl_head else None
+        return logits, hl
+
+    @staticmethod
+    def _conv(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
+        """3x3 'same' convolution as one matmul: (N,C,H,W) -> (N,F,H,W)."""
+        n, c, h, wd = x.shape
+        xp = np.pad(x, ((0, 0), (0, 0), (1, 1), (1, 1)))
+        # im2col in (c, i, j) order = the order of w.reshape(F, -1)
+        parts = [xp[:, c0:c0 + 1, i:i + h, j:j + wd] for c0 in range(c) for i in range(3) for j in range(3)]
+        col = np.concatenate(parts, axis=1)
+        wm = w.reshape(w.shape[0], -1)
+        out = (wm @ col.reshape(n, 9 * c, h * wd)).reshape(n, w.shape[0], h, wd)
+        return out + b[None, :, None, None]
+
+    @staticmethod
+    def _pool(x: np.ndarray) -> np.ndarray:
+        """2x2 max pool via four strided views (~0.5 ms instead of ~11 ms)."""
+        m = x[:, :, 0::2, 0::2].copy()
+        for di in (0, 1):
+            for dj in (0, 1):
+                if di == 0 and dj == 0:
+                    continue
+                np.maximum(m, x[:, :, di::2, dj::2], out=m)
+        return m
+
+    # --------------------------------------------------------------- reading
+    def read_labels(self, warped: np.ndarray, recover_kings: bool = False) -> tuple[np.ndarray, float]:
+        """800x800 BGR board -> (labels 8x8, mean probability of the chosen class).
+
+        `recover_kings=True` (normal game recognition: read_fen / live) — если сеть не нашла
+        короля (например, на клетке кастомная фигура), вернуть его; см. _fix_kings().
+        По умолчанию False: «чистое» чтение доски, как есть (тесты, отладка).
+        """
+        if isinstance(warped, np.ndarray) and warped.ndim == 2:
+            warped = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)
+        cells = synth.cells_from_board(warped, self.size)
+        logits, hl_logit = self._forward(cells)
+        z = logits - logits.max(axis=1, keepdims=True)
+        e = np.exp(z)
+        prob = e / e.sum(axis=1, keepdims=True)
+        labels = prob.argmax(1).reshape(8, 8)
+        conf = float(prob.max(axis=1).mean())
+        # клетки подсветки последнего хода: (1) цвет у краёв клеток против цвета той же
+        # клетки её чётности (работает почти всегда: tint виден сразу), (2) голова сети —
+        # запасной вариант, если геометрия не дала ровно двух клеток
+        hl_mask = None
+        geom_cells: list[tuple[int, int]] = []
+        try:
+            geom_cells = cv_board.highlight_squares(warped)
+        except Exception:  # noqa: BLE001 - a guess, never break recognition
+            geom_cells = []
+        if len(geom_cells) == 2:
+            hl_mask = np.zeros((8, 8), bool)
+            for r, c in geom_cells:
+                hl_mask[r, c] = True
+        elif hl_logit is not None:
+            # сеть — только когда она уверена в ОБЕИХ клетках (иначе светлые фигуры
+            # «прогревают» голову, и она принимает их за подсветку)
+            hl8 = hl_logit.reshape(8, 8)
+            flat = hl8.reshape(-1)
+            order = np.argsort(flat)[::-1][:2]
+            if float(flat[order[1]]) > 0.5:
+                hl_mask = np.zeros(64, bool)
+                hl_mask[order] = True
+                hl_mask = hl_mask.reshape(8, 8)
+        # whose move: the site tints the two squares of the last move; the square that still
+        # holds a piece tells which colour just moved (works in the screen orientation)
+        self.last_turn = self._turn_from_highlight(warped, labels, hl_mask)
+        flipped = self._decide_flipped(labels)
+        self.last_flipped = flipped
+        if flipped:
+            labels = labels[::-1, ::-1].copy()
+            if hl_mask is not None:
+                hl_mask = hl_mask[::-1, ::-1].copy()
+        # сеть могла не узнать кастомную фигуру (нестандартный король) -> вернём короля
+        self.last_king_notes = []
+        if recover_kings:
+            prob8 = prob.reshape(8, 8, len(synth.CLASSES))
+            if flipped:
+                prob8 = prob8[::-1, ::-1]
+            labels, self.last_king_notes = self._fix_kings(labels, prob8)
+        # the highlight also names the move itself (from -> to) - used when a frame was missed
+        self.last_move = self._move_from_highlight(labels, hl_mask) if hl_mask is not None else None
+        return labels, conf
+
+    @staticmethod
+    def _rc_name(rc: tuple[int, int]) -> str:
+        return chess.square_name(chess.square(int(rc[1]), 7 - int(rc[0])))
+
+    def _fix_kings(self, labels: np.ndarray, prob8: np.ndarray) -> tuple[np.ndarray, list[str]]:
+        """Вернуть королей, которых сеть не увидела (кастомная фигура на короле).
+
+        Игра позволяет менять вид фигур: нестандартного короля сеть может прочитать как
+        пустую клетку или другую фигуру -> в позиции «нет короля» -> она невалидна.
+        Тогда: (1) если король стоял на этом месте в прошлый раз и там всё ещё своя фигура —
+        считаем, что король там; (2) иначе берём фигуру, у которой вероятность класса
+        «король» наибольшая. Каждая такая догадка попадает в last_king_notes (по-русски).
+        """
+        labels = labels.copy()
+        notes: list[str] = []
+        for color, k in ((chess.WHITE, _KING_WHITE), (chess.BLACK, _KING_BLACK)):
+            side = "белого" if color == chess.WHITE else "чёрного"
+            who = "белых" if color == chess.WHITE else "чёрных"
+            own = (labels > 0) & (labels <= 6) if color == chess.WHITE else (labels >= 7)
+            spots = [(int(r), int(c)) for r, c in np.argwhere(labels == k)]
+            if len(spots) == 1:
+                self._king_memory[color] = spots[0]
+                continue
+            if len(spots) > 1:
+                best = max(spots, key=lambda rc: float(prob8[rc[0], rc[1], k]))
+                for rc in spots:
+                    if rc == best:
+                        continue
+                    alt = prob8[rc[0], rc[1]].copy()
+                    alt[k] = -1.0
+                    labels[rc] = int(alt.argmax())
+                    notes.append(f"Два короля у {who}: клетка {self._rc_name(rc)} больше похожа на "
+                                 f"«{_CLASS_RU[int(labels[rc])]}» — оставляю короля на {self._rc_name(best)}.")
+                self._king_memory[color] = best
+                continue
+            # короля нет — где он скорее всего?
+            # кандидаты: свои фигуры и пустые клетки (кастомный король бывает похож на
+            # пустую клетку); берём клетку, где сеть видит «короля» сильнее всего
+            cand = [(float(prob8[r, c, k]), int(r), int(c))
+                    for r, c in np.argwhere((labels == 0) | own)]
+            if cand:
+                p_best, r_best, c_best = max(cand)
+            else:
+                r_best, c_best = np.unravel_index(int(np.argmax(prob8[..., k])), prob8.shape[:2])
+                p_best = float(prob8[r_best, c_best, k])
+            rec = (int(r_best), int(c_best))
+            how = f"похожесть на короля {p_best:.2f}"
+            mem = self._king_memory.get(color)
+            if mem is not None:
+                lab = int(labels[mem[0], mem[1]])
+                same = (0 < lab <= 6) if color == chess.WHITE else lab >= 7
+                # память — подсказка: если король стоял тут в прошлый раз и клетка не
+                # противоречит сети (похожесть близка к лучшей) — берём её
+                if same and lab != k and float(prob8[mem[0], mem[1], k]) >= 0.75 * p_best:
+                    rec = mem
+                    how = "король стоял здесь в прошлый раз"
+            was = int(labels[rec[0], rec[1]])
+            labels[rec[0], rec[1]] = k
+            text = f"Не вижу {side} короля: клетка {self._rc_name(rec)}"
+            text += f" ({_CLASS_RU[was]})" if was else " (сеть считает её пустой)"
+            text += f" — считаю, что король там ({how})."
+            notes.append(text)
+            self._king_memory[color] = rec
+        return labels, notes
+
+    @staticmethod
+    def _move_from_highlight(labels: np.ndarray, hl_mask: np.ndarray) -> str | None:
+        """UCI of the last move read from the two tinted squares (labels in board orientation).
+
+        One tinted square is empty (from), the other holds the piece that just moved (to).
+        Castling: the king's tinted square is the destination (g1/c1 or g8/c8), the king came
+        from e1/e8. Promotions are returned as a 4-char uci (the caller picks the piece).
+        """
+        cells = [(int(r), int(c)) for r, c in np.argwhere(hl_mask)]
+        if len(cells) != 2:
+            return None
+
+        def sq_name(rc):
+            r, c = rc
+            return chess.square_name(chess.square(c, 7 - r))
+
+        occ = [rc for rc in cells if int(labels[rc[0], rc[1]]) != 0]
+        empty = [rc for rc in cells if int(labels[rc[0], rc[1]]) == 0]
+        if len(occ) == 1 and len(empty) == 1:
+            return sq_name(empty[0]) + sq_name(occ[0])
+        if len(occ) == 2:
+            k0 = int(labels[occ[0][0], occ[0][1]])
+            k1 = int(labels[occ[1][0], occ[1][1]])
+            if (k0 <= 6) != (k1 <= 6):
+                return None
+            king = occ[0] if k0 in (6, 12) else (occ[1] if k1 in (6, 12) else None)
+            if king is None:
+                return None
+            to = chess.parse_square(sq_name(king))
+            if chess.square_file(to) in (2, 6):
+                return chess.square_name(chess.square(4, chess.square_rank(to))) + sq_name(king)
+        return None
+
+    ORIENT_MARGIN = 4   # |score| below this is too weak to change the remembered orientation
+
+    @staticmethod
+    def _flip_score(labels: np.ndarray) -> int:
+        """How strongly the position says "white at the bottom": > 0 normal, < 0 rotated 180.
+
+        Counts both armies standing at home: white on the bottom two ranks, black on the top two.
+        """
+        white = (labels > 0) & (labels <= 6)
+        black = labels >= 7
+        wt = int(white[:2].sum())
+        wb = int(white[6:].sum())
+        bt = int(black[:2].sum())
+        bb = int(black[6:].sum())
+        return (wb + bt) - (wt + bb)
+
+    def _decide_flipped(self, raw: np.ndarray) -> bool:
+        """Is the board on screen rotated 180 (black at the bottom)?
+
+        The position is the only evidence: usually both armies stand at home (white at the
+        bottom) - a clear signal. In an endgame the signal is weak, so the previous answer is
+        kept. A manual "flip board" shows the same position turned around (the label grid is
+        the 180 rotation of the previous one) -> the orientation is toggled.
+        """
+        if not self.flip_detect:
+            return False
+        s = self._flip_score(raw)
+        if (self._prev_raw is not None and raw.shape == self._prev_raw.shape
+                and np.array_equal(raw, self._prev_raw[::-1, ::-1])
+                and not np.array_equal(raw, self._prev_raw)):
+            self._orient = not bool(self._orient)        # the board was turned around
+        elif self._orient is None or abs(s) >= self.ORIENT_MARGIN:
+            self._orient = s < 0
+        self._prev_raw = raw.copy()
+        return bool(self._orient)
+
+    @staticmethod
+    def _turn_from_highlight(warped: np.ndarray, labels: np.ndarray,
+                             hl_mask: np.ndarray | None = None) -> str | None:
+        """Side to move from the last-move highlight.
+
+        The site tints exactly two squares: `from` (now empty) and `to` (the piece that just
+        moved sits there). The colour of that piece says who moved -> the other colour moves now.
+        Castling: both squares hold pieces of the same colour (king + rook). Two sources are
+        combined: the CNN highlight head (learned tint detector) and the colour heuristic.
+        """
+        cells: list[tuple[int, int]] | None = None
+        cnn_cells = [tuple(map(int, x)) for x in np.argwhere(hl_mask)] if hl_mask is not None else []
+        geom_cells: list[tuple[int, int]] = []
+        try:
+            geom_cells = cv_board.highlight_squares(warped)
+        except Exception:  # noqa: BLE001 - a guess, never break recognition
+            geom_cells = []
+        if len(geom_cells) == 2:
+            cells = geom_cells
+        elif len(cnn_cells) == 2:
+            cells = cnn_cells
+        else:
+            both = sorted(set(cnn_cells) | set(geom_cells))
+            if len(both) == 2:
+                cells = both
+        if cells is None:
+            return None
+        occupied = [int(labels[r, c]) for r, c in cells if int(labels[r, c]) != 0]
+        if len(occupied) == 1:
+            k = occupied[0]
+        elif len(occupied) == 2 and (occupied[0] <= 6) == (occupied[1] <= 6):
+            k = occupied[0]          # castling: king and rook of the same colour
+        else:
+            return None
+        return "b" if k <= 6 else "w"
+
+    @staticmethod
+    def _looks_flipped(labels: np.ndarray) -> bool:
+        """White army on top two ranks and black on the bottom two -> the board is rotated 180."""
+        white = labels <= 6
+        black = labels >= 7
+        white_top = int((white[:2] & (labels[:2] > 0)).sum())
+        white_bottom = int((white[6:] & (labels[6:] > 0)).sum())
+        black_top = int((black[:2] & (labels[:2] > 0)).sum())
+        black_bottom = int((black[6:] & (labels[6:] > 0)).sum())
+        return (white_top + black_bottom) > (white_bottom + black_top) and (white_top + black_bottom) >= 4
+
+    def read_fen(self, warped: np.ndarray) -> tuple[str, float]:
+        import time
+        t = time.time()
+        labels, conf = self.read_labels(warped, recover_kings=True)
+        self.last_ms = (time.time() - t) * 1000.0
+        return synth.labels_to_placement(labels), conf
+
+    # ----------------------------------------------------------- BaseVision
+    def chat(self, system: str, user: str, image) -> str:
+        self.calls += 1
+        if isinstance(image, np.ndarray):
+            warped = image
+        else:  # PIL image -> BGR ndarray
+            warped = cv2.cvtColor(np.array(image), cv2.COLOR_RGB2BGR)
+        placement, conf = self.read_fen(warped)
+        out = {"fen": placement, "turn": self.last_turn, "confidence": round(conf, 4)}
+        if self.last_king_notes:
+            out["notes"] = list(self.last_king_notes)
+        return json.dumps(out, ensure_ascii=False)
+
+    def warmup(self) -> None:
+        """Nothing to load: the weights are already in memory."""
+        self._forward(np.zeros((1, self.size, self.size, 3), np.uint8))
+
+    def check(self) -> tuple[bool, str]:
+        return True, f"CNN ready ({os.path.basename(WEIGHTS)}, {self.size}x{self.size} input)"
