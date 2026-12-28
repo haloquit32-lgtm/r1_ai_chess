@@ -99,8 +99,8 @@ BoardRead BoardReader::read(const img::Image& warped) const {
     const int S = cnn_.input_size();
     std::vector<uint8_t> cells;
     cells_from_board(warped, S, cells);
-    std::vector<float> logits;
-    cnn_.forward(cells.data(), 64, logits, nullptr);
+    std::vector<float> logits, hl_logit;
+    cnn_.forward(cells.data(), 64, logits, cnn_.has_highlight_head() ? &hl_logit : nullptr);
     int raw[8][8]{};
     double conf_sum = 0;
     for (int n = 0; n < 64; ++n) {
@@ -128,7 +128,19 @@ BoardRead BoardReader::read(const img::Image& warped) const {
     // --- side to move + the move itself from the site's last-move highlight (v3.6
     // cnn_vision._turn_from_highlight / _move_from_highlight). The site tints exactly two
     // squares: `from` (now empty) and `to` (the piece that just moved sits there).
-    auto hl = highlight_squares(warped);
+    // (1) the colour heuristic needs exactly two tinted squares; (2) otherwise the network's
+    // highlight head, only when it is sure about BOTH squares (v3.6 read_labels)
+    std::vector<std::pair<int, int>> hl = highlight_squares(warped);
+    if (hl.size() != 2 && hl_logit.size() == 64) {
+        int i0 = -1, i1 = -1;
+        for (int i = 0; i < 64; ++i) {
+            float v = hl_logit[(size_t)i];
+            if (i0 < 0 || v > hl_logit[(size_t)i0]) { i1 = i0; i0 = i; }
+            else if (i1 < 0 || v > hl_logit[(size_t)i1]) { i1 = i; }
+        }
+        if (i1 >= 0 && hl_logit[(size_t)i1] > 0.5f && hl.size() != 2)
+            hl = {{i0 / 8, i0 % 8}, {i1 / 8, i1 % 8}};
+    }
     if (hl.size() == 2) {
         int occupied = 0, first = 0, second = 0;
         for (auto& rc : hl) {
