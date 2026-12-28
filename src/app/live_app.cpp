@@ -123,7 +123,10 @@ int run_live(HINSTANCE inst) {
     std::string last_label, last_fen;
 
     // Read the board with the CNN and sync the tracked game (v3.6 _cnn_sync).
-    auto cnn_sync = [&](const img::Image& warp) -> bool {
+    // Returns handled = the CNN could read the board (no full restart needed);
+    // *moved = the tracked position really changed (not just a highlight / dots change).
+    auto cnn_sync = [&](const img::Image& warp, bool* moved) -> bool {
+        if (moved) *moved = false;
         vision::BoardRead br = reader.read(warp);
         if (br.conf < kMinConf) return false;
         std::string before = pipe.position_fen();
@@ -138,9 +141,9 @@ int run_live(HINSTANCE inst) {
             std::printf("[r1chess AI] %s: %s\n", st.c_str(), after.c_str());
             std::fflush(stdout);
             if (sf.running()) sf.set_position(after);
-            return true;
+            if (moved) *moved = true;
         }
-        return false;
+        return true;
     };
 
     while (running) {
@@ -240,11 +243,13 @@ int run_live(HINSTANCE inst) {
             if (!settling) {
                 std::optional<chess::Move> mv;
                 bool side_fixed = false;
+                bool handled = false, moved = false;
+                std::vector<Cell> noise;
                 if (have_last && pipe.has_board()) {
                     // the highlight squares change on every move without a piece moving there
                     auto hl_prev = vision::BoardReader::highlight_squares(last_warp);
                     auto hl_cur = vision::BoardReader::highlight_squares(warp);
-                    std::vector<Cell> noise = sym_diff(hl_prev, hl_cur);
+                    noise = sym_diff(hl_prev, hl_cur);
                     mv = detect_simple_move(pipe.board(), last_warp, warp, pipe.flipped(), noise);
                     if (mv && hl_cur.size() == 2 &&
                         !subset(move_cells(pipe.board(), *mv, pipe.flipped()), hl_cur))
@@ -265,6 +270,12 @@ int run_live(HINSTANCE inst) {
                         }
                     }
                 }
+                if (mv && !noise.empty()) {
+                    // the highlight squares changed too: a pixel diff cannot tell a real move
+                    // from a highlight-only change -> let the CNN read the pieces (v3.6 step)
+                    handled = cnn_sync(warp, &moved);
+                    if (handled) mv.reset();
+                }
                 if (mv) {
                     if (side_fixed) pipe.flip_turn();      // accept the corrected side to move
                     std::string st = pipe.on_move(*mv);
@@ -272,8 +283,8 @@ int run_live(HINSTANCE inst) {
                                 pipe.board().move_uci(*mv).c_str(), pipe.position_fen().c_str());
                     std::fflush(stdout);
                     if (sf.running()) sf.set_position(pipe.position_fen());
-                } else {
-                    cnn_sync(warp);
+                } else if (!handled) {
+                    cnn_sync(warp, &moved);
                 }
                 last_warp = warp;
                 have_last = true;
@@ -285,7 +296,8 @@ int run_live(HINSTANCE inst) {
             // pixels say "nothing changed" - still ask the CNN now and then: a tiny change
             // (a highlight moved, a piece slipped under the threshold) must not freeze the board
             last_cnn_check = now;
-            cnn_sync(warp);
+            bool moved = false;
+            cnn_sync(warp, &moved);
         }
 
         // ---- 3. draw
