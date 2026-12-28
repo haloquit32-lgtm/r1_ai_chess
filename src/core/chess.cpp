@@ -386,8 +386,50 @@ bool Board::game_over() const {
     return is_insufficient_material();
 }
 
+const char* Board::start_placement() { return "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"; }
+
+bool Board::position_ok() const {
+    int wk = 0, bk = 0;
+    for (int s = 0; s < 64; ++s) {
+        int pc = p[s];
+        if (!pc) continue;
+        int t = piece_type(pc);
+        if (t == KING) (piece_color(pc) == WHITE ? wk : bk)++;
+        if (t == PAWN && (rank_of(s) == 0 || rank_of(s) == 7)) return false;
+    }
+    return wk == 1 && bk == 1;
+}
+
+Board Board::from_placement(const std::string& placement, const std::string& turn) {
+    Board b = from_fen(placement + " " + (turn == "b" ? "b" : "w") + " - - 0 1");
+    // castling rights are inferred from the board itself: king and rook on their home squares
+    b.castling = 0;
+    if (b.p[4] == make_piece(WHITE, KING)) {
+        if (b.p[7] == make_piece(WHITE, ROOK)) b.castling |= CASTLE_WK;
+        if (b.p[0] == make_piece(WHITE, ROOK)) b.castling |= CASTLE_WQ;
+    }
+    if (b.p[60] == make_piece(BLACK, KING)) {
+        if (b.p[63] == make_piece(BLACK, ROOK)) b.castling |= CASTLE_BK;
+        if (b.p[56] == make_piece(BLACK, ROOK)) b.castling |= CASTLE_BQ;
+    }
+    return b;
+}
+
+bool Board::live_game() const {
+    if (!position_ok()) return false;
+    std::string f = fen();
+    std::string placement = f.substr(0, f.find(' '));
+    if (placement == start_placement()) return false;     // the initial setup: no move made yet
+    if (is_insufficient_material()) return false;          // dead draw (K vs K, K+N vs K ...)
+    if (legal_moves().empty()) return false;               // checkmate or stalemate
+    Board other = *this;
+    other.turn ^= 1;
+    if (other.legal_moves().empty()) return false;         // the side that just moved has no legal reply
+    return true;
+}
+
 std::string Board::status() const {
-    if (!valid()) return "invalid";
+    if (!position_ok()) return "invalid";
     if (in_check(turn)) return legal_moves().empty() ? "checkmate" : "check";
     if (legal_moves().empty()) return "stalemate";
     if (is_insufficient_material()) return "draw";

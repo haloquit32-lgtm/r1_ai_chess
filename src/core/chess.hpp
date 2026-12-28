@@ -63,6 +63,10 @@ struct Board {
     bool is_insufficient_material() const;
     bool is_draw_material() const { return is_insufficient_material(); }
     bool valid() const;                       // one king each, pawns not on rank 1/8, ...
+    bool position_ok() const;                 // one king each, pawns not on rank 1/8 (turn not checked)
+    bool live_game() const;                   // a real game is on: not the start setup, not over
+    static const char* start_placement();     // "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
+    static Board from_placement(const std::string& placement, const std::string& turn);  // castling rights inferred
     std::string status() const;               // "", "check", "checkmate", "stalemate", "draw", "invalid"
     bool game_over() const;
 };

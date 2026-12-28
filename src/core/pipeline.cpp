@@ -24,7 +24,9 @@ void Pipeline::on_board(const vision::BoardRead& br) {
 }
 
 std::string Pipeline::position_fen() const {
-    return placement_ + " " + (turn_ == "b" ? "b" : "w") + " - - 0 1";
+    // castling rights are inferred from the placement so Stockfish can suggest castling
+    chess::Board b = chess::Board::from_placement(placement_, turn_ == "b" ? "b" : "w");
+    return b.fen();
 }
 
 OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Info>& lines) const {
@@ -38,16 +40,19 @@ OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Inf
     st.has_board = true;
     st.quad = quad_;
 
-    // --- board status
-    chess::Board board = chess::Board::from_fen(st.fen);
+    // --- board status (check / checkmate / stalemate / draw)
+    chess::Board board = chess::Board::from_placement(placement_, turn_ == "b" ? "b" : "w");
     st.status = board.status();
-    // is a real game going on? a legal position (one king each, pawns not on the back
-    // ranks, the side that just moved is not in check) that is not already finished
-    st.game_active = board.valid() && !board.game_over();
+    // Is a real game going on? Decided from the board itself: a real position (both kings,
+    // no pawns on the back ranks) that is not the initial setup (a move has been made) and
+    // is not finished (checkmate / stalemate / dead draw).
+    st.game_active = board.live_game();
+
+    const bool live = !check_game || st.game_active;
 
     // --- blue best-move arrows (only the best lines, nothing else)
-    // with check_game on, nothing is drawn while there is no game in progress
-    if (show_arrows && (!check_game || st.game_active)) {
+    // with check_game on, nothing is drawn until a move is made / while the game is over
+    if (show_arrows && live) {
         float cell = arrow::cell_size(quad_);
         for (size_t i = 0; i < lines.size() && i < 5; ++i) {
             const uci::Info& in = lines[i];
@@ -67,7 +72,7 @@ OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Inf
     }
 
     // --- evaluation bar: hidden while the site's own bar is on screen
-    if (show_bar) {
+    if (show_bar && live) {
         st.bar.rect = evalbar::bar_rect(quad_, bar_cfg);
         evalbar::Rect strip;
         strip.x0 = st.bar.rect.x0 - 64;
@@ -88,6 +93,7 @@ OverlayState Pipeline::build(const img::Image& frame, const std::vector<uci::Inf
     if (!st.status.empty() && st.status != "check") lbl += st.status + "  |  ";
     else if (st.status == "check") lbl += "check  |  ";
     if (st.depth > 0) lbl += "depth " + std::to_string(st.depth) + "  |  ";
+    if (check_game && !st.game_active && st.status.empty()) lbl += "waiting for a move  |  ";
     if (st.site_bar) lbl += std::string(str::kBarSiteDetected);
     st.label = lbl;
     return st;

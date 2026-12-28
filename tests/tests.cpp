@@ -86,6 +86,49 @@ static void test_chess() {
     // invalid: two kings missing
     chess::Board nob = chess::Board::from_fen("8/8/8/8/8/8/8/4K3 w - - 0 1");
     CHECK(!nob.valid());
+
+    // --- castling rights are inferred from the board (the CNN gives no FEN rights)
+    {
+        chess::Board st = chess::Board::from_placement("r3k2r/8/8/8/8/8/8/R3K2R", "w");
+        CHECK(st.castling == (chess::CASTLE_WK | chess::CASTLE_WQ | chess::CASTLE_BK | chess::CASTLE_BQ));
+        auto moves = st.legal_moves();
+        bool has_oo = false, has_ooo = false;
+        for (const auto& m : moves) {
+            if (m.from == chess::parse_square("e1") && m.to == chess::parse_square("g1")) has_oo = true;
+            if (m.from == chess::parse_square("e1") && m.to == chess::parse_square("c1")) has_ooo = true;
+        }
+        CHECK(has_oo && has_ooo);
+        // after O-O the king is on g1 and the rook on f1
+        chess::Board after = st.after(st.parse_uci("e1g1"));
+        CHECK(after.p[chess::parse_square("g1")] == chess::make_piece(chess::WHITE, chess::KING));
+        CHECK(after.p[chess::parse_square("f1")] == chess::make_piece(chess::WHITE, chess::ROOK));
+        // castling rights are gone once the king has moved
+        chess::Board mid = chess::Board::from_placement("r3k2r/8/8/8/8/8/8/R4K1R", "w");
+        CHECK((mid.castling & (chess::CASTLE_WK | chess::CASTLE_WQ)) == 0);   // black still has kq
+    }
+
+    // --- live game: not the initial setup, not over
+    {
+        chess::Board start = chess::Board::from_placement("rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR", "w");
+        CHECK(start.position_ok() && !start.live_game());              // setup: waiting for a move
+        chess::Board opened = chess::Board::from_placement("rnbqkbnr/pppppppp/8/8/4P3/8/PPPP1PPP/RNBQKBNR", "b");
+        CHECK(opened.live_game());                                     // a move was made -> game is on
+        // fool's mate: game over
+        chess::Board mated = chess::Board::from_placement("rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR", "w");
+        CHECK(mated.status() == "checkmate" && !mated.live_game());
+        // scholar's mate
+        chess::Board sm = chess::Board::from_placement("r1bqkb1r/pppp1Qpp/2n2n2/4p3/2B1P3/8/PPPP1PPP/RNBQK1NR", "b");
+        CHECK(sm.status() == "checkmate" && !sm.live_game());
+        // stalemate is over too
+        chess::Board stale2 = chess::Board::from_placement("7k/5Q2/6K1/8/8/8/8/8", "b");
+        CHECK(stale2.status() == "stalemate" && !stale2.live_game());
+        // check: still a live game
+        chess::Board chk2 = chess::Board::from_placement("4k3/8/8/8/8/8/4r3/4K3", "w");
+        CHECK(chk2.status() == "check" && chk2.live_game());
+        // a wrong turn detection must not kill the game: same position, other side to move
+        chess::Board other_turn = chess::Board::from_placement("rnbqkbnr/pppp1ppp/8/4p3/4P3/8/PPPP1PPP/RNBQKBNR", "w");
+        CHECK(other_turn.live_game());
+    }
 }
 
 // --------------------------------------------------------------------------- uci
@@ -236,6 +279,19 @@ static void test_arrows() {
     // blue colours only
     CHECK(arrow::kBlue.b > arrow::kBlue.r && arrow::kBlueLight.b > arrow::kBlueLight.r);
 
+    // castling: e1g1 is a two-square arrow from the king's centre to g1's centre
+    {
+        geom::Quad cq = {geom::Pt(100, 100), geom::Pt(900, 100), geom::Pt(900, 900), geom::Pt(100, 900)};
+        auto oo = arrow::arrow_path_screen("e1g1", cq, false);
+        CHECK(oo.size() == 2);
+        CHECK(std::abs(oo[0].x - 550) < 0.5f && std::abs(oo[1].x - 750) < 0.5f);   // +100: quad origin
+        auto ooo = arrow::arrow_path_screen("e1c1", cq, false);
+        CHECK(ooo.size() == 2 && std::abs(ooo[1].x - 350) < 0.5f);
+        // the engine gives castling as e1g1 only because the FEN now carries the rights
+        auto b = chess::Board::from_placement("r3k2r/8/8/8/8/8/8/R3K2R", "w");
+        CHECK(b.parse_uci("e1g1").to == chess::parse_square("g1"));
+    }
+
     // arrow runs exactly from the centre of the piece's square to the centre of the target square
     {
         auto from_c = arrow::square_center_screen(chess::parse_square("e2"), q, false);
@@ -332,7 +388,7 @@ static void test_pipeline() {
     br.placement = "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR";
     br.turn = "w";
     p.on_board(br);
-    CHECK(p.position_fen() == "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w - - 0 1");
+    CHECK(p.position_fen() == "rnbqkbnr/ppp1pppp/8/3p4/4P3/8/PPPP1PPP/RNBQKBNR w KQkq - 0 1");   // castling rights inferred
 
     std::vector<uci::Info> lines;
     uci::Info l1;
@@ -347,7 +403,7 @@ static void test_pipeline() {
     CHECK(st.bar.valid && !st.site_bar && st.bar.label == "+0.20" && !st.bar.label_top);
     CHECK(st.arrows[0].shape.valid());
     // nothing else is drawn: no threat arrows, no coach strings
-    CHECK(st.label.find("r1chess AI 4.1") != std::string::npos);
+    CHECK(st.label.find("r1chess AI 4.2") != std::string::npos);
     CHECK(st.label.find("depth 14") != std::string::npos);
 
     // two best lines -> 2 arrows, the second lighter
@@ -433,32 +489,38 @@ static void test_pipeline() {
 
 // --------------------------------------------------------------------------- config
 static void test_config() {
-    std::printf("[config] settings round-trip, hotkeys, engine binds\n");
+    std::printf("[config] switches + board area only (no engine binds, no editable hotkeys)\n");
     cfg::Settings s;
-    s.engine.path = "C:\\tools\\stockfish.exe";
-    s.engine.threads = 4; s.engine.hash_mb = 512; s.engine.multipv = 3; s.engine.depth = 0;
-    s.engine.movetime_ms = 1200; s.engine.skill = 15;
-    s.hotkeys.toggle_overlay = "Ctrl+F1";
-    s.hotkeys.select_board = "F8";
-    s.hotkeys.quit_app = "F9";
     s.bbox[0] = 360; s.bbox[1] = 120; s.bbox[2] = 1000; s.bbox[3] = 760;
     s.show_arrows = true; s.show_bar = false; s.game_check = false;
     // portable temp file: "C:\/tmp\/..." does not exist on Windows
     const std::string path = (std::filesystem::temp_directory_path() / "chessvlm_test.ini").string();
     CHECK(cfg::save(path, s));
     cfg::Settings r = cfg::load(path);
-    CHECK(r.engine.path == s.engine.path && r.engine.threads == 4 && r.engine.hash_mb == 512);
-    CHECK(r.engine.multipv == 3 && r.engine.movetime_ms == 1200 && r.engine.skill == 15);
-    CHECK(r.hotkeys.toggle_overlay == "Ctrl+F1" && r.hotkeys.select_board == "F8");
     CHECK(r.bbox[0] == 360 && r.bbox[3] == 760);
     CHECK(r.show_arrows && !r.show_bar && !r.game_check);
+    // defaults: everything on, fixed engine defaults (no binds)
+    cfg::Settings d = cfg::defaults();
+    CHECK(d.show_arrows && d.show_bar && d.game_check);
+    CHECK(d.engine.threads == 1 && d.engine.hash_mb == 64 && d.engine.multipv == 1 && d.engine.skill == 20);
+    // the old [engine] / [hotkeys] sections in an existing ini are ignored
+    {
+        std::ofstream f(path, std::ios::trunc);
+        f << "[engine]\npath=C:\\x\\sf.exe\nthreads=16\n[hotkeys]\ntoggle_overlay=Ctrl+F1\n[display]\narrows=1\nbar=1\ngamecheck=1\n";
+    }
+    cfg::Settings o = cfg::load(path);
+    CHECK(o.engine.path.empty() && o.engine.threads == 1);
+    CHECK(o.hotkeys.toggle_overlay == "F1");
+    CHECK(o.show_arrows && o.show_bar && o.game_check);
     int vk = 0, mods = 0;
     CHECK(cfg::parse_hotkey("Ctrl+F1", vk, mods) && vk == 0x70 && mods == 1);
     CHECK(cfg::parse_hotkey("F9", vk, mods) && vk == 0x78 && mods == 0);
     CHECK(cfg::parse_hotkey("Shift+q", vk, mods) && vk == 'Q' && mods == 4);
     CHECK(!cfg::parse_hotkey("whatever", vk, mods));
     CHECK(cfg::hotkey_name(0x70, 1) == "Ctrl+F1");
-    auto cmds = cfg::engine_option_commands(s.engine);
+    cfg::EngineBinds eb;
+    eb.threads = 4; eb.hash_mb = 512; eb.multipv = 3; eb.skill = 15;
+    auto cmds = cfg::engine_option_commands(eb);
     CHECK(cmds.size() == 4);
     CHECK(cmds[0] == "setoption name Threads value 4");
     CHECK(cmds[1] == "setoption name Hash value 512");

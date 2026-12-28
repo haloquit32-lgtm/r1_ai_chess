@@ -85,7 +85,7 @@ try {
     # 3) commit + force-move main (the C++ rewrite replaces the old tree completely)
     $tr = Invoke-GH 'POST' "$api/git/trees" @{ tree = $tree.ToArray() }     # no base_tree
     $nc = Invoke-GH 'POST' "$api/git/commits" @{
-        message = "v$ver - full C++ rewrite: Win32 overlay (blue chess.com arrows, 2x eval bar, English only) + NURSULTAN CLIENT launcher with engine binds and auto-update"
+        message = "v$ver - game check from the interface (start/mate/stalemate/draw hidden), castling rights in FEN (arrows run square-centre to square-centre, e1->g1), launcher: no Hotkeys page / engine binds, updates via raw version.txt (no GitHub API 403), CNN retrained on chess.com piece sets + 26 board palettes"
         tree    = $tr.sha
         parents = @($baseSha)
     }
@@ -96,7 +96,7 @@ try {
     $tag = "v$ver"
     $tagBody = @{
         tag      = $tag
-        message  = "ChessVLM $ver - C++ rewrite"
+        message  = "r1chess AI $ver"
         object   = $nc.sha
         type     = 'commit'
         tagger   = @{ name = 'chessvlm-upload'; email = 'chessvlm-upload@users.noreply.github.com'; date = (Get-Date).ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ssZ') }

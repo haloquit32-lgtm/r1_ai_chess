@@ -39,22 +39,8 @@ Settings load(const std::string& path) {
         size_t eq = line.find('=');
         if (eq == std::string::npos) continue;
         std::string k = trim(line.substr(0, eq)), v = trim(line.substr(eq + 1));
-        if (section == "engine") {
-            if (k == "path") s.engine.path = v;
-            else if (k == "threads") s.engine.threads = to_int(v, s.engine.threads);
-            else if (k == "hash") s.engine.hash_mb = to_int(v, s.engine.hash_mb);
-            else if (k == "multipv") s.engine.multipv = to_int(v, s.engine.multipv);
-            else if (k == "depth") s.engine.depth = to_int(v, s.engine.depth);
-            else if (k == "movetime") s.engine.movetime_ms = to_int(v, s.engine.movetime_ms);
-            else if (k == "skill") s.engine.skill = to_int(v, s.engine.skill);
-        } else if (section == "hotkeys") {
-            if (k == "toggle_overlay") s.hotkeys.toggle_overlay = v;
-            else if (k == "toggle_arrows") s.hotkeys.toggle_arrows = v;
-            else if (k == "toggle_bar") s.hotkeys.toggle_bar = v;
-            else if (k == "select_board") s.hotkeys.select_board = v;
-            else if (k == "reanalyze") s.hotkeys.reanalyze = v;
-            else if (k == "quit") s.hotkeys.quit_app = v;
-        } else if (section == "board") {
+        // [engine] and [hotkeys] sections from old versions are ignored: no binds any more
+        if (section == "board") {
             if (k == "bbox") {
                 int b[4] = {0, 0, 0, 0};
                 if (std::sscanf(v.c_str(), "%d,%d,%d,%d", &b[0], &b[1], &b[2], &b[3]) == 4)
@@ -66,35 +52,16 @@ Settings load(const std::string& path) {
             else if (k == "gamecheck") s.game_check = v != "0";
         }
     }
-    s.engine.threads = std::max(1, std::min(64, s.engine.threads));
-    s.engine.hash_mb = std::max(16, s.engine.hash_mb);
-    s.engine.multipv = std::max(1, std::min(5, s.engine.multipv));
-    s.engine.skill = std::max(0, std::min(20, s.engine.skill));
-    s.engine.movetime_ms = std::max(50, s.engine.movetime_ms);
-    s.engine.depth = std::max(0, s.engine.depth);
     return s;
 }
 
 bool save(const std::string& path, const Settings& s) {
     std::ofstream f(path, std::ios::trunc);
     if (!f) return false;
-    f << "; r1chess AI settings\n[engine]\n";
-    f << "path=" << s.engine.path << "\n";
-    f << "threads=" << s.engine.threads << "\n";
-    f << "hash=" << s.engine.hash_mb << "\n";
-    f << "multipv=" << s.engine.multipv << "\n";
-    f << "depth=" << s.engine.depth << "\n";
-    f << "movetime=" << s.engine.movetime_ms << "\n";
-    f << "skill=" << s.engine.skill << "\n";
-    f << "[hotkeys]\n";
-    f << "toggle_overlay=" << s.hotkeys.toggle_overlay << "\n";
-    f << "toggle_arrows=" << s.hotkeys.toggle_arrows << "\n";
-    f << "toggle_bar=" << s.hotkeys.toggle_bar << "\n";
-    f << "select_board=" << s.hotkeys.select_board << "\n";
-    f << "reanalyze=" << s.hotkeys.reanalyze << "\n";
-    f << "quit=" << s.hotkeys.quit_app << "\n";
+    f << "; r1chess AI settings\n";
     f << "[board]\nbbox=" << s.bbox[0] << "," << s.bbox[1] << "," << s.bbox[2] << "," << s.bbox[3] << "\n";
-    f << "[display]\narrows=" << (s.show_arrows ? 1 : 0) << "\nbar=" << (s.show_bar ? 1 : 0) << "\ngamecheck=" << (s.game_check ? 1 : 0) << "\n";
+    f << "[display]\narrows=" << (s.show_arrows ? 1 : 0) << "\nbar=" << (s.show_bar ? 1 : 0)
+      << "\ngamecheck=" << (s.game_check ? 1 : 0) << "\n";
     return (bool)f;
 }
 

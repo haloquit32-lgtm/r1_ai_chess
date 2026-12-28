@@ -59,14 +59,13 @@ const COLORREF kDim = RGB(120, 136, 164);
 const COLORREF kGood = RGB(74, 222, 128);
 const COLORREF kBad = RGB(248, 113, 113);
 
-enum Page { P_HOME = 0, P_TOGGLES = 1, P_HOTKEYS = 2, P_UPDATES = 3 };
+enum Page { P_HOME = 0, P_TOGGLES = 1, P_UPDATES = 2 };
 enum Id {
     ID_NONE = 0,
-    ID_TAB_HOME = 100, ID_TAB_TOGGLES, ID_TAB_HOTKEYS, ID_TAB_UPDATES,
+    ID_TAB_HOME = 100, ID_TAB_TOGGLES, ID_TAB_UPDATES,
     ID_MIN = 120, ID_CLOSE, ID_EXIT,
     ID_LAUNCH = 200, ID_STOP,
     ID_TOGGLE_ARROWS = 210, ID_TOGGLE_BAR, ID_TOGGLE_GAME,
-    ID_HK_OVERLAY = 400, ID_HK_ARROWS, ID_HK_BAR, ID_HK_SELECT, ID_HK_REANALYZE, ID_HK_QUIT,
     ID_CHECK = 500, ID_INSTALL, ID_AUTOCHECK,
 };
 const UINT WM_UPD = WM_APP + 1;
@@ -75,15 +74,10 @@ const UINT WM_INSTALL_DONE = WM_APP + 3;
 
 struct State {
     HWND hwnd = nullptr;
-    HWND edit = nullptr;
-    int edit_id = 0;
-    HBRUSH edit_brush = nullptr;
     Page page = P_HOME;
     cfg::Settings cfg;
     std::map<int, RECT> hit;
     int hover = 0;
-
-    HFONT f_edit = nullptr;
 
     HANDLE proc = nullptr;
     bool running = false;
@@ -228,13 +222,6 @@ void icon_sliders(Graphics& g, float cx, float cy, Color c) {
         g.DrawEllipse(&p2, kx[i] - 4.5f, ys[i] - 4.5f, 9.0f, 9.0f);
     }
 }
-void icon_keys(Graphics& g, float cx, float cy, Color c) {
-    Pen pen(c, 2.0f);
-    pen.SetLineJoin(Gdiplus::LineJoinRound);
-    g.DrawRectangle(&pen, (Gdiplus::REAL)(cx - 12), (Gdiplus::REAL)(cy - 8), (Gdiplus::REAL)24, (Gdiplus::REAL)16);
-    g.DrawLine(&pen, cx - 7, cy + 3, cx + 7, cy + 3);
-    for (int i = 0; i < 3; ++i) g.DrawLine(&pen, cx - 7 + i * 6, cy - 3, cx - 4 + i * 6, cy - 3);
-}
 void icon_update(Graphics& g, float cx, float cy, Color c) {
     Pen pen(c, 2.0f);
     pen.SetStartCap(Gdiplus::LineCapRound);
@@ -317,10 +304,8 @@ void title_btn_rects(int W, RECT& mn, RECT& cl) {
 }
 
 void draw_titlebar(Graphics& g, int W) {
-    // app mark
-    round_fill(g, 16.0f, 12.0f, 20.0f, 20.0f, 6.0f, col(kAccent), col(kAccent));
-    tx(g, 12.0f, 12.0f, 20.0f, 20.0f, L"r1", 10.0f, true, col(RGB(8, 14, 26)), 1, 1);
-    tx(g, 44.0f, 8.0f, 300.0f, 28.0f, L"r1chess AI", 14.0f, true, col(kText), 0, 1);
+    // just the name, big and clear
+    tx(g, 20.0f, 6.0f, 400.0f, 32.0f, L"r1chess AI", 21.0f, true, col(kText), 0, 1);
 
     RECT mn, cl;
     title_btn_rects(W, mn, cl);
@@ -354,9 +339,8 @@ void draw_sidebar(Graphics& g, int H) {
     struct Tab { int id; Page page; void (*icon)(Graphics&, float, float, Color); };
     const Tab tabs[] = {{ID_TAB_HOME, P_HOME, icon_home},
                         {ID_TAB_TOGGLES, P_TOGGLES, icon_sliders},
-                        {ID_TAB_HOTKEYS, P_HOTKEYS, icon_keys},
                         {ID_TAB_UPDATES, P_UPDATES, icon_update}};
-    for (int i = 0; i < 4; ++i) {
+    for (int i = 0; i < 3; ++i) {
         float cy = 86.0f + i * 58.0f;
         RECT r{kSideW / 2 - 22, (int)cy - 22, kSideW / 2 + 22, (int)cy + 22};
         bool active = S.page == tabs[i].page;
@@ -452,55 +436,6 @@ void draw_toggles(Graphics& g, int W, int H) {
     }
 }
 
-// ---------------------------------------------------------------- HOTKEYS
-struct Field {
-    int id;
-    const wchar_t* label;
-    std::string value;
-};
-
-std::vector<Field> hotkey_fields() {
-    return {
-        {ID_HK_OVERLAY, L"Toggle overlay", S.cfg.hotkeys.toggle_overlay},
-        {ID_HK_ARROWS, L"Toggle best-move arrows", S.cfg.hotkeys.toggle_arrows},
-        {ID_HK_BAR, L"Toggle evaluation bar", S.cfg.hotkeys.toggle_bar},
-        {ID_HK_SELECT, L"Select board area", S.cfg.hotkeys.select_board},
-        {ID_HK_REANALYZE, L"Re-analyze now", S.cfg.hotkeys.reanalyze},
-        {ID_HK_QUIT, L"Quit overlay", S.cfg.hotkeys.quit_app},
-    };
-}
-
-void hotkey_rects(int W, int i, RECT& row, RECT& val) {
-    int x = kSideW + 24, w = W - x - 24;
-    int y = 126 + i * 60;
-    row = RECT{x, y, x + w, y + 50};
-    val = RECT{x + w - 240, y + 7, x + w - 12, y + 43};
-}
-
-void draw_hotkeys(Graphics& g, int W, int H) {
-    (void)H;
-    int x = kSideW + 24, w = W - x - 24;
-    tx(g, (float)x, 56.0f, (float)w, 32.0f, L"Hotkeys", 22.0f, true, col(kText), 0, 0);
-    tx(g, (float)x, 90.0f, (float)w, 20.0f, L"Global hotkeys. Click a value and type a key such as F8 or Ctrl+F8.",
-       13.0f, false, col(kDim), 0, 0);
-    auto fields = hotkey_fields();
-    for (int i = 0; i < (int)fields.size(); ++i) {
-        RECT row, val;
-        hotkey_rects(W, i, row, val);
-        round_fill(g, (float)row.left, (float)row.top, (float)(row.right - row.left), (float)(row.bottom - row.top),
-                   12.0f, col(S.hover == fields[i].id ? kPanel2 : kPanel), col(kEdge));
-        tx(g, (float)(row.left + 20), (float)row.top, 500.0f, (float)(row.bottom - row.top), fields[i].label, 14.5f,
-           true, col(kText), 0, 1);
-        round_fill(g, (float)val.left, (float)val.top, (float)(val.right - val.left), (float)(val.bottom - val.top),
-                   8.0f, col(kPanel2), col(kAccentSoft));
-        bool editing = S.edit && S.edit_id == fields[i].id;
-        if (!editing)
-            tx(g, (float)(val.left + 12), (float)val.top, (float)(val.right - val.left - 20),
-               (float)(val.bottom - val.top), ws(fields[i].value), 14.0f, false, col(kText), 0, 1);
-        S.hit[fields[i].id] = val;
-    }
-}
-
 // ---------------------------------------------------------------- UPDATES
 void draw_updates(Graphics& g, int W, int H) {
     (void)H;
@@ -574,7 +509,6 @@ void paint(HDC dc, int W, int H) {
     switch (S.page) {
         case P_HOME: draw_home(gr, W, H); break;
         case P_TOGGLES: draw_toggles(gr, W, H); break;
-        case P_HOTKEYS: draw_hotkeys(gr, W, H); break;
         case P_UPDATES: draw_updates(gr, W, H); break;
     }
 
@@ -589,63 +523,6 @@ void paint(HDC dc, int W, int H) {
 
 void repaint() {
     if (S.hwnd) InvalidateRect(S.hwnd, nullptr, FALSE);
-}
-
-// ---------------------------------------------------------------- edit control (hotkeys)
-void commit_edit() {
-    if (!S.edit) return;
-    wchar_t buf[128] = L"";
-    GetWindowTextW(S.edit, buf, 128);
-    std::string v = win::narrow(buf);
-    int id = S.edit_id;
-    DestroyWindow(S.edit);
-    S.edit = nullptr;
-    S.edit_id = 0;
-    if (v.empty()) { repaint(); return; }
-    switch (id) {
-        case ID_HK_OVERLAY: S.cfg.hotkeys.toggle_overlay = v; break;
-        case ID_HK_ARROWS: S.cfg.hotkeys.toggle_arrows = v; break;
-        case ID_HK_BAR: S.cfg.hotkeys.toggle_bar = v; break;
-        case ID_HK_SELECT: S.cfg.hotkeys.select_board = v; break;
-        case ID_HK_REANALYZE: S.cfg.hotkeys.reanalyze = v; break;
-        case ID_HK_QUIT: S.cfg.hotkeys.quit_app = v; break;
-        default: repaint(); return;
-    }
-    int vk = 0, mods = 0;
-    if (!cfg::parse_hotkey(v, vk, mods)) {
-        S.footer_msg = L"Hotkey not recognized: " + ws(v) + L" (examples: F8, Ctrl+F8, Shift+Q)";
-    } else {
-        cfg::save(win::config_path(), S.cfg);
-        S.footer_msg = L"Saved: " + ws(win::config_path());
-    }
-    repaint();
-}
-
-LRESULT CALLBACK edit_sub(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
-    if (msg == WM_KEYDOWN) {
-        if (wp == VK_RETURN) {
-            SetFocus(GetParent(h));
-            return 0;
-        }
-        if (wp == VK_ESCAPE) {
-            S.edit_id = 0;                 // cancel: ignore the text
-            SetFocus(GetParent(h));
-            return 0;
-        }
-    }
-    return DefSubclassProc(h, msg, wp, lp);
-}
-
-void begin_edit(int id, RECT r, const std::string& value) {
-    commit_edit();
-    S.edit_id = id;
-    S.edit = CreateWindowExW(0, L"EDIT", ws(value).c_str(), WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL, r.left + 8, r.top + 5,
-                             r.right - r.left - 16, r.bottom - r.top - 10, S.hwnd, (HMENU)(INT_PTR)9000, nullptr,
-                             nullptr);
-    SendMessageW(S.edit, WM_SETFONT, (WPARAM)S.f_edit, TRUE);
-    SendMessageW(S.edit, EM_SETSEL, 0, -1);
-    SetWindowSubclass(S.edit, edit_sub, 1, 0);
-    SetFocus(S.edit);
 }
 
 // ---------------------------------------------------------------- actions
@@ -698,29 +575,28 @@ void start_update_check() {
     S.progress = -1;
     repaint();
     std::thread([] {
+        // version.txt from the main branch: raw.githubusercontent.com has no API rate limit
+        // (the unauthenticated api.github.com call returns 403 "rate limit exceeded")
         std::string body, err, ver;
-        std::string url = std::string("https://api.github.com/repos/") + app::kRepo + "/releases/latest";
-        bool ok = http::get_string(url, body, &err) && app::parse_release_tag(body, ver);
+        std::string url = std::string("https://raw.githubusercontent.com/") + app::kRepo + "/main/version.txt";
+        bool ok = http::get_string(url, body, &err) && app::parse_version_txt(body, ver);
         if (!ok) {
             {
                 std::lock_guard<std::mutex> lk(S.mu);
-                S.upd_status = "Update check failed: " + (err.empty() ? std::string("no release info") : err);
+                S.upd_status = "Update check failed: " + (err.empty() ? std::string("bad version.txt") : err);
                 S.update_found = false;
             }
             PostMessageW(S.hwnd, WM_UPD, 2, 0);
             return;
         }
         bool newer = app::is_newer(ver, app::kAppVersion);
-        app::Release inst;
-        bool have_inst = newer && app::parse_installer_asset(body, ver, inst);
         {
             std::lock_guard<std::mutex> lk(S.mu);
             S.latest_version = ver;
-            S.update_found = newer && have_inst;
+            S.update_found = newer;
             if (!newer) S.upd_status = "You have the latest version (v" + std::string(app::kAppVersion) + ")";
-            else if (!have_inst) S.upd_status = "v" + ver + " is out, but the release has no installer asset";
             else S.upd_status = "Update available: v" + ver + " (installed v" + kAppVersion_() + ")";
-            if (S.update_found) S.installer = inst;
+            if (newer) S.installer = app::release_for_version(ver);
         }
         PostMessageW(S.hwnd, WM_UPD, S.update_found ? 1 : 0, 0);
     }).detach();
@@ -831,7 +707,6 @@ void click(int id) {
     switch (id) {
         case ID_TAB_HOME: S.page = P_HOME; break;
         case ID_TAB_TOGGLES: S.page = P_TOGGLES; break;
-        case ID_TAB_HOTKEYS: S.page = P_HOTKEYS; break;
         case ID_TAB_UPDATES: S.page = P_UPDATES; break;
         case ID_MIN: ShowWindow(S.hwnd, SW_MINIMIZE); return;
         case ID_CLOSE: PostMessageW(S.hwnd, WM_CLOSE, 0, 0); return;
@@ -856,21 +731,6 @@ void click(int id) {
         case ID_CHECK: start_update_check(); return;
         case ID_INSTALL: install_update(); return;
         case ID_AUTOCHECK: S.auto_check = !S.auto_check; break;
-        case ID_HK_OVERLAY:
-        case ID_HK_ARROWS:
-        case ID_HK_BAR:
-        case ID_HK_SELECT:
-        case ID_HK_REANALYZE:
-        case ID_HK_QUIT: {
-            auto fields = hotkey_fields();
-            int idx = id - ID_HK_OVERLAY;
-            if (idx >= 0 && idx < (int)fields.size()) {
-                RECT row, val;
-                hotkey_rects(W, idx, row, val);
-                begin_edit(id, val, fields[idx].value);
-            }
-            return;
-        }
         default: return;
     }
     repaint();
@@ -897,13 +757,6 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             EndPaint(h, &ps);
             return 0;
         }
-        case WM_CTLCOLOREDIT: {
-            HDC dc = (HDC)wp;
-            SetTextColor(dc, kAccent);
-            SetBkColor(dc, kPanel2);
-            if (!S.edit_brush) S.edit_brush = CreateSolidBrush(kPanel2);
-            return (LRESULT)S.edit_brush;
-        }
         case WM_NCHITTEST: {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
             ScreenToClient(h, &p);
@@ -921,13 +774,6 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;            // no maximize on a double click of the custom title bar
         case WM_LBUTTONDOWN: {
             POINT p{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
-            if (S.edit) {
-                RECT er;
-                GetWindowRect(S.edit, &er);
-                POINT sp{p.x, p.y};
-                ClientToScreen(h, &sp);
-                if (!PtInRect(&er, sp)) commit_edit();
-            }
             for (const auto& kv : S.hit)
                 if (PtInRect(&kv.second, p)) { click(kv.first); break; }
             return 0;
@@ -951,11 +797,6 @@ LRESULT CALLBACK wnd_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_MOUSELEAVE:
             if (S.hover) { S.hover = 0; repaint(); }
             return 0;
-        case WM_COMMAND: {
-            int id = LOWORD(wp), code = HIWORD(wp);
-            if (id == 9000 && code == EN_KILLFOCUS) { commit_edit(); repaint(); }
-            return 0;
-        }
         case WM_TIMER: {
             bool need_paint = false;
             if (S.running && S.proc && WaitForSingleObject(S.proc, 0) == WAIT_OBJECT_0) {
@@ -1008,7 +849,6 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE, LPSTR, int) {
         std::string sf = win::find_stockfish();
         if (!sf.empty()) S.cfg.engine.path = sf;
     }
-    S.f_edit = CreateFontW(-15, 0, 0, 0, FW_NORMAL, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0, L"Segoe UI");
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);

@@ -8,7 +8,7 @@
 
 namespace app {
 
-inline constexpr const char* kAppVersion = "4.1";
+inline constexpr const char* kAppVersion = "4.2";
 inline constexpr const char* kAppName = "r1chess AI";
 inline constexpr const char* kLauncherName = "r1chess AI";
 inline constexpr const char* kRepo = "haloquit32-lgtm/r1_ai_chess";
@@ -34,6 +34,10 @@ bool parse_release_json(const std::string& body, const std::string& preferred_as
 bool parse_installer_asset(const std::string& body, const std::string& version, Release& out);
 // Tag + version only (no assets needed): false when the JSON has no tag.
 bool parse_release_tag(const std::string& body, std::string& version);
+// version.txt from the main branch ("4.2\n"): no GitHub API, so no 403 rate limit.
+bool parse_version_txt(const std::string& body, std::string& version);
+// Direct release asset URLs for a version (installer + its .sha256 on github.com).
+Release release_for_version(const std::string& version);
 std::string sha256_hex(const void* data, size_t len);
 bool sha256_file(const std::string& path, std::string& hex_out);
 

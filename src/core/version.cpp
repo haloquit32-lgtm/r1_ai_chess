@@ -206,6 +206,29 @@ struct Sha256 {
 };
 }  // namespace
 
+bool parse_version_txt(const std::string& body, std::string& version) {
+    std::string t;
+    for (char c : body) {
+        if (std::isspace((unsigned char)c)) { if (!t.empty()) break; }
+        else t += c;
+    }
+    std::vector<int> nums;
+    if (t.empty() || !parse_version(t, nums)) return false;
+    version = t;
+    return true;
+}
+
+Release release_for_version(const std::string& version) {
+    Release r;
+    r.version = version;
+    r.tag = "v" + version;
+    std::string base = std::string("https://github.com/") + kRepo + "/releases/download/" + r.tag + "/";
+    r.asset_name = "ChessVLM-setup-" + version + ".exe";
+    r.asset_url = base + r.asset_name;
+    r.sha256 = "need:" + r.asset_url + ".sha256";
+    return r;
+}
+
 std::string sha256_hex(const void* data, size_t len) {
     Sha256 s;
     s.update(data, len);

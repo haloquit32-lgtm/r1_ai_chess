@@ -194,22 +194,18 @@ int run_live(HINSTANCE inst) {
 }
 
 int check_update_cli() {
-    std::string body, err;
-    std::string url = std::string("https://api.github.com/repos/") + kRepo + "/releases/latest";
-    if (!http::get_string(url, body, &err)) {
-        std::printf("update check failed: %s\n", err.c_str());
+    // version.txt from the main branch: no GitHub API, so no 403 rate limit
+    std::string body, err, ver;
+    std::string url = std::string("https://raw.githubusercontent.com/") + kRepo + "/main/version.txt";
+    if (!http::get_string(url, body, &err) || !parse_version_txt(body, ver)) {
+        std::printf("update check failed: %s\n", err.empty() ? "bad version.txt" : err.c_str());
         return 1;
     }
-    Release rel;
-    if (!parse_release_json(body, "ChessVLM-win64.zip", rel)) {
-        std::printf("no release asset found\n");
-        return 1;
-    }
-    if (is_newer(rel.version, kAppVersion)) {
-        std::printf("update available: v%s (current v%s)\n", rel.version.c_str(), kAppVersion);
+    if (is_newer(ver, kAppVersion)) {
+        std::printf("update available: v%s (current v%s)\n", ver.c_str(), kAppVersion);
         return 0;
     }
-    std::printf("up to date: v%s (latest v%s)\n", kAppVersion, rel.version.c_str());
+    std::printf("up to date: v%s (latest v%s)\n", kAppVersion, ver.c_str());
     return 0;
 }
 

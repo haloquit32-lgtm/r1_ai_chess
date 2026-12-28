@@ -1,4 +1,6 @@
-// config.hpp — settings file (chessvlm.ini): engine binds, hotkeys, board area.
+// config.hpp — settings file (chessvlm.ini): overlay switches and the board area.
+// No engine binds and no editable hotkeys: the engine runs with fixed defaults and the
+// hotkeys are fixed; everything the overlay draws is on by default.
 #pragma once
 
 #include <map>
@@ -7,7 +9,7 @@
 
 namespace cfg {
 
-struct EngineBinds {
+struct EngineBinds {        // fixed defaults, not user-configurable (no binds)
     std::string path;       // Stockfish executable
     int threads = 1;
     int hash_mb = 64;
@@ -17,7 +19,7 @@ struct EngineBinds {
     int skill = 20;         // 0..20
 };
 
-struct Hotkeys {
+struct Hotkeys {            // fixed defaults, not editable in the launcher
     std::string toggle_overlay = "F1";
     std::string toggle_arrows = "F2";
     std::string toggle_bar = "F3";
