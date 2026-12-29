@@ -3,6 +3,24 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.11.1 — the drag is a real drag (mouse move events)
+
+Auto-play moved the cursor with `SetCursorPos`, which only teleports the cursor: the browser
+receives no mouse-move messages, so the page saw "button down" on the piece and "button up" on
+the target square with nothing in between — a click, not a drag, and the piece was never
+picked up. Now every step of the path is a real mouse input event:
+
+* `WinMouse.move_to` sends `mouse_event(MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE |
+  MOUSEEVENTF_VIRTUALDESK, ...)` — the browser gets `pointermove` while the button is held,
+  and the coordinates are normalised over the whole virtual desktop (multi-monitor, DPI-aware
+  process: the same physical pixels as the screen grab);
+* `drag_move` is a hand-like press-and-hold: cursor on the piece → button DOWN → a
+  short pause → a grab move of at least 4 px towards the target (the first move with the
+  button held — a 0-px step never starts a drag in the browser) → the smooth path
+  (16 steps, 10 ms each) → a 70 ms hold on the target → button UP;
+* if input injection is blocked (an elevated browser: UIPI), the cursor still follows the path
+  through `SetCursorPos` instead of freezing in one spot.
+
 ## v3.11.0 — premoves and auto-play on a key
 
 While the opponent thinks, the app puts a premove on the board: the site plays it the moment his

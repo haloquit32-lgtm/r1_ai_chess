@@ -4,7 +4,10 @@ Live mode with ``--play`` writes Stockfish's best move on the board itself: the 
 the piece, the left button goes down, the cursor travels to the target square and the button
 is released - the same thing a human does.
 
-Windows: ``ctypes`` + ``SetCursorPos`` / ``mouse_event`` (no extra packages).
+Windows: ``ctypes`` + ``mouse_event`` (no extra packages).  Every move is a real mouse
+INPUT event (MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE): ``SetCursorPos`` only teleports the
+cursor, the browser gets no mouse-move messages, so the page saw a click (down on the piece,
+up on the target square, nothing in between) instead of a drag.
 Other systems: ``pyautogui`` if it is installed.  ``NullMouse`` only records the events
 (``--play-dry-run`` and the tests).
 """
@@ -41,18 +44,70 @@ class NullMouse(MouseBase):
         self.events.append(("up",))
 
 
-class WinMouse(MouseBase):
-    """Windows: the real cursor through ctypes (SetCursorPos + mouse_event)."""
+def win_normalize(x, y, vx=0, vy=0, vw=1920, vh=1080) -> tuple[int, int]:
+    """Screen pixels -> mouse_event absolute units (0..65535) over the virtual desktop.
 
+    Windows maps 0 and 65535 to the first and the last pixel of the desktop rectangle
+    (vx, vy, vw, vh = SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN).  Kept as a pure function so it can be tested off Windows.
+    """
+    vw = max(2, int(vw))
+    vh = max(2, int(vh))
+    nx = int(round((float(x) - float(vx)) * 65535.0 / (vw - 1)))
+    ny = int(round((float(y) - float(vy)) * 65535.0 / (vh - 1)))
+    return max(0, min(65535, nx)), max(0, min(65535, ny))
+
+
+class WinMouse(MouseBase):
+    """Windows: the real cursor and real input events through ctypes (mouse_event).
+
+    v3.11.1: movement is a mouse INPUT event, not SetCursorPos.  The page has to receive
+    mouse-move messages while the button is held - otherwise the browser reports "pointer
+    down" and "pointer up" with no motion between them and the site takes it for a click,
+    so the piece is never picked up.  MOUSEEVENTF_VIRTUALDESK maps the coordinates over the
+    whole virtual desktop (multi-monitor, DPI-aware process: physical pixels, same as mss).
+    """
+
+    MOUSEEVENTF_MOVE = 0x0001
     MOUSEEVENTF_LEFTDOWN = 0x0002
     MOUSEEVENTF_LEFTUP = 0x0004
+    MOUSEEVENTF_VIRTUALDESK = 0x4000
+    MOUSEEVENTF_ABSOLUTE = 0x8000
+
+    SM_XVIRTUALSCREEN = 76
+    SM_YVIRTUALSCREEN = 77
+    SM_CXVIRTUALSCREEN = 78
+    SM_CYVIRTUALSCREEN = 79
 
     def __init__(self):
         import ctypes
+        self._ct = ctypes
+
+        class _POINT(ctypes.Structure):         # Win32 POINT (LONG x, LONG y)
+            _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+        self._POINT = _POINT
         self._u = ctypes.windll.user32
 
+    def desk_rect(self) -> tuple[int, int, int, int]:
+        """The virtual desktop rectangle in physical pixels: (x, y, width, height)."""
+        u = self._u
+        return (int(u.GetSystemMetrics(self.SM_XVIRTUALSCREEN)),
+                int(u.GetSystemMetrics(self.SM_YVIRTUALSCREEN)),
+                int(u.GetSystemMetrics(self.SM_CXVIRTUALSCREEN)),
+                int(u.GetSystemMetrics(self.SM_CYVIRTUALSCREEN)))
+
     def move_to(self, x, y):
-        self._u.SetCursorPos(int(round(float(x))), int(round(float(y))))
+        px, py = int(round(float(x))), int(round(float(y)))
+        nx, ny = win_normalize(px, py, *self.desk_rect())
+        self._u.mouse_event(self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE
+                            | self.MOUSEEVENTF_VIRTUALDESK, nx, ny, 0, 0)
+        # input injection is blocked when the target window runs elevated (UIPI) - then the
+        # cursor did not move at all.  SetCursorPos is never blocked, so the cursor still
+        # follows the path instead of freezing in one spot.
+        pt = self._POINT()
+        if (not self._u.GetCursorPos(self._ct.byref(pt))
+                or abs(pt.x - px) > 3 or abs(pt.y - py) > 3):
+            self._u.SetCursorPos(px, py)
 
     def button_down(self):
         self._u.mouse_event(self.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -110,18 +165,22 @@ def make_mouse(dry_run: bool = False):
         return None
 
 
-def drag_move(mouse, p_from, p_to, steps: int = 12, step_ms: float = 9.0,
-              hold_ms: float = 55.0, pre_ms: float = 70.0) -> bool:
+def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 10.0,
+              hold_ms: float = 70.0, pre_ms: float = 90.0, grab_px: float = 4.0) -> bool:
     """Press the button on `p_from`, drag to `p_to`, release. True when the events were sent.
 
-    The cursor moves with a smooth start/stop (a hand-like path), the button is held a little
-    before and after the drag, and is always released in `finally` - a stuck button is worse
+    The same thing a hand does: cursor on the piece, button DOWN, a short pause, a grab move
+    of a few pixels towards the target (the site starts the drag on the first mouse move with
+    the button held - a move of 0 px never starts it), the smooth path, a short hold on the
+    target, button UP.  The button is always released in `finally` - a stuck button is worse
     than a failed drag.
     """
     if mouse is None:
         return False
     x0, y0 = float(p_from[0]), float(p_from[1])
     x1, y1 = float(p_to[0]), float(p_to[1])
+    dx, dy = x1 - x0, y1 - y0
+    dist = (dx * dx + dy * dy) ** 0.5
     pressed = False
     try:
         mouse.move_to(x0, y0)
@@ -132,9 +191,14 @@ def drag_move(mouse, p_from, p_to, steps: int = 12, step_ms: float = 9.0,
         for i in range(1, steps + 1):
             t = i / steps
             e = t * t * (3 - 2 * t)                 # smoothstep: slow start, slow finish
-            mouse.move_to(x0 + (x1 - x0) * e, y0 + (y1 - y0) * e)
+            if i == 1 and dist > 1.0:
+                # the grab: the first move with the button held is at least `grab_px` long.
+                # A tiny first step (smoothstep starts at ~1% of the path) can stay below
+                # the browser's drag start, and then the whole path is a "click and hover".
+                e = max(e, min(1.0, grab_px / dist))
+            mouse.move_to(x0 + dx * e, y0 + dy * e)
             time.sleep(max(0.0, step_ms / 1000.0))
-        time.sleep(max(0.0, hold_ms / 1000.0))
+        time.sleep(max(0.0, hold_ms / 1000.0))      # settle on the target before the drop
         return True
     finally:
         if pressed:

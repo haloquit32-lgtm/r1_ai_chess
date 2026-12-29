@@ -33,7 +33,8 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 
 from boardvlm import hotkeys, live, premove as pm, synth  # noqa: E402
-from boardvlm.autoplay import NullMouse  # noqa: E402
+from boardvlm import autoplay as ap  # noqa: E402
+from boardvlm.autoplay import NullMouse, drag_move  # noqa: E402
 from boardvlm.cnn_vision import CnnVision  # noqa: E402
 from test_pipeline import ENGINE  # noqa: E402
 
@@ -609,6 +610,94 @@ def test_dry_run_premove_spends_no_attempt():
         sess.close()
 
 
+# --------------------------------------------------------------------------- 8. the real drag
+def test_drag_is_press_hold_move_release():
+    print("\n[v3.11.1] the drag is press -> hold -> grab move -> path -> hold -> release")
+    m = NullMouse()
+    ok = drag_move(m, (200, 200), (200, 600), steps=8, step_ms=0, hold_ms=0, pre_ms=0)
+    ev = m.events
+    assert ok
+    assert ev[0] == ("move", 200, 200) and ev[1] == ("down",), ev[:3]
+    assert ev[-1] == ("up",), ev[-2:]
+    down = [i for i, e in enumerate(ev) if e[0] == "down"]
+    up = [i for i, e in enumerate(ev) if e[0] == "up"]
+    assert len(down) == 1 and len(up) == 1 and down[0] < up[0]
+    held = ev[down[0] + 1:up[0]]                     # the moves WITH the button held
+    assert held and all(e[0] == "move" for e in held), held[:3]
+    gx, gy = held[0][1], held[0][2]
+    assert ((gx - 200) ** 2 + (gy - 200) ** 2) ** 0.5 >= 4.0, held[0]
+    assert held[-1] == ("move", 200, 600), held[-1]
+    # a short distance: the grab is clamped to the target (never overshoots it)
+    m2 = NullMouse()
+    drag_move(m2, (10, 10), (12, 10), steps=4, step_ms=0, hold_ms=0, pre_ms=0)
+    pts = [e for e in m2.events if e[0] == "move"]
+    assert all(e[1] <= 12 for e in pts), pts
+    assert pts[-1] == ("move", 12, 10), pts[-1]
+    print("   down -> the first held move is a 4+ px grab -> the path ends exactly on the target -> up")
+
+
+def test_win_mouse_moves_with_input_events():
+    print("\n[v3.11.1] WinMouse: real mouse MOVE events (not SetCursorPos), fallback when blocked")
+    import ctypes
+
+    class _P(ctypes.Structure):
+        _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
+
+    class _U:
+        def __init__(self):
+            self.calls = []
+            self.x = self.y = 0
+            self.blocked = False
+
+        def GetSystemMetrics(self, i):
+            return {76: 0, 77: 0, 78: 1920, 79: 1080}[i]
+
+        def mouse_event(self, flags, dx, dy, data, extra):
+            self.calls.append((flags, dx, dy))
+            if flags & ap.WinMouse.MOUSEEVENTF_MOVE and not self.blocked:
+                self.x = round(dx * 1919 / 65535)
+                self.y = round(dy * 1079 / 65535)
+
+        def GetCursorPos(self, ref):
+            ref._obj.x, ref._obj.y = self.x, self.y
+            return 1
+
+        def SetCursorPos(self, x, y):
+            self.calls.append(("SetCursorPos", x, y))
+            self.x, self.y = x, y
+            return 1
+
+    wm = ap.WinMouse.__new__(ap.WinMouse)
+    wm._ct = ctypes
+    wm._POINT = _P
+    wm._u = u = _U()
+
+    wm.move_to(960, 540)
+    flags, nx, ny = u.calls[-1]
+    assert flags == (ap.WinMouse.MOUSEEVENTF_MOVE | ap.WinMouse.MOUSEEVENTF_ABSOLUTE
+                     | ap.WinMouse.MOUSEEVENTF_VIRTUALDESK), hex(flags)
+    assert abs(nx - 32768) < 40 and abs(ny - 32768) < 40, (nx, ny)
+    assert not any(c[0] == "SetCursorPos" for c in u.calls), "SetCursorPos must not be the way"
+
+    # the drag itself: move, DOWN, moves with the button held, UP
+    u.calls.clear()
+    drag_move(wm, (100, 100), (400, 400), steps=3, step_ms=0, hold_ms=0, pre_ms=0)
+    seq = [c[0] for c in u.calls]
+    assert seq[0] == (ap.WinMouse.MOUSEEVENTF_MOVE | ap.WinMouse.MOUSEEVENTF_ABSOLUTE
+                      | ap.WinMouse.MOUSEEVENTF_VIRTUALDESK), hex(seq[0])
+    assert ap.WinMouse.MOUSEEVENTF_LEFTDOWN in seq and seq[-1] == ap.WinMouse.MOUSEEVENTF_LEFTUP
+    i_down = seq.index(ap.WinMouse.MOUSEEVENTF_LEFTDOWN)
+    assert i_down < seq.index(ap.WinMouse.MOUSEEVENTF_LEFTUP)
+    assert sum(1 for f in seq[i_down + 1:-1] if f & ap.WinMouse.MOUSEEVENTF_MOVE) == 3, seq
+
+    # input injection blocked (an elevated browser): the cursor still follows the path
+    u.blocked = True
+    u.calls.clear()
+    wm.move_to(300, 200)
+    assert ("SetCursorPos", 300, 200) in u.calls, u.calls
+    print("   move = MOVE|ABSOLUTE|VIRTUALDESK; down/up = button events; blocked -> SetCursorPos")
+
+
 def main() -> int:
     test_detect_premove_any_position()
     test_mate_premove_forced()
@@ -628,6 +717,8 @@ def main() -> int:
     test_no_premove_on_a_finished_game()
     test_premove_restored_when_the_tint_names_his_move()
     test_dry_run_premove_spends_no_attempt()
+    test_drag_is_press_hold_move_release()
+    test_win_mouse_moves_with_input_events()
     print("\nV3.11 TESTS PASSED")
     return 0
 
