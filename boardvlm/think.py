@@ -120,14 +120,20 @@ def castling_candidates(board: chess.Board):
 
 def find_move(before: chess.Board, after: chess.Board):
     """(san, move) of the move that turns `before` into `after`; (None, None) if there is none."""
+    target = after.board_fen()
+    # v3.9: a candidate move has to touch a square whose piece differs - the loop used to
+    # copy + push + format every legal move (~3 ms per move on the live path)
+    diff = {sq for sq in chess.SQUARES if before.piece_at(sq) != after.piece_at(sq)}
     for mv in before.legal_moves:
+        if mv.from_square not in diff and mv.to_square not in diff:
+            continue
         nb = before.copy()
         nb.push(mv)
-        if nb.board_fen() == after.board_fen():
+        if nb.board_fen() == target:
             return before.san(mv), mv
     # castling: the tracked board has no castling rights, so O-O is not in legal_moves
     for after_c, san, mv in castling_candidates(before):
-        if after_c.board_fen() == after.board_fen():
+        if after_c.board_fen() == target:
             return san, mv
     return None, None
 

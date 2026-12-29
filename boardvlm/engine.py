@@ -32,6 +32,7 @@ class Stockfish:
         self.set_option("Hash", hash_mb)
         self._send("isready")
         self._read_until("readyok")
+        self._multipv: int | None = None      # v3.9: MultiPV is only sent when it changes
 
     def alive(self) -> bool:
         """False when the engine process has already exited (crash, killed, killed by the OS)."""
@@ -87,6 +88,13 @@ class Stockfish:
 
     def set_option(self, name: str, value) -> None:
         self._send(f"setoption name {name} value {value}")
+        if name.lower() == "multipv":
+            self._multipv = int(value)
+
+    def _set_multipv(self, multipv: int) -> None:
+        """Send MultiPV only when it really changes (v3.9: one UCI command less per move)."""
+        if self._multipv != int(multipv):
+            self.set_option("MultiPV", int(multipv))
 
     def new_game(self) -> None:
         self._send("ucinewgame")
@@ -96,7 +104,7 @@ class Stockfish:
                 multipv: int = 3, nodes: int | None = None) -> dict:
         """Search `fen`, return best move + up to `multipv` principal variations."""
         self.new_game()
-        self._send(f"setoption name MultiPV value {multipv}")
+        self._set_multipv(multipv)
         self._send(f"position fen {fen}")
 
         go = "go"
@@ -144,11 +152,17 @@ class Stockfish:
         `new_game=False` keeps the transposition table (positions of one game overlap, so the
         first reported depth is higher right away).
         """
+        # v3.9: one write for the whole preamble instead of three write+flush pairs, and no
+        # `setoption name MultiPV` when the value did not change (it is the same every move)
+        cmd = []
         if new_game:
-            self.new_game()
-        self._send(f"setoption name MultiPV value {multipv}")
-        self._send(f"position fen {fen}")
-        self._send("go infinite")
+            cmd.append("ucinewgame")
+        if self._multipv != int(multipv):
+            cmd.append(f"setoption name MultiPV value {int(multipv)}")
+            self._multipv = int(multipv)
+        cmd.append(f"position fen {fen}")
+        cmd.append("go infinite")
+        self._send("\n".join(cmd))
 
     def iter_updates(self):
         """Yield parsed `info` dicts as the search deepens; stops after `bestmove`.

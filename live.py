@@ -221,7 +221,8 @@ def main() -> int:
                    help="resize the board image to this many px before sending to Ollama (0 = off; 512 = fewer vision tokens, faster)")
     p.add_argument("--no-local", dest="local_moves", action="store_false", default=True,
                    help="disable the fast local move detection (always ask the VLM)")
-    p.add_argument("--threads", type=int, default=2)
+    p.add_argument("--threads", type=int, default=None,
+                   help="Stockfish threads (default: 2, or up to 4 on a bigger CPU)")
     p.add_argument("--hash", type=int, default=64)
     p.add_argument("--wait", dest="wait", action="store_true", default=True,
                    help="if Ollama / the model is not ready, wait for it instead of exiting (default)")
@@ -250,6 +251,9 @@ def main() -> int:
     p.add_argument("--exit-hotkey", default="ctrl+alt+q",
                    help="global key that closes the program (Windows, '' = off)")
     a = p.parse_args()
+    if not a.threads:
+        # v3.9: a search on 4 threads reaches depth 12 sooner than on 2
+        a.threads = max(2, min(4, os.cpu_count() or 2))
     think.set_lang(getattr(a, "lang", "en"))
 
     # --- v3.6: --update-now is a standalone command, no engine/screen needed ---
@@ -540,6 +544,8 @@ def main() -> int:
     if isinstance(overlay, live.TkOverlay):
         overlay.tick_hook = _poll_update
 
+    # v3.9: 1 ms timer resolution - the 20 ms poll really is 20 ms (not 31 ms)
+    live.begin_high_res_timer()
     try:
         if isinstance(overlay, live.TkOverlay):
             overlay.attach(session)
@@ -552,6 +558,7 @@ def main() -> int:
             session.close()
         except Exception:  # noqa: BLE001
             pass
+        live.end_high_res_timer()
         for obj in (hotkey, exit_hotkey):
             if obj is not None:
                 try:

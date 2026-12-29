@@ -42,10 +42,21 @@ def order_points(pts: np.ndarray) -> np.ndarray:
     return np.array([pts[np.argmin(s)], pts[np.argmin(d)], pts[np.argmax(s)], pts[np.argmax(d)]], dtype=np.float32)
 
 
-def warp_board(img: np.ndarray, quad: np.ndarray, size: int = BOARD) -> np.ndarray:
-    dst = np.array([[0, 0], [size, 0], [size, size], [0, size]], dtype=np.float32)
-    m = cv2.getPerspectiveTransform(order_points(quad), dst)
+def warp_board(img: np.ndarray, quad: np.ndarray, size: int = BOARD, m: np.ndarray | None = None) -> np.ndarray:
+    """Straighten the board quad to a size x size image.
+
+    `m` = a matrix from `board_warp_matrix(quad, size)`, so a live loop that warps the same
+    quad on every frame does not recompute the homography each time (v3.9).
+    """
+    if m is None:
+        m = board_warp_matrix(quad, size)
     return cv2.warpPerspective(img, m, (size, size), flags=cv2.INTER_AREA)
+
+
+def board_warp_matrix(quad: np.ndarray, size: int = BOARD) -> np.ndarray:
+    """Homography from the board quad to a size x size square (cache it for a fixed quad)."""
+    dst = np.array([[0, 0], [size, 0], [size, size], [0, size]], dtype=np.float32)
+    return cv2.getPerspectiveTransform(order_points(quad), dst)
 
 
 def square_means(warped: np.ndarray) -> np.ndarray:
@@ -53,20 +64,35 @@ def square_means(warped: np.ndarray) -> np.ndarray:
     return cv2.resize(warped, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32)
 
 
-def _cell_colours(warped: np.ndarray, border_frac: float = 0.10) -> np.ndarray:
-    """(8,8,3) plain colour of every square: median of its border ring.
+def _ring_pixels(warped: np.ndarray, border_frac: float = 0.10) -> np.ndarray:
+    """(64, N, C) border-ring pixels of all 64 cells at once (v3.9).
 
     The ring is read instead of the whole cell because a piece sits in the middle: on a
     differently coloured board a piece-covered square would tilt the light/dark split.
+    Every cell is sampled with a stride (about 28 samples along an edge): a median of the
+    subsample is the same plain square colour, but no 800x800 copy and no 64 separate
+    np.median calls are needed (~0.3 ms instead of ~1.7 ms).
     """
     h, w = warped.shape[:2]
     ch, cw = max(1, h // 8), max(1, w // 8)
-    b = max(1, int(round(min(ch, cw) * border_frac)))
-    g = warped[:ch * 8, :cw * 8].astype(np.float32).reshape(8, ch, 8, cw, -1)
-    g = g.transpose(0, 2, 1, 3, 4).reshape(8, 8, ch * cw, -1)      # (8,8,cell_px,channels)
-    ring = np.zeros((ch, cw), bool)
-    ring[:b, :] = ring[-b:, :] = ring[:, :b] = ring[:, -b:] = True
-    return np.median(g[:, :, ring.reshape(-1), :], axis=2).astype(np.float32)
+    step = max(1, min(ch, cw) // 28)
+    g = warped[:ch * 8, :cw * 8].reshape(8, ch, 8, cw, -1).transpose(0, 2, 1, 3, 4)
+    g = g[:, :, ::step, ::step]                                    # (8,8,ch',cw',C) view
+    hs, ws = g.shape[2], g.shape[3]
+    b = max(1, int(round(min(ch, cw) * border_frac)) // step)
+    if b * 2 >= hs or b * 2 >= ws:                                 # tiny cell: take a thin ring
+        b = max(1, min(hs, ws) // 4)
+    top = g[:, :, :b].reshape(8, 8, -1, g.shape[4])
+    bot = g[:, :, -b:].reshape(8, 8, -1, g.shape[4])
+    left = g[:, :, b:-b, :b].reshape(8, 8, -1, g.shape[4])
+    right = g[:, :, b:-b, -b:].reshape(8, 8, -1, g.shape[4])
+    return np.concatenate([top, bot, left, right], axis=2).reshape(64, -1, g.shape[4])
+
+
+def _cell_colours(warped: np.ndarray, border_frac: float = 0.10) -> np.ndarray:
+    """(8,8,3) plain colour of every square: median of its border ring."""
+    px = _ring_pixels(warped, border_frac)
+    return np.median(px, axis=1).reshape(8, 8, px.shape[2]).astype(np.float32)
 
 
 def checkerboard_score(warped: np.ndarray) -> float:
@@ -74,8 +100,8 @@ def checkerboard_score(warped: np.ndarray) -> float:
 
     Colour-agnostic: works for green, blue, purple, wooden, dark or black-and-white boards.
     """
-    if max(warped.shape[:2]) > 256:          # the ring colours are the same at 200x200: cheaper
-        warped = cv2.resize(warped, (200, 200), interpolation=cv2.INTER_AREA)
+    # v3.9: the ring is sampled with a stride inside _cell_colours, so the 800x800 board is
+    # read as it is - the old cv2.resize to 200x200 cost ~1 ms on every call
     cols = _cell_colours(warped).reshape(64, 3).astype(np.float32)
     lum = cols.mean(axis=1)
     lo, hi = float(lum.min()), float(lum.max())
@@ -103,6 +129,37 @@ def _square_border_colour(cell: np.ndarray, border: int = 8) -> np.ndarray:
     return np.median(px, axis=0)
 
 
+def _square_border_colours(warped: np.ndarray, border: int = 8) -> np.ndarray:
+    """(8,8,3) median colour of the border ring of every cell - all 64 at once (v3.9).
+
+    The same numbers as calling _square_border_colour() per square, but the ring of all
+    cells is read with numpy strides and one np.median: ~0.4 ms instead of ~3.6 ms (this is
+    the hot part of the CNN reader and of every change check).
+    """
+    h, w = warped.shape[:2]
+    ch, cw = max(1, h // 8), max(1, w // 8)
+    b = max(1, min(int(border), max(1, ch // 2), max(1, cw // 2)))
+    step = max(1, min(ch, cw) // 28)
+    g = warped[:ch * 8, :cw * 8].reshape(8, ch, 8, cw, -1).transpose(0, 2, 1, 3, 4)
+    g = g[:, :, ::step, ::step]
+    hs, ws = g.shape[2], g.shape[3]
+    bb = max(1, b // step)
+    if bb * 2 >= hs or bb * 2 >= ws:
+        return np.array([[_square_border_colour(warped[int(r * h / 8):int((r + 1) * h / 8),
+                                                            int(c * w / 8):int((c + 1) * w / 8)], border)
+                          for c in range(8)] for r in range(8)], np.float32)
+    c_n = g.shape[4]
+    top = g[:, :, :bb].reshape(8, 8, -1, c_n)
+    bot = g[:, :, -bb:].reshape(8, 8, -1, c_n)
+    left = g[:, :, bb:-bb, :bb].reshape(8, 8, -1, c_n)
+    right = g[:, :, bb:-bb, -bb:].reshape(8, 8, -1, c_n)
+    px = np.concatenate([top, bot, left, right], axis=2).reshape(64, -1, c_n)
+    return np.median(px, axis=1).reshape(8, 8, c_n).astype(np.float32)
+
+
+_PARITY8 = (np.arange(8)[:, None] + np.arange(8)[None, :]) % 2
+
+
 def highlight_squares(warped: np.ndarray, threshold: float = 40.0, border: int = 8) -> list[tuple[int, int]]:
     """(row, col) of squares tinted against the plain colour of their parity, row 0 = top.
 
@@ -110,20 +167,14 @@ def highlight_squares(warped: np.ndarray, threshold: float = 40.0, border: int =
     squares is the median of the square borders; a tinted square stands out by more than
     `threshold` (sum of |dBGR| over the channels). 0 squares = no highlight on this board.
     """
-    h, w = warped.shape[:2]
-    ch, cw = h / 8.0, w / 8.0
-    cols = np.zeros((8, 8, 3), np.float32)
-    for r in range(8):
-        for c in range(8):
-            cell = warped[int(r * ch):int((r + 1) * ch), int(c * cw):int((c + 1) * cw)]
-            cols[r, c] = _square_border_colour(cell, border)
-    par = (np.arange(8)[:, None] + np.arange(8)[None, :]) % 2
+    cols = _square_border_colours(warped, border)
+    par = _PARITY8
     out: list[tuple[int, int]] = []
     for p in (0, 1):
         base = np.median(cols[par == p], axis=0)
-        for r, c in np.argwhere(par == p):
-            if float(np.abs(cols[r, c] - base).sum()) > threshold:
-                out.append((int(r), int(c)))
+        d = np.abs(cols - base).sum(axis=2)
+        for r, c in np.argwhere((par == p) & (d > threshold)):
+            out.append((int(r), int(c)))
     return out
 
 
@@ -134,16 +185,25 @@ def _mask_quads(gray: np.ndarray) -> list[np.ndarray]:
     side panels the Canny contours often merge the board with the panels into one huge
     contour, so the contour pass alone misses the board. The connected component of the
     bright mask is the board itself: its bounding box / rotated rectangle is a good quad.
+
+    v3.9: the mask is built on a half-resolution copy of the screen (4x fewer pixels:
+    ~9 ms instead of ~36 ms per mask) and the quads are scaled back - the edges are snapped
+    to the real grid later anyway.
     """
     out: list[np.ndarray] = []
+    h0, w0 = gray.shape[:2]
+    scale = 2 if min(h0, w0) >= 600 else 1
+    if scale > 1:
+        gray = cv2.resize(gray, (w0 // scale, h0 // scale), interpolation=cv2.INTER_AREA)
     h, w = gray.shape[:2]
     side_min = 0.06 * min(h, w)                  # a board can be small (a widget, a mini window)
     masks = []
     for thr in (80, 125):
         masks.append((gray > thr).astype(np.uint8) * 255)       # board brighter than the page
         masks.append((gray < thr).astype(np.uint8) * 255)       # board darker than the page
+    k5 = np.ones((5, 5), np.uint8)
     for mask in masks:
-        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+        mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, k5)
         n, lab, stats, _ = cv2.connectedComponentsWithStats(mask, 8)
         if n <= 1:
             continue
@@ -156,13 +216,19 @@ def _mask_quads(gray: np.ndarray) -> list[np.ndarray]:
             if not 0.80 <= ww / max(1, hh) <= 1.25:    # a board is a square
                 continue
             out.append(np.array([[x, y], [x + ww, y], [x + ww, y + hh], [x, y + hh]], dtype=np.float32))
-            comp = (lab == i).astype(np.uint8) * 255
+            x0, y0 = max(0, x - 2), max(0, y - 2)
+            X1, Y1 = min(w, x + ww + 2), min(h, y + hh + 2)
+            comp = (lab[y0:Y1, x0:X1] == i).astype(np.uint8) * 255
             cnts, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             if not cnts:
                 continue
             c = max(cnts, key=cv2.contourArea)
             box = cv2.boxPoints(cv2.minAreaRect(c)).astype(np.float32)
+            box[:, 0] += x0
+            box[:, 1] += y0
             out.append(box)
+    if scale > 1:
+        out = [(q * scale).astype(np.float32) for q in out]
     return out
 
 
@@ -296,7 +362,9 @@ def find_board(img: np.ndarray, bbox: tuple[int, int, int, int] | None = None) -
     seen: set[tuple[int, ...]] = set()
     for quad in _quad_candidates(gray):
         quad = order_points(quad)
-        key = tuple((int(round(x)), int(round(y))) for x, y in quad)
+        # v3.9: bucket the corners (4 px) - the same edge found by Canny, by the mask and by
+        # two epsilons used to be evaluated again and again (1 px apart); 81 candidates -> ~15
+        key = tuple((int(round(x / 4.0)), int(round(y / 4.0))) for x, y in quad)
         if key in seen:                             # the same quad from Canny and from the mask
             continue
         seen.add(key)

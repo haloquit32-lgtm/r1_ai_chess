@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 
 import chess
 import cv2
@@ -21,6 +22,43 @@ from . import cv_board, synth
 from .vision import BaseVision
 
 WEIGHTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "cnn.npz")
+
+# v3.9: per-thread scratch buffers for the 3x3 "same" convolution. The network is tiny but the
+# im2col buffer is ~4 MB, and allocating + freeing it on every layer of every board was a
+# measurable part of the read (~25% of _forward). Buffers are per-thread because read_labels()
+# is called both from the UI loop and from the analysis worker.
+_WORKSPACE = threading.local()
+
+
+def _conv_into(x: np.ndarray, w: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """3x3 'same' convolution: (N,C,H,W) -> (N,F,H,W), bit-exact copy of CnnVision._conv.
+
+    Same arithmetic (one matmul over the im2col columns), but the padded input, the column
+    buffer and the output are reused between calls.
+    """
+    n, c, h, wd = x.shape
+    f = w.shape[0]
+    key = (n, c, h, wd, f)
+    store = getattr(_WORKSPACE, "buffers", None)
+    if store is None:
+        store = _WORKSPACE.buffers = {}
+    buf = store.get(key)
+    if buf is None or buf[0].dtype != np.float32:
+        buf = store[key] = (np.zeros((n, c, h + 2, wd + 2), np.float32),
+                            np.empty((n, 9 * c, h * wd), np.float32),
+                            np.empty((n, f, h * wd), np.float32))
+    xp, col, out = buf
+    xp[:, :, 1:-1, 1:-1] = x
+    k = 0
+    for c0 in range(c):
+        for i in range(3):
+            for j in range(3):
+                col[:, k] = xp[:, c0, i:i + h, j:j + wd].reshape(n, h * wd)
+                k += 1
+    np.matmul(w.reshape(f, -1), col, out=out)
+    out = out.reshape(n, f, h, wd)
+    out += b[None, :, None, None]
+    return out
 
 # class indices in synth.CLASSES = ".PNBRQKpnbrqk"
 _KING_WHITE, _KING_BLACK = 6, 12
@@ -63,10 +101,11 @@ class CnnVision(BaseVision):
         """cells (N, s, s, 3) uint8 -> (piece logits (N, 13), highlight logits (N,) or None)."""
         x = np.ascontiguousarray(cells.astype(np.float32).transpose(0, 3, 1, 2) / 127.5 - 1.0)
         p = self.p
-        h = self._conv(x, p["W1"], p["b1"])
+        # v3.9: cached scratch buffers (same numbers; the returned view is consumed at once)
+        h = _conv_into(x, p["W1"], p["b1"])
         h = np.maximum(h, 0)
         h = self._pool(h)
-        h = self._conv(h, p["W2"], p["b2"])
+        h = _conv_into(h, p["W2"], p["b2"])
         h = np.maximum(h, 0)
         h = self._pool(h)
         flat = h.reshape(h.shape[0], -1)
@@ -140,7 +179,9 @@ class CnnVision(BaseVision):
                 hl_mask = hl_mask.reshape(8, 8)
         # whose move: the site tints the two squares of the last move; the square that still
         # holds a piece tells which colour just moved (works in the screen orientation)
-        self.last_turn = self._turn_from_highlight(warped, labels, hl_mask)
+        # v3.9: the geometric highlight read is done ONCE and passed on - _turn_from_highlight
+        # used to call highlight_squares() again (two 3.5 ms calls per board)
+        self.last_turn = self._turn_from_highlight(warped, labels, hl_mask, geom_cells=geom_cells)
         flipped = self._decide_flipped(labels)
         self.last_flipped = flipped
         if flipped:
@@ -294,7 +335,8 @@ class CnnVision(BaseVision):
 
     @staticmethod
     def _turn_from_highlight(warped: np.ndarray, labels: np.ndarray,
-                             hl_mask: np.ndarray | None = None) -> str | None:
+                             hl_mask: np.ndarray | None = None,
+                             geom_cells: list[tuple[int, int]] | None = None) -> str | None:
         """Side to move from the last-move highlight.
 
         The site tints exactly two squares: `from` (now empty) and `to` (the piece that just
@@ -304,11 +346,11 @@ class CnnVision(BaseVision):
         """
         cells: list[tuple[int, int]] | None = None
         cnn_cells = [tuple(map(int, x)) for x in np.argwhere(hl_mask)] if hl_mask is not None else []
-        geom_cells: list[tuple[int, int]] = []
-        try:
-            geom_cells = cv_board.highlight_squares(warped)
-        except Exception:  # noqa: BLE001 - a guess, never break recognition
-            geom_cells = []
+        if geom_cells is None:              # v3.9: read_labels() passes its own result in
+            try:
+                geom_cells = cv_board.highlight_squares(warped)
+            except Exception:  # noqa: BLE001 - a guess, never break recognition
+                geom_cells = []
         if len(geom_cells) == 2:
             cells = geom_cells
         elif len(cnn_cells) == 2:

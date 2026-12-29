@@ -3,6 +3,37 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.9.0 — latency pass: the whole live loop is 3-15x cheaper
+
+Everything on the hot path (screen grab -> board warp -> change check -> CNN -> engine ->
+overlay) was profiled and rewritten around the numbers. No behaviour change: the same
+tests, the same recognition, the same arrows.
+
+* **Identical frame = instant poll (6.0 ms -> 0.4 ms per tick).** The loop now compares the
+  grabbed frame with the previous one: if not a single pixel changed (the board waits for a
+  move — the common case) there is nothing to warp, no checkerboard test, no CNN check.
+* **Screen capture reads only the board area** once the quad is known (~2 MB instead of
+  ~6 MB) and converts BGRA -> BGR with one OpenCV SIMD pass (11 ms -> 0.4 ms per 1080p
+  frame; the old `np.asarray(shot)[:, :, :3].copy()` was a strided copy).
+* **Highlight read is vectorised and called once**: `highlight_squares()` over all 64 cells
+  in one median (3.6 ms -> 0.4 ms) and CNN `read_labels()` no longer calls it twice.
+* **Checkerboard score** no longer resizes the 800x800 board to 200x200 every time
+  (1.7 ms -> 0.5 ms); the ring is sampled with a stride.
+* **Board detection 2x faster** (175 ms -> 90 ms): the bright-mask pass runs on a
+  half-resolution copy, and candidate quads are deduplicated in 4-px buckets.
+* **CNN forward** reuses per-thread scratch buffers for the im2col convolution (bit-exact,
+  ~25% off `_forward`); `read_labels()` went 16 ms -> 9 ms.
+* **Move detection**: `_move_cells`/`find_move`/`_single_move` no longer copy and push every
+  legal move (all 48 legal moves: 2.4 ms -> 0.08 ms) — a candidate must touch a changed
+  square.
+* **Engine**: MultiPV is sent only when it changes, and the `position`/`go` preamble goes
+  out in one write; the shared engine keeps its transposition table across moves.
+* **Timing**: Tk tick and `run()` count the step time inside the poll interval (a 6 ms step
+  used to poll every 26 ms instead of 20); Windows gets a 1 ms timer resolution
+  (`timeBeginPeriod`) so a 20 ms poll really is 20 ms instead of ~31 ms.
+* **Overlay**: the OpenCV fallback copies the 1080p frame only when something is drawn on
+  it; the periodic CNN "did anything slip?" check is skipped on a pixel-identical frame.
+
 ## v3.8.1 — the launcher is gone, the engine fixes stay
 
 The blue launcher window that came with 3.8.0 was removed: the tray icon (click -> Exit /

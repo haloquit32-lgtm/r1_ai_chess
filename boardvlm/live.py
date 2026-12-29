@@ -576,6 +576,34 @@ def eval_bar_place(frame: np.ndarray | None, quad_screen, origin=(0, 0),
     return {"side": "left", "rect": (nx0, y0, nx0 + w, y1), "free": False}
 
 
+# ------------------------------------------------------------------ windows timer (v3.9)
+def begin_high_res_timer(ms: int = 1) -> bool:
+    """Windows: let sleep() / Tk after() resolve to ~1 ms instead of the system's 15.6 ms.
+
+    The poll loop waits 20 ms between frames; with the default clock resolution every wait
+    rounded up to the next ~15.6 ms tick, so a "20 ms" poll really was 31 ms.  Returns True
+    when the timer was raised (no-op on other systems).
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        return int(ctypes.windll.winmm.timeBeginPeriod(int(ms))) == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def end_high_res_timer(ms: int = 1) -> None:
+    """Give the Windows timer resolution back (mirror of begin_high_res_timer)."""
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+        ctypes.windll.winmm.timeEndPeriod(int(ms))
+    except Exception:  # noqa: BLE001
+        pass
+
+
 # ------------------------------------------------------------------ game state
 _START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 
@@ -747,7 +775,18 @@ class BoardTracker:
     @staticmethod
     def _single_move(board: chess.Board, board_fen: str):
         """(board after the move, san) when exactly one legal move gives `board_fen`, else None."""
+        # v3.9: only a move that touches a square whose piece differs can be the one; the old
+        # loop copied + pushed + formatted all 30-40 legal moves on every recognition
+        try:
+            target = chess.Board(board_fen + " w - - 0 1")
+        except Exception:  # noqa: BLE001 - a broken placement: fall back to the plain loop
+            target = None
+        diff = None
+        if target is not None:
+            diff = {sq for sq in chess.SQUARES if board.piece_at(sq) != target.piece_at(sq)}
         for mv in board.legal_moves:
+            if diff is not None and mv.from_square not in diff:
+                continue
             after = board.copy()
             after.push(mv)
             if after.board_fen() == board_fen:
@@ -775,6 +814,24 @@ class BaseGrabber:
     def grab(self) -> np.ndarray | None:
         raise NotImplementedError
 
+    def grab_rect(self, rect: tuple[int, int, int, int]) -> np.ndarray | None:
+        """Grab only `rect` (x0, y0, x1, y1 in frame coordinates). v3.9.
+
+        The live loop asks for the board area only: the whole screen is ~6 MB per frame, the
+        board with its eval-bar strip ~2 MB. Backends that can read a region override this;
+        the rest crop the full frame.
+        """
+        frame = self.grab()
+        if frame is None:
+            return None
+        x0, y0, x1, y1 = (int(v) for v in rect)
+        h, w = frame.shape[:2]
+        x0, x1 = max(0, min(x0, w)), max(0, min(x1, w))
+        y0, y1 = max(0, min(y0, h)), max(0, min(y1, h))
+        if x1 - x0 < 8 or y1 - y0 < 8:
+            return frame
+        return frame[y0:y1, x0:x1]          # a view: the live loop only reads the frame
+
     def close(self) -> None:
         pass
 
@@ -786,15 +843,32 @@ class MssGrabber(BaseGrabber):
         import mss
         self._sct = mss.mss()
         self.region = region
+        if region:
+            x0, y0, x1, y1 = region
+            self._mon = {"left": int(x0), "top": int(y0), "width": int(x1 - x0), "height": int(y1 - y0)}
+        else:
+            self._mon = dict(self._sct.monitors[1])  # primary monitor
+        self._left = int(self._mon.get("left", 0) or 0)
+        self._top = int(self._mon.get("top", 0) or 0)
+
+    @staticmethod
+    def _to_bgr(shot) -> np.ndarray:
+        """mss screenshot (BGRA) -> BGR. v3.9: cv2 does the whole conversion in one SIMD pass.
+
+        The old `np.asarray(shot)[:, :, :3].copy()` was a strided copy of a 4-channel buffer:
+        11 ms for a 1920x1080 screen instead of 0.36 ms.
+        """
+        return cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR)
 
     def grab(self) -> np.ndarray:
-        if self.region:
-            x0, y0, x1, y1 = self.region
-            mon = {"left": int(x0), "top": int(y0), "width": int(x1 - x0), "height": int(y1 - y0)}
-        else:
-            mon = self._sct.monitors[1]  # primary monitor
-        shot = self._sct.grab(mon)
-        return np.asarray(shot)[:, :, :3].copy()  # BGRA -> BGR
+        return self._to_bgr(self._sct.grab(self._mon))
+
+    def grab_rect(self, rect: tuple[int, int, int, int]) -> np.ndarray:
+        """Capture only `rect` (frame coordinates) - mss copies just those pixels (v3.9)."""
+        x0, y0, x1, y1 = (int(v) for v in rect)
+        mon = {"left": self._left + x0, "top": self._top + y0,
+               "width": max(1, x1 - x0), "height": max(1, y1 - y0)}
+        return self._to_bgr(self._sct.grab(mon))
 
     def close(self) -> None:
         try:
@@ -927,14 +1001,34 @@ def _changed_cells(prev: np.ndarray, cur: np.ndarray, cell_diff: float = 8.0) ->
 
 def _move_cells(board: chess.Board, mv: chess.Move, flipped: bool = False) -> set[tuple[int, int]]:
     """Squares (row, col) whose piece changes when `mv` is played, in warped-image coordinates
-    (row 0 = top of the picture). `flipped` = the board on screen is rotated 180."""
-    after = board.copy()
-    after.push(mv)
+    (row 0 = top of the picture). `flipped` = the board on screen is rotated 180.
+
+    v3.9: worked out from the move itself - the old version copied the board, pushed the move
+    and compared all 64 squares (a copy+push per legal move on every change check).
+    """
+    fr, to = mv.from_square, mv.to_square
+    squares = {fr, to}
+    pc = board.piece_at(fr)
+    if pc is not None:
+        if pc.piece_type == chess.PAWN:
+            # en passant: the captured pawn stands behind the destination square
+            if (chess.square_file(fr) != chess.square_file(to)
+                    and board.piece_at(to) is None
+                    and board.piece_at(chess.square(chess.square_file(to), chess.square_rank(fr))) is not None):
+                squares.add(chess.square(chess.square_file(to), chess.square_rank(fr)))
+        elif pc.piece_type == chess.KING and abs(chess.square_file(to) - chess.square_file(fr)) == 2:
+            # castling: the rook jumps over the king
+            rank = chess.square_rank(fr)
+            if chess.square_file(to) == 6:
+                squares.add(chess.square(7, rank))
+                squares.add(chess.square(5, rank))
+            else:
+                squares.add(chess.square(0, rank))
+                squares.add(chess.square(3, rank))
     cells: set[tuple[int, int]] = set()
-    for sq in chess.SQUARES:
-        if board.piece_at(sq) != after.piece_at(sq):
-            r, f = chess.square_rank(sq), chess.square_file(sq)
-            cells.add((r, 7 - f) if flipped else (7 - r, f))
+    for sq in squares:
+        r, f = chess.square_rank(sq), chess.square_file(sq)
+        cells.add((r, 7 - f) if flipped else (7 - r, f))
     return cells
 
 
@@ -1018,7 +1112,6 @@ class Cv2Overlay:
         self.closed = False
 
     @staticmethod
-    @staticmethod
     def _draw_bar_text(img: np.ndarray, rect, share: float, text: str, flipped: bool) -> None:
         """The evaluation number inside the bar, rotated 90 degrees (it reads bottom-to-top)."""
         if not text:
@@ -1085,10 +1178,24 @@ class Cv2Overlay:
             return
         quad = state.get("quad")
         origin = state.get("origin", (0, 0))
+        # v3.9: the frame can be a crop of the screen (the live loop grabs the board area only)
+        off = state.get("frame_offset") or (0, 0)
+        if off[0] or off[1]:
+            if quad is not None:
+                quad = np.asarray(quad, dtype=np.float32) - np.asarray(off, dtype=np.float32)
+            origin = (origin[0] + off[0], origin[1] + off[1])
         scale = state.get("arrow_scale", ARROW_SCALE)
-        if quad is not None:
-            img = frame.copy()
-            boxes = state.get("boxes") or []
+        boxes = state.get("boxes") or []
+        bar = state.get("eval_bar")
+        label = state.get("label") or ""
+        # v3.9: the frame is copied only when something is drawn on it (a 1080p copy is ~6 MB);
+        # with no arrows, no bar and no label the frame itself is shown
+        need_copy = bool(boxes or (bar and quad is not None) or label)
+        img = frame.copy() if need_copy else frame
+        if quad is not None and not boxes and state.get("arrows_bgr"):
+            img = draw_arrows(frame, quad, state.get("arrows_bgr", []), origin=(0, 0),
+                              flipped=bool(state.get("flipped")), scale=scale)
+        elif quad is not None and boxes:
             anchors = state.get("anchors") or {}
             for box in reversed(boxes):                            # best move drawn on top
                 uci, colour = box.get("uci"), box.get("hex")
@@ -1097,15 +1204,8 @@ class Cv2Overlay:
                 img = draw_sleek_arrow(img, quad, uci, hex_to_rgb(colour),
                                        flipped=bool(state.get("flipped")),
                                        anchors=anchors.get(uci), scale=scale)
-            if not boxes and state.get("arrows_bgr"):
-                img = draw_arrows(frame, quad, state.get("arrows_bgr", []), origin=(0, 0),
-                                  flipped=bool(state.get("flipped")), scale=scale)
-        else:
-            img = frame.copy()
-        bar = state.get("eval_bar")
         if bar and quad is not None:
             self._draw_bar(img, bar, origin, bool(state.get("flipped")))
-        label = state.get("label") or ""
         if label:
             cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
@@ -1319,6 +1419,7 @@ class TkOverlay:
             return
         if self.session is None:
             return
+        t0 = time.perf_counter()
         try:
             self.session.step()
         except Exception as e:  # pragma: no cover
@@ -1332,7 +1433,11 @@ class TkOverlay:
         if self.session.done or self._closed:
             self.close()
             return
-        self.root.after(max(15, self.session.poll_ms), self._tick)
+        # v3.9: the wait is counted from the START of the tick: the old
+        # after(poll_ms) added the whole step time on top (a 6 ms step polled every 26 ms
+        # instead of 20, and even after the fast step the 15 ms floor held the rate down)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        self.root.after(int(max(1, round(self.session.poll_ms - elapsed_ms))), self._tick)
 
     def start(self) -> None:
         self._make_click_through(verbose=False)   # re-apply once the window is really mapped
@@ -1684,6 +1789,12 @@ class LiveSession:
         self._pending = False   # a board change waiting for the backend to come back
         self._over_text = ""    # v3.8: the game on the board is finished ("Checkmate - you won")
         self._covered_at = 0.0  # v3.8: when the board was last seen covered (result window)
+        # v3.9: fast path state - is the picture identical to the last one (nothing to do)
+        self._grab_prev: np.ndarray | None = None
+        self._cur_warp: np.ndarray | None = None
+        self._cur_covered = False
+        self._settling = False      # a change is on screen but has not settled yet (see _wait_settle)
+        self._frame_off: tuple[int, int] = (0, 0)   # where self.frame starts inside a full frame
         self._covered_since = 0.0   # v3.8: when the cover started (a flicker is ignored)
         self.covered_grace_s = 0.25  # v3.8: how long a cover must last to count as "game over"
         self.local_moves = local_moves   # try the no-VLM move detection before calling the model
@@ -2299,10 +2410,15 @@ class LiveSession:
         """Where the eval bar goes (cached: it moves only when the board window moves)."""
         q = None if self.quad is None else tuple(round(float(v), 1) for v in np.asarray(self.quad).reshape(-1))
         fh = None if self.frame is None else tuple(int(v) for v in self.frame.shape[:2])
-        key = (q, tuple(self.origin), self.eval_bar_mode, fh)
+        off = tuple(self._frame_off or (0, 0))
+        key = (q, tuple(self.origin), self.eval_bar_mode, fh, off)
         if self._bar_memo[0] == key:
             return self._bar_memo[1]
-        placement = eval_bar_place(self.frame, self.quad, self.origin, self.eval_bar_mode)
+        # v3.9: the frame can be a crop of the screen - the quad goes in crop coordinates and
+        # the origin is shifted by the crop offset, so the rect stays in screen coordinates
+        origin = (self.origin[0] + off[0], self.origin[1] + off[1])
+        q_local = None if self.quad is None else self._local_quad(self.quad, off)
+        placement = eval_bar_place(self.frame, q_local, origin, self.eval_bar_mode)
         self._bar_memo = (key, placement)
         return placement
 
@@ -2397,6 +2513,7 @@ class LiveSession:
         self._col_state = cur
         return {
             "frame": self.frame,
+            "frame_offset": self._frame_off,
             "quad": self.quad,
             "origin": self.origin,
             "arrows": [b["uci"] for b in boxes],
@@ -2599,56 +2716,128 @@ class LiveSession:
         return (now - self._settle_at) * 1000.0 < self.settle_ms
 
     # -- the loop step ---------------------------------------------------------
+    BOARD_CROP_PAD = 12      # px kept around the board quad when grabbing only the board
+    BAR_CROP_PAD = 72        # px kept to the LEFT of the board: the eval bar lives there
+
+    def _grab(self) -> tuple[np.ndarray | None, tuple[int, int]]:
+        """Grab the next frame: only the board area once its quad is known (v3.9).
+
+        The quad stays in full-frame coordinates; the returned offset says where the crop
+        begins inside a full frame (`self.quad = crop quad + offset`).
+        """
+        q = self.quad
+        if q is not None:
+            try:
+                qa = np.asarray(q, dtype=np.float64).reshape(4, 2)
+                rect = (max(0, int(np.floor(qa[:, 0].min())) - self.BAR_CROP_PAD),
+                        max(0, int(np.floor(qa[:, 1].min())) - self.BOARD_CROP_PAD),
+                        int(np.ceil(qa[:, 0].max())) + self.BOARD_CROP_PAD,
+                        int(np.ceil(qa[:, 1].max())) + self.BOARD_CROP_PAD)
+                if rect[2] - rect[0] >= 16 and rect[3] - rect[1] >= 16:
+                    f = self.grabber.grab_rect(rect)
+                    if f is not None:
+                        return f, (rect[0], rect[1])
+            except Exception:  # noqa: BLE001 - a crop is an optimisation, never a failure
+                pass
+        return self.grabber.grab(), (0, 0)
+
+    @staticmethod
+    def _local_quad(q, off):
+        """The quad in the coordinates of a frame that starts at `off` inside a full frame."""
+        if not off or (off[0] == 0 and off[1] == 0):
+            return q
+        return np.asarray(q, dtype=np.float32) - np.asarray(off, dtype=np.float32)
+
     def step(self) -> None:
         self._steps += 1
         if self.done:
             return
-        frame = self.grabber.grab()
+        frame, off = self._grab()
         if frame is None:
             return
         self.frame = frame
+        self._frame_off = off
         self.stats["frames"] += 1
         self._maybe_restart_engine(time.time())
 
+        # v3.9: the picture did not change by a single pixel -> there is nothing to warp, to
+        # test or to detect.  This is the common case (the board waits for a move): the loop
+        # used to warp the board and run the checkerboard test 1.5 times on every 20 ms tick.
+        same = (self._grab_prev is not None and self._grab_prev.shape == frame.shape
+                and bool(np.array_equal(self._grab_prev, frame)))
+        if same and self._cur_covered:
+            # the result window is still on the board: the grace timer keeps running
+            self._handle_covered()
+            self._drain()
+            self.overlay.update(self.state())
+            return
+        if same and self._cur_warp is None:
+            # the last frame had no board either: do not search the screen again and again
+            self._drain()
+            self.overlay.update(self.state())
+            return
+        if same and self._pending and time.time() >= self._backoff_until:
+            same = False        # a change waits for the backend: retry it when the pause is over
+        if same and self._settling:
+            same = False        # a change is on screen and must be re-checked until it settles
+
         warp = None
-        if self.quad is not None:
-            warp = cv_board.warp_board(frame, self.quad)
-            # the checkerboard test is not free (~1.7 ms): every 2nd frame is enough, a moved
-            # window is still noticed within ~40 ms
-            self._geom_tick += 1
-            if self._geom_tick % 2 == 0 and cv_board.checkerboard_score(warp) < 0.90:
-                self.quad = None  # window moved / board resized -> re-detect
-                warp = None
-        if warp is None:
-            det = cv_board.find_board(frame, self.bbox)
-            score = float(det.get("score", 0.0))
-            if score < 0.90 and self.bbox is None:
-                # no board on screen (a window covers it?): do not send a random crop to the VLM
-                self.quad = None
-                self._board_lost(score)
-                self._drain()
-                self.overlay.update(self.state())
-                return
-            self.quad = det["quad"]
-            warp = det["warped"]
+        if same:
+            warp = self._cur_warp
+        else:
+            self._grab_prev = frame
+            self._cur_warp = None
+            self._cur_covered = False
+            self._settling = False
+            if self.quad is not None:
+                warp = cv_board.warp_board(frame, self._local_quad(self.quad, off))
+                # the checkerboard test is ~0.5 ms: every 2nd changed frame is enough, a moved
+                # window is still noticed at once
+                self._geom_tick += 1
+                if self._geom_tick % 2 == 0 and cv_board.checkerboard_score(warp) < 0.90:
+                    self.quad = None  # window moved / board resized -> re-detect
+                    warp = None
+            if warp is None:
+                if off[0] or off[1]:
+                    # the board has to be searched on the whole screen: a crop is no good
+                    frame = self.grabber.grab()
+                    if frame is None:
+                        return
+                    self.frame = frame
+                    self._frame_off = off = (0, 0)
+                det = cv_board.find_board(frame, self.bbox)
+                score = float(det.get("score", 0.0))
+                if score < 0.90 and self.bbox is None:
+                    # no board on screen (a window covers it?): do not send a random crop to the VLM
+                    self.quad = None
+                    self._board_lost(score)
+                    self._drain()
+                    self.overlay.update(self.state())
+                    return
+                self.quad = det["quad"]
+                warp = det["warped"]
+            self._cur_warp = warp
         # v3.8: chess.com / lichess drop their result window (win / loss / draw / resign)
         # over the middle of the board the moment a game ends.  The corners stay visible, so
         # the board is still "found" - the reader would hand the dialog to the CNN and come
         # back with a made-up position and the app would never notice the game is over.
         # A covered board fails the checkerboard test: stop reading it, drop the arrows and
         # announce the result (an exact one when the position itself says mate / stalemate).
-        if self._covered_check(warp):
+        if not same and self._covered_check(warp):
+            self._cur_covered = True
             self._handle_covered()
             self._drain()
             self.overlay.update(self.state())
             return
-        self._covered_since = 0.0
+        if not same:
+            self._covered_since = 0.0
         # a result is on screen but the board came back (a new game started, the dialog was
         # closed): the remembered result is dropped by the next successful recognition
-        if board_changed(self.last_warp, warp, self.change_threshold):
+        if (not same) and board_changed(self.last_warp, warp, self.change_threshold):
             now = time.time()
             if self._wait_settle(warp, now):
                 # the picture is still moving (a piece is being dragged / animation) - wait
+                self._settling = True       # v3.9: keep the change pipeline alive while waiting
                 self._drain()
                 self.overlay.update(self.state())
                 if getattr(self.overlay, "closed", False):
@@ -2753,12 +2942,14 @@ class LiveSession:
                                 self._backoff_until = now + self.backoff_s
                                 self._pending = True
                                 self._report(msg)
-        elif (self.cnn_check_ms > 0 and warp is not None and self.quad is not None
+        elif (not same and self.cnn_check_ms > 0 and warp is not None and self.quad is not None
               and self.tracker.board is not None and self.last_warp is not None
               and hasattr(self.vision, "read_labels")
               and (time.time() - self._last_cnn_check) * 1000.0 >= self.cnn_check_ms):
             # pixels say "nothing changed" - still ask the CNN now and then: a tiny change
-            # (a highlight moved, a piece slipped under the threshold) must not freeze the board
+            # (a highlight moved, a piece slipped under the threshold) must not freeze the board.
+            # v3.9: only for a frame that differs at all - an identical frame (the common case,
+            # the board waits for a move) cannot hide a change, so the 8 ms check is skipped
             self._last_cnn_check = time.time()
             try:
                 _handled, moved = self._cnn_sync(warp, allow_reset=False)
@@ -2779,8 +2970,10 @@ class LiveSession:
         """Blocking loop for non-Tk overlays. Ctrl+C stops it."""
         try:
             while not self.done:
+                t0 = time.perf_counter()
                 self.step()
-                time.sleep(max(0.005, self.poll_ms / 1000.0))
+                dt = time.perf_counter() - t0
+                time.sleep(max(0.001, self.poll_ms / 1000.0 - dt))
         except KeyboardInterrupt:
             self.log("\n[live] stopped by the user")
         finally:
