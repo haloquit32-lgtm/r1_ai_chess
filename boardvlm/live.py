@@ -654,6 +654,15 @@ class BoardTracker:
         self.ep = ep or "-"
         self.board: chess.Board | None = None
         self.last_move_san: str | None = None
+        # v3.17: the side the user plays ("w"/"b", set by the session).  A move of THAT colour
+        # appearing while it is the opponent's turn is a PREMOVE on the site, never a real move.
+        self.my_side: str | None = None
+        # v3.17: the side to move is a guess (a first frame / reset without a highlight).  Only
+        # then may a move of the other colour mean "the turn was wrong"; once the turn is known
+        # the same picture is a premove.
+        self.turn_guessed: bool = False
+        # v3.17: the premove the last update() saw on the board (uci) - read by the session
+        self.premove_seen: str | None = None
 
     def _apply_rights(self, b: chess.Board) -> chess.Board:
         """Castling rights of a board read from the screen (v3.7: guessed from the placement).
@@ -676,17 +685,21 @@ class BoardTracker:
         return b
 
     def update(self, rec_board: chess.Board, turn_known: bool = True,
-               flipped: bool = False, last_move: str | None = None) -> tuple[chess.Board, str]:
+               flipped: bool = False, last_move: str | None = None,
+               my_side: str | None = None) -> tuple[chess.Board, str]:
         """Feed a recognised board (its turn field may be a guess). Returns (board, status).
 
         `turn_known=False` = the image did not show the side to move (no last-move highlight):
         then the previous turn is kept instead of the "white" default (wrong when playing black).
+        `my_side` (v3.17) = the colour the user plays: a move of that colour while it is the
+        opponent's turn is a premove -> status "premove <uci>", the board does not change.
         """
         if self.board is None:
             # the very first frame: without a highlight the image cannot tell the side to move,
             # and "white" is the documented fallback (--turn overrides it)
             self.board = self._apply_rights(rec_board.copy())
             self.last_move_san = None
+            self.turn_guessed = not turn_known
             return self.board, "first frame"
 
         if self.board.board_fen() == rec_board.board_fen():
@@ -697,6 +710,7 @@ class BoardTracker:
         hit = self._single_move(self.board, rec_board.board_fen())
         if hit is not None:
             self.board, self.last_move_san = hit
+            self.turn_guessed = False
             tag = " (castling)" if self.last_move_san in ("O-O", "O-O-O") else ""
             return self.board, f"move {self.last_move_san}{tag}"
 
@@ -705,10 +719,29 @@ class BoardTracker:
         hit = self._castling_move(self.board, rec_board.board_fen())
         if hit is not None:
             self.board, self.last_move_san = hit
+            self.turn_guessed = False
             return self.board, f"move {self.last_move_san} (castling)"
 
+        # v3.17: a move of MY colour while it is HIS turn is a PREMOVE on the site (the site
+        # plays it the moment he moves).  It is not a real move and not a wrong side to move:
+        # the tracked position stays where it is, the session only remembers the premove.
+        # Before this the premove was taken for a real move as soon as the site tinted its
+        # squares - the engine then evaluated the position WITH the premove while the game was
+        # still waiting for his move (the eval bar dropped) and the arrows were drawn from a
+        # square the piece had only just left on the screen.
+        side = my_side if my_side in ("w", "b") else self.my_side
+        self.premove_seen = None
+        if side in ("w", "b") and not self.turn_guessed and self.board.turn != premove.colour_of(side):
+            pre = self._single_move_uci(premove.my_turn_copy(self.board, side),
+                                        rec_board.board_fen())
+            if pre is not None:
+                self.premove_seen = pre
+                return self.board, f"premove {pre}"
+
         # no move of the side to move explains the change: maybe the side to move was a guess
-        # (the first frame never shows it, a reset can guess wrong) - try the other colour
+        # (the first frame never shows it, a reset can guess wrong) - try the other colour.
+        # v3.17: a move of MY colour while he is to move never gets here (the premove branch
+        # above returns first), so this stays the old "wrong turn" correction.
         alt = self.board.copy()
         alt.turn = not alt.turn
         try:
@@ -717,6 +750,7 @@ class BoardTracker:
             hit = None
         if hit is not None:
             self.board, self.last_move_san = hit
+            self.turn_guessed = False
             return self.board, f"move {self.last_move_san} (side to move corrected)"
         try:
             hit = self._castling_move(alt, rec_board.board_fen())
@@ -724,6 +758,7 @@ class BoardTracker:
             hit = None
         if hit is not None:
             self.board, self.last_move_san = hit
+            self.turn_guessed = False
             return self.board, f"move {self.last_move_san} (castling, side to move corrected)"
 
         # the site's highlight names the move that was played last (from -> to): one or two
@@ -733,6 +768,7 @@ class BoardTracker:
             hit = self._move_by_highlight(self.board, rec_board.board_fen(), last_move)
             if hit is not None:
                 self.board, self.last_move_san = hit
+                self.turn_guessed = False
                 return self.board, f"move {self.last_move_san} (by highlight)"
 
         # board jumped (undo, missed moves, wrong recognition) -> trust vision, guess the turn
@@ -756,6 +792,7 @@ class BoardTracker:
             b = alt
         self.board = self._apply_rights(b)
         self.last_move_san = None
+        self.turn_guessed = not turn_known
         return self.board, "reset (no single-move transition)"
 
     @staticmethod
@@ -796,6 +833,33 @@ class BoardTracker:
             hit = push_matching(mid)
             if hit is not None:
                 return hit[0], f"{board.san(m1)} {hit[1]}"
+        return None
+
+    @staticmethod
+    def _single_move_uci(board: chess.Board, board_fen: str) -> str | None:
+        """uci of a single legal move of the side to move that gives `board_fen` (or None).
+
+        v3.17: the premove branch needs the move itself (the san is not a uci), and castling is
+        not among legal_moves when the tracked board has no rights - both are tried here.
+        """
+        try:
+            target = chess.Board(board_fen + " w - - 0 1")
+            diff = {sq for sq in chess.SQUARES if board.piece_at(sq) != target.piece_at(sq)}
+        except Exception:  # noqa: BLE001 - a broken placement: fall back to the plain loop
+            diff = None
+        for mv in board.legal_moves:
+            if diff is not None and mv.from_square not in diff:
+                continue
+            after = board.copy()
+            after.push(mv)
+            if after.board_fen() == board_fen:
+                return mv.uci()
+        try:
+            for after, _san, mv in think.castling_candidates(board):
+                if after.board_fen() == board_fen:
+                    return mv.uci()
+        except Exception:  # noqa: BLE001 - no castling is a normal answer
+            pass
         return None
 
     @staticmethod
@@ -1856,6 +1920,9 @@ class LiveSession:
         self._premove_at = 0.0
         self.premove: str | None = None        # uci of the premove that is on the board now
         self.premove_kind = ""                 # "mate" | "safe" | "board"
+        # v3.17: the position BEFORE the premove (the one the engine must keep analysing: the
+        # premove on the screen has not been played - his move has not happened yet)
+        self._premove_base: chess.Board | None = None
         self._eng_fast: dict[int, dict] = {}   # newest engine line at ANY depth
         self._eng_fast_at: float | None = None
         self.stats.update({"premoves": 0, "premove_mates": 0})
@@ -2060,6 +2127,7 @@ class LiveSession:
         # v3.10: the worker reads on its own thread: give it a fork with private memory so a
         # slow worker finishing an old frame cannot rewrite the live orientation state
         vision = self.vision.fork() if hasattr(self.vision, "fork") else self.vision
+        self.tracker.my_side = self._my_side()   # v3.17: the worker reads premoves too
         self.worker = cls(self.gen, warped, vision, self.sf_path, self.q, self.tracker,
                           self.cfg, engine_getter=self._get_engine, engine_lock=self._engine_lock, **kw)
         self.worker.start()
@@ -2209,6 +2277,15 @@ class LiveSession:
             if kind == "recognized":
                 prev_place = self.board.board_fen() if self.board is not None else None
                 rec, board, status = payload
+                if str(status).startswith("premove"):
+                    # v3.17: the worker read the position with our premove on it - the tracked
+                    # position did not change: remember the premove, keep the engine and the
+                    # arrows (nothing was played)
+                    pre = self.tracker.premove_seen or self.premove
+                    if pre and pre != self.premove:
+                        self._set_premove(pre, source="board")
+                    self._pending = False
+                    continue
                 self.rec = rec
                 self.board = board
                 if self.premove and (board is None or board.board_fen() != prev_place):
@@ -2654,12 +2731,20 @@ class LiveSession:
         highlighted = bool(hl_cur and len(hl_cur) == 2 and cells <= hl_cur)
         if hl_cur and len(hl_cur) == 2 and not highlighted:
             return None
-        if ("w" if alt.turn else "b") == self._my_side() and not highlighted:
-            # v3.11: MY piece moved while the opponent is to move - that is a premove (the site
-            # plays it after his move), not a wrong side to move: do not flip the game. Only a
-            # move the site itself tints as the last move is taken as a real move.
+        if ("w" if alt.turn else "b") == self._my_side() and not self.tracker.turn_guessed:
+            # v3.11/v3.17: MY piece moved while the opponent is to move - that is a PREMOVE on
+            # the site (the site plays it after his move), never a real move and never a wrong
+            # side to move.  v3.17: the site tints a premove too, so the old "only when it is
+            # not highlighted" rule let the premove through as a real move - and it flipped
+            # the tracked turn to mine.  Then the CNN read saw "my turn + my piece on the
+            # premove square" and applied the premove as a move: the engine evaluated a
+            # position that did not exist (the eval bar dropped) and the arrows were drawn
+            # from a square the piece had only just left on the screen.
+            if self.premove != mv.uci():
+                self._set_premove(mv.uci(), source="board")
             return None
         board.turn = alt.turn    # accept the corrected side to move, then the move itself
+        self.tracker.turn_guessed = False
         return mv
 
     def _cnn_sync(self, warp: np.ndarray, allow_reset: bool = False) -> tuple[bool, bool]:
@@ -2700,11 +2785,13 @@ class LiveSession:
             return False, False
         before = self.tracker.board.board_fen()
         prev = self.tracker.board
+        my = self._my_side()
+        self.tracker.my_side = my          # v3.17: the tracker itself must know my colour
         if rec_board.board_fen() != before:
             # v3.11: a move of MY colour on the board while the opponent is to move can only be
             # a premove (any site - this compares positions, not interface elements). The
             # tracked position does not change: the site plays the premove after his move.
-            pre = premove.detect_premove(prev, rec_board.board_fen(), self._my_side())
+            pre = premove.detect_premove(prev, rec_board.board_fen(), my)
             if pre is not None:
                 if pre != self.premove:
                     self._set_premove(pre, source="board")
@@ -2751,10 +2838,18 @@ class LiveSession:
             last_move = getattr(vision, "last_move", None) or (self.premove or None)
             board, status = self.tracker.update(
                 rec_board, turn_known=bool(last_turn),
-                flipped=last_flipped, last_move=last_move)
+                flipped=last_flipped, last_move=last_move, my_side=my)
         except Exception:  # noqa: BLE001
             self.tracker.board = prev
             return False, False
+        if status.startswith("premove"):
+            # v3.17: the picture is the position with MY premove on the board (the site shows
+            # it while he is still to move) - the tracked position must not change
+            pre = self.tracker.premove_seen
+            self.tracker.board = prev
+            if pre and pre != self.premove:
+                self._set_premove(pre, source="board")
+            return True, False
         if status.startswith("reset") and self.premove and last_move != self.premove:
             # the tint named HIS move (or nothing at all): the picture is his move PLUS our
             # premove.  Retry with the premove as the highlight - otherwise the two-ply jump
@@ -2915,9 +3010,16 @@ class LiveSession:
         return self.play
 
     def _set_premove(self, uci: str, source: str = "board", kind: str = "") -> None:
-        """Remember the premove that is on the board now and say what it is."""
+        """Remember the premove that is on the board now and say what it is.
+
+        v3.17: also remember the position BEFORE the premove (`_premove_base`): the board the
+        engine has to think about while the premove waits (the site only shows the premove, it
+        has not been played - his move has not happened yet).
+        """
         self.premove = uci
         self.premove_kind = kind or "board"
+        if self.board is not None:
+            self._premove_base = self.board.copy()
         san = uci
         try:
             if self.board is not None:
@@ -2937,6 +3039,7 @@ class LiveSession:
         self.log(f"[premove] {self.premove} is gone: {why}")
         self.premove = None
         self.premove_kind = ""
+        self._premove_base = None
 
     def _premove_now(self) -> None:
         """Put a premove on the board while the opponent thinks (v3.11).

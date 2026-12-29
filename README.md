@@ -3,6 +3,39 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.17.0 — a premove is not a move (the eval bar and the phantom arrow)
+
+Two bugs the user saw, one root cause.
+
+*When the bot premoved the eval bar dropped sharply*, and *a premove that was never played was
+taken as played: the arrows were drawn from a square the piece had only just left.*
+
+A premove on the site is a picture: our piece already stands on its destination square while it
+is still the opponent's turn. The quick path `_detect_with_other_side` read that picture as "my
+piece moved" — and, because the site tints the premove squares too, accepted it as a real move
+and flipped the tracked turn to my colour. The CNN read that followed then saw "my turn + my
+piece on the premove square": `detect_premove` refused (it is my turn!), and the tracker applied
+the premove as a move. The engine started on the position **with the premove played** — a
+position that does not exist until he moves — so the eval bar dropped, and the next arrows were
+drawn from a square that was empty on the real board.
+
+* **`_detect_with_other_side`** never mutates the tracked turn for a move of my colour: a move
+  of mine while he is to move is a premove, tinted or not — it is registered (`_set_premove`) and
+  the tracked board stays where it is.
+* **`BoardTracker.update(..., my_side=...)`** returns `"premove <uci>"` for such a picture (a
+  capture premove included) and keeps the position; the "side to move corrected" branch stays for
+  a real wrong guess (the first frame / a reset without a highlight).
+* **`_cnn_sync`** handles that status: the premove is kept, the board does not change, the engine
+  is not restarted, the eval bar keeps the score of the real position.
+* **The worker** (a full re-read of a frame with the premove on it) does the same, and the
+  session no longer drops the engine lines and the arrows for such a read.
+* **`_premove_base`** remembers the position before the premove while it waits for his move.
+* Tests: `tests/test_v317.py` — the premove is never a move (tinted or not), the CNN read after
+  the quick path keeps the position and never restarts the engine, the eval bar keeps its score,
+  the tracker names the premove (Nf3 and dxc5), the position before the premove is remembered and
+  cleared, his move + the premove at once still applies both, a premove killed by a check
+  (`...Bb4+`) leaves his move only.
+
 ## v3.16.0 — the board's own letters and numbers decide the orientation; the pieces say who moved
 
 **Puzzle bug (arrows mirrored a white move).** A puzzle board is shown from the solver's side

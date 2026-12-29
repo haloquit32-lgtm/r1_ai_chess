@@ -4,4 +4,4 @@ Bump this one line, commit, tag `vX.Y` and push the tag -- GitHub Actions builds
 and publishes the release; the running app sees the new tag via the GitHub Releases API.
 """
 
-__version__ = "3.16.0"
+__version__ = "3.17.0"
