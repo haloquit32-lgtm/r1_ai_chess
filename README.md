@@ -3,6 +3,11 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.18.1 — `--puzzle-next` accepts every spelling of the point
+
+`"640,700"`, `"640, 700"`, `"640 700"`, `"640x700"`, `"640;700"` and a `(640, 700)` pair are all
+read now (a space or a semicolon used to be rejected silently: no point, no click).
+
 ## v3.18.0 — puzzles are not games; a promotion goes to the last rank
 
 ### Puzzle mode (`--puzzle auto|on|off`, auto by default)

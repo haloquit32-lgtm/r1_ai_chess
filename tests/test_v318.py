@@ -67,8 +67,10 @@ def test_puzzle_start_is_a_jump_to_a_new_position_with_me_to_move():
     assert puzzle.PuzzleMode("on").on is True
     assert puzzle.PuzzleMode("off").on is False
     assert puzzle.parse_mode("ALWAYS") == "on" and puzzle.parse_mode("") == "auto"
-    assert puzzle.parse_point("640, 700") == (640.0, 700.0)
-    assert puzzle.parse_point("") is None and puzzle.parse_point(None) is None
+    for text in ("640,700", "640, 700", "640 700", "640x700", "640;700", (640, 700)):
+        assert puzzle.parse_point(text) == (640.0, 700.0), text
+    for bad in ("", None, "-", "abc", "640", "640,700,800"):
+        assert puzzle.parse_point(bad) is None, bad
     print("   jump + my move + not the initial position -> puzzle; a normal game -> not")
 
 

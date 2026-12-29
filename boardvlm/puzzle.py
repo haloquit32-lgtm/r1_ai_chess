@@ -45,7 +45,10 @@ def parse_mode(mode) -> str:
 
 
 def parse_point(text) -> tuple[float, float] | None:
-    """'x,y' (screen pixels) -> (x, y), or None when there is no point."""
+    """'x,y' (screen pixels) -> (x, y), or None when there is no point.
+
+    Accepts "640,700", "640, 700", "640 700", "640x700", "640;700" and a (x, y) pair.
+    """
     if text is None:
         return None
     if isinstance(text, (tuple, list)) and len(text) == 2:
@@ -56,16 +59,14 @@ def parse_point(text) -> tuple[float, float] | None:
     s = str(text).strip()
     if not s or s.lower() in ("-", "off", "none"):
         return None
-    for sep in (",", "x", " ", ";"):
-        if sep in s:
-            parts = [p for p in s.replace(";", ",").replace(" ", ",").split(sep) if p.strip()] \
-                if sep != "," else [p for p in s.split(",") if p.strip()]
-            if len(parts) == 2:
-                try:
-                    return float(parts[0]), float(parts[1])
-                except ValueError:
-                    return None
-    return None
+    s = s.replace(";", ",").replace("x", ",").replace("X", ",").replace(" ", ",")
+    parts = [p for p in s.split(",") if p.strip()]
+    if len(parts) != 2:
+        return None
+    try:
+        return float(parts[0]), float(parts[1])
+    except ValueError:
+        return None
 
 
 def is_puzzle_start(prev_board, board, my_side: str, status: str = "") -> bool:
