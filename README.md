@@ -3,6 +3,53 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.20.0 — the site's own widgets: the promotion chooser and the puzzle "Next", and a board that is always found
+
+Three things on a RoChess (Roblox) puzzle page were still done by hand, and one of them broke
+the board detection completely:
+
+* **`find_board` did not see a board with the promotion chooser on it.** `checkerboard_score`
+  seeded its 1D 2-means with the min and max brightness of the 64 cells: the chooser (a pure
+  white column over one file) became the "light" centre at 255, every real light square turned
+  "dark", and a perfect board scored **0.53** — "no board on screen" about a board right in
+  front of it. The two square colours are the **median** brightness of each parity now, so a
+  few bright cells cannot move them: the board keeps **0.97** with the chooser open, and a
+  board really covered by a result dialog still drops under 0.90 (`_covered_check`);
+* **a dimmed board / a dialog over the page was never found.** The contour and bright-mask
+  passes need contrast between the board and the page. `_pattern_quads` scans the screen for
+  the 8x8 alternating texture itself (8x8 block averages, no edges at all) and `find_board`
+  falls back to it when the normal passes found nothing; `_phase_fix` then picks the grid
+  phase one whole square away when `_refine_quad` stopped on a shifted grid (`_grid_metric`
+  cannot tell them apart, the checkerboard score can);
+* **the promotion chooser was left to the player.** The app dragged the pawn to the last rank
+  and said "pick the piece". `site_ui.chooser_cells` now finds the white column of four
+  cells on the straightened board and reads the glyph in every cell: the **outline of the
+  filled silhouette** is normalised to 32x32 and matched against four templates (IoU 1.0 for
+  the right piece, ≤ 0.12 for a wrong one — the filled blobs are ~0.7 alike, the outlines
+  are not). `_promo_tick` clicks the cell of the piece the move needs (the uci ends with it),
+  once per `PROMO_PICK_EVERY_S`, for `PROMO_PICK_S` after the drag. The chooser is recognised
+  only in a run of white cells that **contains the promotion square** and has the most
+  recognised pieces — a white-theme board has runs of empty light squares too. A glyph that
+  matches no template is **not** clicked: the log says so and the pick stays manual;
+* **the puzzle "Next" button needed `--puzzle-next x,y`.** `site_ui.find_next_button` finds
+  it: a saturated blue rounded rectangle, wider than tall (a board square is 1:1), filled
+  solid (a ring is not a button), with white text inside, not drawn over the board. The search
+  runs on a half-resolution copy (~4 ms on a 1080p frame instead of ~30 ms) and is throttled
+  to one per 0.75 s. `--puzzle-next` still wins when given;
+* **the noise gate counted samples without looking at their shape.** v3.19.1 compared the
+  mean |difference| on a 1/8 grid — diluted by the frame size: a whole move on a 300 px board
+  in a 1080p frame is 0.045, below the 0.15 floor, and was never seen. v3.20 counts the
+  changed SAMPLES, and a bare count cannot separate a 32 px cursor from a piece on a 300 px
+  board (16 vs 12-22 samples) — the **shape** can: a cursor is ONE compact lump, a move is
+  TWO OR MORE (measured 160 px to 800 px, quiet moves, captures and castling). The periodic
+  CNN verification (`_cnn_verify_due`) stays as the safety net, and now also runs while the
+  picture is "quiet" — it used to run only on a frame that already differed.
+
+* Tests: `tests/test_v320.py` (the checkerboard under the chooser and under a dialog,
+  `find_board` on such a frame, the chooser read back q/n/r/b + an unreadable glyph not
+  guessed + the anchor, the click on the wanted piece and the cooldown, the Next button and
+  the click with the grab origin, the small-board move against a cursor).
+
 ## v3.19.1 — the idle loop costs nothing, even when the screen is not frozen
 
 v3.19 stopped the engine and slowed the polling down. Two things still burned CPU while the

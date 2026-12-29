@@ -73,14 +73,14 @@ def test_frame_quiet_separates_noise_from_a_move():
     assert live.LiveSession._frame_quiet(a, moved) is False
     assert live.LiveSession._frame_quiet(a, other) is False
 
-    # the numbers behind the threshold: cursor << FRAME_NOISE << highlight < move
-    def mean_diff(x, y):
+    # the numbers behind the threshold (v3.20: changed SAMPLES, not the mean over the frame)
+    def changed(x, y):
         d = x[::8, ::8].astype(np.int16) - y[::8, ::8].astype(np.int16)
-        return float(np.abs(d).mean())
+        return int((np.abs(d).max(axis=2) > live.LiveSession.FRAME_QUIET_DIFF).sum())
 
-    cur, mv = mean_diff(a, _noisy(a)), mean_diff(a, other)
-    assert cur < live.LiveSession.FRAME_NOISE < mv, (cur, mv)
-    print(f"   cursor {cur:.3f} < noise {live.LiveSession.FRAME_NOISE} < move {mv:.3f}")
+    cur, mv = changed(a, _noisy(a)), changed(a, other)
+    assert cur < live.LiveSession.FRAME_QUIET_BLOCKS < mv, (cur, mv)
+    print(f"   cursor {cur} < blocks {live.LiveSession.FRAME_QUIET_BLOCKS} < move {mv}")
     print("   identical / noise -> same picture; a moved piece -> a change")
 
 

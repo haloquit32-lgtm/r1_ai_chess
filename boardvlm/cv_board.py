@@ -99,24 +99,29 @@ def checkerboard_score(warped: np.ndarray) -> float:
     """1.0 = perfect alternation of two colours, ~0.5 = random noise.
 
     Colour-agnostic: works for green, blue, purple, wooden, dark or black-and-white boards.
+
+    v3.20: the two square colours are the MEDIAN brightness of each parity, and every cell is
+    compared with both.  The old 2-means (min/max seeds) put the "light" centre on the brightest
+    cell in the picture: the site's promotion chooser (a white panel over one file) or a dimmed
+    board with the chooser on it pulled the centre to the panel's 255 and every real light
+    square became "dark" - the score of a perfect board dropped to 0.53 and find_board then
+    "did not see the board" that was right in front of it.  A median ignores a few bright
+    outlier cells, so the board keeps its 1.0 with the chooser open.
     """
     # v3.9: the ring is sampled with a stride inside _cell_colours, so the 800x800 board is
     # read as it is - the old cv2.resize to 200x200 cost ~1 ms on every call
     cols = _cell_colours(warped).reshape(64, 3).astype(np.float32)
-    lum = cols.mean(axis=1)
-    lo, hi = float(lum.min()), float(lum.max())
-    if hi - lo < 6.0:  # uniform image (or the two colours are indistinguishable)
+    lum = cols.mean(axis=1).reshape(8, 8)
+    par = ((np.arange(8)[:, None] + np.arange(8)[None, :]) % 2) == 0
+    a, b = lum[par], lum[~par]
+    if a.size == 0 or b.size == 0:
         return 0.0
-    # 2-means in 1D (brightness): a few iterations from the min/max seeds — no cv2.kmeans
-    c0, c1 = lo, hi
-    for _ in range(6):
-        hi_mask = lum > (c0 + c1) / 2
-        if hi_mask.all() or (~hi_mask).all():
-            break
-        c0, c1 = float(lum[~hi_mask].mean()), float(lum[hi_mask].mean())
-    labels = (lum > (c0 + c1) / 2).reshape(8, 8)
-    parity = np.fromfunction(lambda r, c: (r + c) % 2, (8, 8)).astype(int)
-    agree = float((labels == parity).mean())
+    ma, mb = float(np.median(a)), float(np.median(b))
+    if abs(ma - mb) < 6.0:  # uniform image (or the two colours are indistinguishable)
+        return 0.0
+    # a cell agrees when it is closer to the median of its own parity than to the other one
+    own = np.abs(lum - ma) <= np.abs(lum - mb)
+    agree = float((own == par).mean())
     return float(max(agree, 1.0 - agree))
 
 
@@ -232,6 +237,84 @@ def _mask_quads(gray: np.ndarray) -> list[np.ndarray]:
     return out
 
 
+def _pattern_quads(gray: np.ndarray, top: int = 3) -> list[np.ndarray]:
+    """Candidate quads found by the checkerboard texture itself (v3.20).
+
+    The contour and bright-mask passes need a contrast between the board and the page. A board
+    the site has dimmed (its own chooser / dialog is open) or a bright theme page has little
+    contrast: the contour merges with the page, the mask is the page, and find_board said
+    "no board on screen" about a board right in front of it (score 0.53 on the screenshot).
+
+    Here the screen is scanned at ~1/5 scale: an 8x8 block average of a candidate square
+    already shows the alternating pattern, so no edges are needed at all.  The scan runs from
+    the biggest square down, then the best hit is refined a few pixels.  Only called when the
+    normal passes found nothing, and only the best few squares are returned.
+    """
+    h0, w0 = gray.shape[:2]
+    short = float(min(h0, w0))
+    f = max(1.0, short / 210.0)                         # scan at ~210 px on the short side
+    if f > 1.0:
+        small = cv2.resize(gray, (max(16, int(round(w0 / f))), max(16, int(round(h0 / f)))),
+                           interpolation=cv2.INTER_AREA)
+    else:
+        small = gray
+    hs, ws = small.shape[:2]
+    if hs < 24 or ws < 24:
+        return []
+    par = _PARITY.reshape(8, 8).astype(bool)
+
+    def score_at(x0: int, y0: int, s: int) -> float:
+        sub = small[y0:y0 + s, x0:x0 + s]
+        lum = cv2.resize(sub, (8, 8), interpolation=cv2.INTER_AREA).astype(np.float32)
+        ma = float(np.median(lum[par]))
+        mb = float(np.median(lum[~par]))
+        if abs(ma - mb) < 8.0:
+            return 0.0
+        own = np.abs(lum - ma) <= np.abs(lum - mb)
+        sc = float((own == par).mean())
+        return max(sc, 1.0 - sc)
+
+    best: list[tuple[float, int, int, int]] = []
+    for frac in (0.95, 0.88, 0.80, 0.72, 0.64, 0.56, 0.48, 0.42):
+        s = int(round(frac * min(hs, ws)))
+        if s < 24 or s > min(hs, ws):
+            continue
+        step = max(4, s // 12)
+        for y0 in range(0, hs - s + 1, step):
+            for x0 in range(0, ws - s + 1, step):
+                sc = score_at(x0, y0, s)
+                if sc >= 0.80:          # coarse: the fine score is taken by find_board itself
+                    best.append((sc, x0, y0, s))
+    if not best:
+        return []
+    best.sort(key=lambda t: (-t[0], -t[3]))
+    out: list[np.ndarray] = []
+    for sc, x0, y0, s in best[:24]:
+        # refine the square (the scan grid is a few pixels coarse): +- step, then +-2
+        step = max(2, s // 24)
+        bx, by, bs = x0, y0, sc
+        for st in (step, 2):
+            grown = True
+            while grown:
+                grown = False
+                for dx, dy in ((st, 0), (-st, 0), (0, st), (0, -st), (st, st), (-st, -st),
+                               (st, -st), (-st, st)):
+                    nx, ny = bx + dx, by + dy
+                    if nx < 0 or ny < 0 or nx + s > ws or ny + s > hs:
+                        continue
+                    nsc = score_at(nx, ny, s)
+                    if nsc > bs + 1e-6:
+                        bx, by, bs = nx, ny, nsc
+                        grown = True
+        q = np.array([[bx * f, by * f], [(bx + s) * f, by * f],
+                      [(bx + s) * f, (by + s) * f], [bx * f, (by + s) * f]], dtype=np.float32)
+        if all(float(np.abs(q - o).max()) > max(8.0, 0.06 * s * f) for o in out):
+            out.append(q)
+        if len(out) >= max(1, int(top)):
+            break
+    return out
+
+
 def _quad_candidates(gray: np.ndarray) -> list[np.ndarray]:
     cands: list[np.ndarray] = []
     variants = [
@@ -342,6 +425,36 @@ def _refine_quad(img: np.ndarray, quad: np.ndarray, steps=(16, 8, 4, 2, 1)) -> n
                 else:
                     y1 += shift
     return make(x0, x1, y0, y1)
+
+
+def _phase_fix(img: np.ndarray, quad: np.ndarray) -> tuple[np.ndarray, float]:
+    """Pick the grid phase that really is the board (v3.20).
+
+    `_grid_metric` cannot tell a grid sitting on the square borders from one shifted by a WHOLE
+    square: both land on square borders, so the refinement may stop one file or rank off - the
+    quad then covers a column of the page instead of a column of the board.  The checkerboard
+    score does tell them apart (a whole column of cells stops alternating), so the 8 neighbours
+    one square away are scored and the best one wins.
+    """
+    q = order_points(quad).astype(np.float64)
+    u = (q[1] - q[0]) / 8.0
+    v = (q[3] - q[0]) / 8.0
+    h, w = img.shape[:2]
+    best_q = q.astype(np.float32)
+    best_s = checkerboard_score(warp_board(img, best_q, _SCREEN_PX))
+    for dy in (-1, 0, 1):
+        for dx in (-1, 0, 1):
+            if dx == 0 and dy == 0:
+                continue
+            cand = (q + dx * u + dy * v).astype(np.float32)
+            if cand[:, 0].min() < 0 or cand[:, 1].min() < 0:
+                continue
+            if cand[:, 0].max() > w or cand[:, 1].max() > h:
+                continue
+            sc = checkerboard_score(warp_board(img, cand, _SCREEN_PX))
+            if sc > best_s + 1e-6:
+                best_s, best_q = sc, cand
+    return best_q, best_s
 
 
 # --------------------------------------------------------------------------- v3.16: coordinates
@@ -487,6 +600,19 @@ def find_board(img: np.ndarray, bbox: tuple[int, int, int, int] | None = None) -
         if best is None or sc > best["score"]:
             best = {"quad": quad, "score": sc, "method": "contour"}
 
+    if best is None or best["score"] < 0.70:
+        # v3.20: no contour found the board (a dimmed board / a dialog over the page): let the
+        # checkerboard pattern itself say where it is
+        for quad in _pattern_quads(gray):
+            quad = order_points(quad)
+            sides = [float(np.linalg.norm(quad[i] - quad[(i + 1) % 4])) for i in range(4)]
+            if min(sides) < 40 or max(sides) / max(1.0, min(sides)) > 1.45:
+                continue
+            warped = warp_board(img, quad, _SCREEN_PX)
+            sc = checkerboard_score(warped)
+            if best is None or sc > best["score"]:
+                best = {"quad": quad, "score": sc, "method": "pattern"}
+
     if best is not None and best["score"] >= 0.70:
         # snap the edges onto the real grid: a 10-25 px error is invisible to the checkerboard
         # score but it smears the pieces across cell borders (and breaks the CNN reader)
@@ -494,10 +620,19 @@ def find_board(img: np.ndarray, bbox: tuple[int, int, int, int] | None = None) -
         side = float(min(q[:, 0].max() - q[:, 0].min(), q[:, 1].max() - q[:, 1].min()))
         steps = tuple(max(1, int(round(side * f))) for f in (0.02, 0.01, 0.005, 0.0025, 0.001, 0.0005))
         quad = _refine_quad(img, q, steps=steps)
-        warped = warp_board(img, quad)
-        score = checkerboard_score(warped)
+        # every score here is taken on the same 200x200 warp as the candidates above, so the
+        # numbers compare with each other (an 800x800 warp differs by a few thousandths)
+        score = checkerboard_score(warp_board(img, quad, _SCREEN_PX))
+        # v3.20: the refinement can stop one whole square off (every square border looks the
+        # same to `_grid_metric`); the checkerboard score picks the right phase
+        if score < 0.99:
+            quad2, fixed = _phase_fix(img, quad)
+            if fixed > score:
+                quad, score = quad2, fixed
         if score >= best["score"]:
-            return {"quad": quad, "score": score, "warped": warped, "method": best["method"]}
+            warped = warp_board(img, quad)
+            return {"quad": quad, "score": checkerboard_score(warped), "warped": warped,
+                    "method": best["method"]}
         return {"quad": q, "score": best["score"], "warped": warp_board(img, q), "method": best["method"]}
 
     # fallback: assume the board is a centred square covering the smaller side

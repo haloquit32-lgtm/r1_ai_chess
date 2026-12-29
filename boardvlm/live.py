@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
-from . import premove, premove_verify, puzzle
+from . import premove, premove_verify, puzzle, site_ui
 from .autoplay import click_at, drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
@@ -49,6 +49,9 @@ PLAY_RESET_S = 6.0
 # board does not change until a piece is picked: do not drag the same pawn again for a while.
 PROMO_WAIT_S = 20.0
 """How long a promotion drag is not repeated (the piece chooser is open on the board)."""
+
+# v3.20: a promotion piece symbol -> the name said in the log
+_PROMO_NAMES = {"q": "queen", "r": "rook", "b": "bishop", "n": "knight"}
 
 # How big the move arrows are relative to the reference look of arrow_style.py.
 # v3.7: 1.0 -- the arrows are drawn exactly like the reference (solid blue, see arrow_style).
@@ -2003,11 +2006,15 @@ class LiveSession:
         self._board_changed_at = time.time()         # when the position last changed
         self._puzzle_click_at = 0.0
         self._puzzle_tries = 0
+        self._next_probe_at = 0.0                    # v3.20: when the button is looked for again
+        # v3.20: the site's promotion chooser - the piece the dragged promotion needs and when
+        # the pawn was dragged; None = no chooser is awaited
+        self._promo_need: dict | None = None
         # v3.18: a promotion is played like a person plays it - the pawn is dragged to the last
         # rank and the site opens its piece chooser (`--no-promo-drag` = the old "do nothing")
         self.promo_drag = bool(promo_drag)
         self._promo_wait: dict[str, float] = {}
-        self.stats.update({"puzzle_next_clicks": 0, "promotions": 0})
+        self.stats.update({"puzzle_next_clicks": 0, "promotions": 0, "promo_picks": 0})
         self._premove_key: str | None = None    # the position last decided (do not redo it)
         self._premove_at = 0.0
         self.premove: str | None = None        # uci of the premove that is on the board now
@@ -2081,23 +2088,90 @@ class LiveSession:
             return max(base, min(60, base * 4))
         return max(base, min(120, base * 8))     # v3.19.1: a board silent for 40 s -> 120 ms
 
-    FRAME_NOISE = 0.15      # v3.19.1: mean |diff| on a 1/8 grid below this = the same picture
+    # v3.20: the noise gate works on the CHANGED SAMPLES of a 1/8 grid, not on the mean over
+    # the frame (a mean is diluted by the frame size) and not on the bare count either: at a
+    # 300 px board a 32 px cursor is exactly as big as a piece (16 samples vs 12-22), so the
+    # count alone cannot tell them apart - the SHAPE can.  A cursor is ONE compact lump, a
+    # move changes two squares and is two or more lumps at every board size (measured 160 px
+    # to 800 px, quiet moves, captures and castling).
+    FRAME_QUIET_BLOCKS = 30   # a single lump up to this many samples is still a cursor
+    FRAME_QUIET_DIFF = 18     # a sample counts as changed when a channel differs this much
+
+    @staticmethod
+    def _lumps(changed: np.ndarray) -> int:
+        """v3.20: how many separate lumps the changed samples form (8-neighbourhood).
+
+        Called only for a small mask (under FRAME_QUIET_BLOCKS samples), where the union-find
+        over the few coordinates costs microseconds - no cv2, no full-frame morphology.
+        """
+        ys, xs = np.nonzero(changed)
+        n = int(ys.size)
+        if n <= 1:
+            return n
+        parent = list(range(n))
+
+        def find(i: int) -> int:
+            while parent[i] != i:
+                parent[i] = parent[parent[i]]
+                i = parent[i]
+            return i
+
+        yr = ys.tolist()
+        xr = xs.tolist()
+        for i in range(n):
+            yi, xi = yr[i], xr[i]
+            for j in range(i + 1, n):
+                if abs(yi - yr[j]) <= 1 and abs(xi - xr[j]) <= 1:
+                    ri, rj = find(i), find(j)
+                    if ri != rj:
+                        parent[ri] = rj
+        roots = {find(i) for i in range(n)}
+        return len(roots)
 
     @classmethod
     def _frame_quiet(cls, prev, frame) -> bool:
-        """v3.19.1: is `frame` the same picture as `prev`?
+        """v3.20: is `frame` the same picture as `prev`?
 
         The old `np.array_equal` compared 1.9 MB byte by byte (0.43 ms a call) and called ANY
         changed pixel a change: a cursor over the board or a clock ticking inside the crop sent
         the loop through the warp, the checkerboard test and the square diff on every poll.
-        Here both frames are sampled on a 1/8 grid (~0.13 ms) and the mean |difference| is
-        compared with the noise floor: a cursor is ~0.04, a selection highlight ~0.4, a real
-        move ~0.6.
+        v3.19.1 compared the MEAN |difference| on a 1/8 grid - but that mean is diluted by the
+        frame size: a whole move on a 300 px board in a 1080p frame is 0.045 (below the 0.15
+        floor) and the move was never seen.
+
+        Now the changed SAMPLES of the 1/8 grid are counted and their shape is looked at:
+        nothing changed -> the same picture; many samples -> a change; a few samples in ONE
+        lump -> a cursor (the same picture); a few samples in TWO OR MORE lumps -> a move
+        (a change).  The periodic CNN verification (`_cnn_verify_due`) stays as the safety net
+        for a change that is too small even for this.
         """
         if prev is None or getattr(prev, "shape", None) != getattr(frame, "shape", None):
             return False
-        d = prev[::8, ::8].astype(np.int16) - frame[::8, ::8].astype(np.int16)
-        return float(np.abs(d).mean()) < cls.FRAME_NOISE
+        a = prev[::8, ::8].astype(np.int16)
+        b = frame[::8, ::8].astype(np.int16)
+        changed = np.abs(a - b).max(axis=2) > cls.FRAME_QUIET_DIFF
+        n = int(changed.sum())
+        if n == 0:
+            return True
+        if n >= cls.FRAME_QUIET_BLOCKS:
+            return False
+        return cls._lumps(changed) <= 1
+
+    def _cnn_verify_due(self) -> bool:
+        """v3.20: the safety net for a change that fell below the noise gate.
+
+        A small board (a windowed game) moves a piece over 16-40 samples - right at the noise
+        floor of `_frame_quiet`.  The periodic CNN check used to run only on a frame that
+        ALREADY differed (it was inside the `not same` branch), so a change the gate called
+        "quiet" stayed unseen for ever.  Now, while the picture is quiet, the board is
+        straightened again and the CNN is asked once per (slow) interval.
+        """
+        if self.cnn_check_ms <= 0 or self.quad is None or self.tracker.board is None:
+            return False
+        if not hasattr(self.vision, "read_labels"):
+            return False
+        iv = max(2.0, float(self._cnn_iv_ms) * 2.0 / 1000.0)
+        return (time.time() - self._last_cnn_check) >= iv
 
     def _cnn_check_due(self, warp) -> bool:
         """v3.19.1: is the periodic CNN check due?  (and is there anything to ask)
@@ -2618,6 +2692,9 @@ class LiveSession:
         if warp is None:
             return False
         try:
+            # v3.20: the score is the median-based one now, so the promotion chooser (a white
+            # column over one file, 0.97) no longer makes a live board look like a result
+            # dialog; a board really covered by a dialog still drops under 0.90
             return cv_board.checkerboard_score(warp) < 0.90
         except Exception:  # noqa: BLE001
             return False
@@ -3162,14 +3239,19 @@ class LiveSession:
                 self._promo_wait = {key: now}
             self._promo_wait[key] = now
             self._play_tries[key] = (tries + 1, now)
+            want = chess.piece_symbol(mv.promotion) if mv.promotion else "q"
             self._say(f"Promotion {think.ru_san(san)}: I drag the pawn to "
-                      f"{chess.square_name(mv.to_square)} - pick the piece in the site's chooser.")
+                      f"{chess.square_name(mv.to_square)} and pick the "
+                      f"{_PROMO_NAMES.get(want, want)} in the site's chooser.")
             ok = drag_move(self.play_mouse, p_from, p_to)
             if ok:
                 self.stats["promotions"] = self.stats.get("promotions", 0) + 1
+                # v3.20: the chooser is about to open - `_promo_tick` clicks the piece
+                self._promo_need = {"want": want, "at": now, "last": 0.0, "tries": 0,
+                                    "cell": self._warp_cell(mv.to_square)}
             self.log(f"[play] {'dragged the pawn to' if ok else 'failed to drag the pawn to'} "
                      f"{chess.square_name(mv.to_square)} ({san}): the site shows its piece "
-                     f"chooser, pick the piece there  {p_from} -> {p_to}")
+                     f"chooser, the {want} will be clicked there  {p_from} -> {p_to}")
             self._manual_pending = False
             return
         self._play_tries[key] = (tries + 1, now)
@@ -3343,22 +3425,52 @@ class LiveSession:
             return
         if now_on:
             self.log(f"[puzzle] puzzle mode ON ({status}): the reply of the puzzle is awaited, "
-                     f"no premoves" + (", Next is clicked when it stops answering"
-                                       if self.puzzle_next else ""))
+                     f"no premoves, Next is clicked when it stops answering")
             self._say("Puzzle detected: I wait for the puzzle's reply instead of premoving.")
         else:
             self.log("[puzzle] puzzle mode off (the initial position: a normal game)")
             self._say("A normal game now: premoves are back.")
 
+    PUZZLE_NEXT_PROBE_S = 0.75   # v3.20: how often the screen is searched for the button
+
+    def _puzzle_next_point(self, now: float) -> tuple[float, float] | None:
+        """Where the puzzle "Next" button is: --puzzle-next, else found on the screen (v3.20).
+
+        rochess (Roblox) draws it as a solid blue rounded button with white text in the panel
+        beside the board.  When no point was given it is searched on a fresh full-screen grab
+        (the live crop holds the board only), and its centre shifted by the grab origin is the
+        point.  The search is throttled to one per PUZZLE_NEXT_PROBE_S.
+        """
+        if self.puzzle_next is not None:
+            return self.puzzle_next
+        if now < self._next_probe_at:
+            return None
+        self._next_probe_at = now + self.PUZZLE_NEXT_PROBE_S
+        try:
+            frame = self.grabber.grab()
+        except Exception:  # noqa: BLE001 - a failed grab is not an error here
+            frame = None
+        if frame is None:
+            return None
+        btn = site_ui.find_next_button(frame, board_quad=self.quad)
+        if btn is None:
+            return None
+        cx, cy = btn["center"]
+        x = float(cx) + float(self.origin[0])
+        y = float(cy) + float(self.origin[1])
+        self.log(f"[puzzle] Next button found at ({x:.0f}, {y:.0f})")
+        return (x, y)
+
     def _puzzle_tick(self, now: float | None = None) -> None:
-        """v3.18: click the site's "Next" button when the puzzle has stopped answering.
+        """v3.18 + v3.20: click the site's "Next" button when the puzzle has stopped answering.
 
         rochess (Roblox) needs the click; chess.com / lichess load the next puzzle by
-        themselves (no --puzzle-next point -> nothing is clicked anywhere).  The click only
+        themselves (no button on the screen -> nothing is clicked anywhere).  v3.20: the
+        button is found on the screen itself when --puzzle-next is not given.  The click only
         happens when it is the opponent's move (our move was just played) and the board has
         not changed for --puzzle-idle-ms: the puzzle owes us no reply any more.
         """
-        if not self.puzzle.on or self.puzzle_next is None or self.board is None:
+        if not self.puzzle.on or self.board is None:
             return
         if not self._opp_turn():
             return                      # it is my move: the puzzle is waiting for me, not for Next
@@ -3366,9 +3478,12 @@ class LiveSession:
         if not puzzle.next_due(now, self._board_changed_at, self._puzzle_click_at,
                                self._puzzle_tries, self.puzzle_idle_ms, self.puzzle_click_ms):
             return
+        point = self._puzzle_next_point(now)
+        if point is None:
+            return                      # no point given and no button on the screen
         self._puzzle_click_at = now
         self._puzzle_tries += 1
-        x, y = self.puzzle_next
+        x, y = point
         if self.play_dry_run or self.play_mouse is None:
             self.log(f"[puzzle] would click Next at ({x:.0f}, {y:.0f}) "
                      f"(attempt {self._puzzle_tries}, the puzzle has been silent for "
@@ -3379,6 +3494,80 @@ class LiveSession:
             self.stats["puzzle_next_clicks"] = self.stats.get("puzzle_next_clicks", 0) + 1
         self.log(f"[puzzle] {'clicked' if ok else 'failed to click'} Next at ({x:.0f}, {y:.0f}) "
                  f"(attempt {self._puzzle_tries})")
+
+    # -- v3.20: the promotion chooser -------------------------------------------
+    PROMO_PICK_S = 12.0          # how long the piece chooser is waited for after the drag
+    PROMO_PICK_EVERY_S = 0.8     # one pick attempt per this many seconds
+
+    def _warp_cell(self, square: int) -> tuple[int, int] | None:
+        """The (row, col) of a square in the 8x8 grid of the straightened board (v3.20)."""
+        try:
+            cx, cy = square_center_warped(square, WARP, self.flipped)
+        except Exception:  # noqa: BLE001
+            return None
+        cell = WARP / 8.0
+        r, c = int(float(cy) // cell), int(float(cx) // cell)
+        if not (0 <= r < 8 and 0 <= c < 8):
+            return None
+        return (r, c)
+
+    def _warped_to_screen(self, wx: float, wy: float) -> tuple[int, int]:
+        """A point of the straightened board (WARP x WARP) -> screen pixels."""
+        h = quad_homography(self.quad, WARP)
+        pt = np.array([[[float(wx), float(wy)]]], dtype=np.float32)
+        out = cv2.perspectiveTransform(pt, h).reshape(2)
+        return (int(round(float(out[0]) + self.origin[0])),
+                int(round(float(out[1]) + self.origin[1])))
+
+    def _promo_tick(self, warp, now: float | None = None) -> bool:
+        """v3.20: pick the promotion piece in the site's chooser (True = the chooser is handled).
+
+        The pawn was dragged to the last rank and the site opened its chooser (RoChess: a
+        white column of four pieces over the file).  The piece the move needs is known (the
+        uci of the move ends with it), so its cell is clicked.  The glyphs are recognised by
+        shape (`site_ui`); a cell that matches no template with confidence is NOT clicked -
+        the pick stays manual and the log says so.  After our click the column disappears and
+        the normal board-change pipeline reads the promoted position.
+        """
+        need = self._promo_need
+        if not need:
+            return False
+        now = time.time() if now is None else float(now)
+        if (now - float(need.get("at", 0.0))) > self.PROMO_PICK_S:
+            self._promo_need = None
+            return False
+        cells = (site_ui.chooser_cells(warp, anchor=need.get("cell"))
+                 if warp is not None else [])
+        if not cells:
+            if int(need.get("tries", 0)) > 0:
+                # we clicked the piece and the column is gone: the chooser is closed
+                self._promo_need = None
+            return False
+        if (now - float(need.get("last", 0.0))) < self.PROMO_PICK_EVERY_S:
+            return True                 # the chooser is on the board: wait for the next attempt
+        want = str(need.get("want") or "")
+        cell = site_ui.pick_cell(cells, want)
+        if cell is None:
+            if not need.get("warned"):
+                need["warned"] = True
+                seen = ", ".join(str(c.get("piece")) for c in cells)
+                self.log(f"[promo] the chooser is on the board but I cannot tell which cell is "
+                         f"'{want}' (read: {seen}) - pick the piece yourself")
+            need["last"] = now
+            return True
+        need["last"] = now
+        need["tries"] = int(need.get("tries", 0)) + 1
+        wx, wy = cell["center"]
+        x, y = self._warped_to_screen(wx, wy)
+        if self.play_dry_run or self.play_mouse is None:
+            self.log(f"[promo] would click '{want}' in the chooser at ({x}, {y})")
+            return True
+        ok = click_at(self.play_mouse, x, y)
+        if ok:
+            self.stats["promo_picks"] = self.stats.get("promo_picks", 0) + 1
+        self.log(f"[promo] {'clicked' if ok else 'failed to click'} '{want}' in the chooser at "
+                 f"({x}, {y}) (attempt {need['tries']})")
+        return True
 
     def _verify_premove(self, dec, side: str, opp) -> bool:
         """v3.15: Stockfish's verdict on the candidate before the drag.
@@ -3521,6 +3710,28 @@ class LiveSession:
             same = False        # a change waits for the backend: retry it when the pause is over
         if same and self._settling:
             same = False        # a change is on screen and must be re-checked until it settles
+        # v3.20: the picture looks unchanged (below the noise gate) - still verify with the
+        # CNN now and then: a small board can hide a whole move under the gate
+        if (same and self._cur_warp is not None and self.quad is not None
+                and self._cnn_verify_due()):
+            try:
+                w2 = cv_board.warp_board(frame, self._local_quad(self.quad, off))
+                _handled, moved = self._cnn_sync(w2, allow_reset=False)
+            except Exception:  # noqa: BLE001 - a verification must never break the loop
+                moved = False
+                w2 = None
+            self._cnn_check_warp = w2
+            self._cnn_check_done(bool(moved))
+            if moved and w2 is not None:
+                # the move was real: this picture IS the position now - keep the loop's own
+                # state in step with it (otherwise the next tick warps the same frame again
+                # and compares it with a stale `_grab_prev`)
+                self.last_warp = w2
+                self._set_pos_warp(w2)
+                self._settle_warp = None
+                self._cur_warp = w2
+                self._grab_prev = frame
+                self._idle_since = time.time()
 
         warp = None
         if same:
@@ -3535,7 +3746,12 @@ class LiveSession:
                 # the checkerboard test is ~0.5 ms: every 2nd changed frame is enough, a moved
                 # window is still noticed at once
                 self._geom_tick += 1
-                if self._geom_tick % 2 == 0 and cv_board.checkerboard_score(warp) < 0.90:
+                # v3.20: 0.90 -> 0.60.  A board under the site's dialog (the result window, a
+                # dimmed board with the promotion chooser) scores 0.6-0.9: that is NOT "the
+                # window moved" - `_covered_check` handles it below with its result message.
+                # Throwing the quad away made the app re-detect (150 ms) and then report
+                # "board not found" about a board that was right in front of it.
+                if self._geom_tick % 2 == 0 and cv_board.checkerboard_score(warp) < 0.60:
                     self.quad = None  # window moved / board resized -> re-detect
                     warp = None
             if warp is None:
@@ -3548,7 +3764,7 @@ class LiveSession:
                     self._frame_off = off = (0, 0)
                 det = cv_board.find_board(frame, self.bbox)
                 score = float(det.get("score", 0.0))
-                if score < 0.90 and self.bbox is None:
+                if score < 0.60 and self.bbox is None:      # v3.20: was 0.90 - see above
                     # no board on screen (a window covers it?): do not send a random crop to the VLM
                     self.quad = None
                     self._board_lost(score)
@@ -3559,6 +3775,16 @@ class LiveSession:
                 warp = det["warped"]
                 self._idle_since = time.time()      # v3.19: a board was (re)detected
             self._cur_warp = warp
+        # v3.20: the site's promotion chooser is on the board -> click the piece the move needs.
+        # Handled before the board-change pipeline: the white column is not a move and the
+        # reader must not hand the chooser glyphs (a queen, a knight, a rook, a bishop) to the
+        # CNN as if they were pieces of the position.
+        if self._promo_need is not None and warp is not None and self._promo_tick(warp):
+            self._drain()
+            self.overlay.update(self.state())
+            if getattr(self.overlay, "closed", False):
+                self.done = True
+            return
         # v3.8: chess.com / lichess drop their result window (win / loss / draw / resign)
         # over the middle of the board the moment a game ends.  The corners stay visible, so
         # the board is still "found" - the reader would hand the dialog to the CNN and come

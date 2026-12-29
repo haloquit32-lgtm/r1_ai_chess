@@ -240,9 +240,10 @@ def main() -> int:
                         "position with you to move), on = always, off = never. In puzzle mode "
                         "there are no premoves - the reply of the puzzle is awaited")
     p.add_argument("--puzzle-next", default="",
-                   help="screen point x,y of the site's Next button (rochess / Roblox): it is "
-                        "clicked when the puzzle has stopped answering; chess.com and lichess "
-                        "load the next puzzle by themselves (leave empty)")
+                   help="screen point x,y of the site's Next button (rochess / Roblox). "
+                        "v3.20: leave it empty - the blue button is found on the screen by "
+                        "itself; a given point still wins. chess.com and lichess load the next "
+                        "puzzle by themselves (nothing is clicked there)")
     p.add_argument("--puzzle-idle-ms", type=int, default=2500,
                    help="how long a puzzle may stay silent after your move before the Next "
                         "point is clicked (default 2500 ms)")
