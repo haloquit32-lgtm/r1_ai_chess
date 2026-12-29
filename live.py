@@ -216,8 +216,8 @@ def main() -> int:
     p.add_argument("--no-premove", dest="premove", action="store_false",
                    help="never premove: only play on your own turn")
     p.add_argument("--premove-slack", type=int, default=60,
-                   help="how many centipawns a safe premove may cost in the worst case "
-                        "(default 60)")
+                   help="how many centipawns a safe premove may cost in the worst line over "
+                        "EVERY answer of his (default 60)")
     p.add_argument("--auto-budget-ms", type=int, default=120,
                    help="auto-play thinks at most this long before it drags the best move it "
                         "has (default 120 ms; no waiting for --play-depth)")
@@ -552,7 +552,8 @@ def main() -> int:
         print("  autoplay %s: press -> the mouse starts making every move by itself; press again -> off"
               % a.bind_autoplay)
         if play_mouse is not None:
-            print("  premoves: %s (a mate at once, else the safest move while the opponent thinks)"
+            print("  premoves: %s (a mate at once, else the safest move, checked against "
+                  "every answer of his)"
                   % ("ON" if a.premove else "off"))
     if play_mode:
         print("  AUTO-PLAY: " + ("dry-run (the mouse is not moved)" if a.play_dry_run else

@@ -2918,9 +2918,11 @@ class LiveSession:
         if not opp:
             return
         side = self._my_side()
-        base = premove.quick_eval(premove.my_turn_copy(self.board, side), side)
+        # v3.12: the bar is what the premove may COST in the worst line (over every answer of
+        # his), not an absolute score: his move may win material by itself, and that is not
+        # the premove's fault (`premove._premove_worst` measures the cost per line).
         dec = premove.decide(self.board, side, opp, replies, evaluate=premove.quick_eval,
-                             min_score=base - self.premove_slack_cp)
+                             max_loss=self.premove_slack_cp)
         if dec is None or len(dec.uci) >= 5:       # a promotion needs the site's piece chooser
             return
         sq = move_squares(dec.uci)

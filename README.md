@@ -3,6 +3,37 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.12.0 — a premove is checked against EVERY answer of his
+
+In a game 1.e4 c5 2.Nf3 Nc6 3.Bb5 the app premoved the castle and the opponent played 3...a6!,
+taking the bishop on b5 next. The premove itself was legal, but the check behind it was wrong:
+the worst case was measured over the engine's `MultiPV` lines only, while the site plays a
+premove after **any** move of his that leaves it legal. A human plays the move no engine line
+had.
+
+* **Every legal answer of his is scored** (`premove._premove_worst`, 25+ boards per candidate):
+  the position after our premove, with his best reply. 3...a6 is in that set now, so `O-O`
+  costs 305 cp (the bishop) and is refused.
+* **The cost is measured per line.** Before, a premove was compared with the standing before
+  his move, so any move of his that won material (or even improved a piece-square value) made
+  every premove look bad. Now each answer counts only what the premove itself costs relative to
+  his move alone. An answer that makes the premove illegal drops it on the site — no premove,
+  no cost (the old `CANCEL_PENALTY` is gone).
+* **`--premove-slack` (default 60 cp) is that cost bar.** A recapture that only becomes legal
+  after his capture (3.d4 cxd4 4.Nxd4) costs 0 and is still premoved; a speculative move next
+  to it (Nc3, ...cxd4 and ...Bg4 punish it) costs 175 cp and is not dragged at all.
+* **His best reply = his captures and checks, plus our recapture** on the same square
+  (`_answer_score`): …Bb4 2.Nc3 Bxc3+ 3.bxc3 is a piece trade, not a 320 cp loss. Only captures
+  and checks are tried, so the scan over every answer stays cheap; `quick_eval` now walks the
+  piece bitboards instead of `piece_map()` (1.8x faster) and the scan stops as soon as the cost
+  bar is broken.
+* **A mate guess goes through the same check**: a mate that only works after his likely answer
+  is not premoved when another answer refutes it (1...Kg8 2.Qb8# is mate, but after 1...Kg6 the
+  same move loses to ...h1=Q — 745 cp, refused). A forced mate premove (every answer mated)
+  and a forced answer (his only legal move) are unchanged.
+* A finished game (checkmate/stalemate) is never premoved; `decide` and `safe_premove` return
+  `None` there.
+
 ## v3.11.1 — the drag is a real drag (mouse move events)
 
 Auto-play moved the cursor with `SetCursorPos`, which only teleports the cursor: the browser

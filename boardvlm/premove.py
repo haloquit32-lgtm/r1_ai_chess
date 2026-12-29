@@ -7,8 +7,9 @@ the same code recognises premoves on any site and in any game:
   * `detect_premove` - a move of MY colour appeared on the board while it is the opponent's
     turn: that picture can only be a premove (a normal move is impossible then);
   * `decide`         - what to premove: a mate premove if there is one, else the SAFEST move:
-    think ahead (his likely answers -> our reply) and take a move that holds in the worst
-    case, including "does he have an answer to it at all" (`_answer_score`);
+    the worst case is taken over EVERY legal answer of his (v3.12 - the site plays the premove
+    after any move that leaves it legal, not only after the predicted one) and includes "does
+    he have an answer to it at all" (`_answer_score`);
   * `premove_mate`   - our move that checkmates right after his move (the instant mate).
 
 `quick_eval` is a cheap static score (material + piece-square) used to compare candidates
@@ -22,9 +23,6 @@ import chess
 
 MATE = 100_000
 """Score of a mate: bigger than any material difference."""
-
-CANCEL_PENALTY = 60
-"""Centipawns taken off a premove that the opponent's move made illegal (the site drops it)."""
 
 # --- the static evaluation: material + piece-square tables (a8..h1 reading order) ----------
 _VALUE = {chess.PAWN: 100, chess.KNIGHT: 320, chess.BISHOP: 330,
@@ -101,14 +99,6 @@ def colour_of(side) -> chess.Color:
     return chess.BLACK
 
 
-def _pst_index(square: int, color: chess.Color) -> int:
-    """The table index of a square: the tables read a8..h1, a black piece is mirrored."""
-    rank, file = square >> 3, square & 7
-    if color == chess.BLACK:
-        rank = 7 - rank
-    return (7 - rank) * 8 + file
-
-
 def quick_eval(board: chess.Board, side="w") -> int:
     """Static score in centipawns from `side`'s point of view: material + piece-square.
 
@@ -121,10 +111,23 @@ def quick_eval(board: chess.Board, side="w") -> int:
         return -MATE if board.turn == mine else MATE
     if board.is_stalemate() or board.is_insufficient_material():
         return 0
+    # v3.12: the piece bitboards instead of piece_map() - same score, 1.8x faster (this runs
+    # thousands of times per premove decision: every candidate x every answer of his)
     total = 0
-    for sq, piece in board.piece_map().items():
-        v = _VALUE[piece.piece_type] + _PST[piece.piece_type][_pst_index(sq, piece.color)]
-        total += v if piece.color == chess.WHITE else -v
+    for pt in (chess.PAWN, chess.KNIGHT, chess.BISHOP, chess.ROOK, chess.QUEEN, chess.KING):
+        tab, val = _PST[pt], _VALUE[pt]
+        bb = board.pieces_mask(pt, chess.WHITE)
+        while bb:                    # white: the tables read a8..h1, rank 8 is index 0
+            lsb = bb & -bb
+            sq = lsb.bit_length() - 1
+            bb ^= lsb
+            total += val + tab[(7 - (sq >> 3)) * 8 + (sq & 7)]
+        bb = board.pieces_mask(pt, chess.BLACK)
+        while bb:                    # black: the same tables mirrored
+            lsb = bb & -bb
+            sq = lsb.bit_length() - 1
+            bb ^= lsb
+            total -= val + tab[(sq >> 3) * 8 + (sq & 7)]
     return total if mine == chess.WHITE else -total
 
 
@@ -263,54 +266,127 @@ class Decision:
     score: int = 0                  # worst-case score for us, centipawns (`evaluate`)
     answer: str | None = None       # his move that is the worst for us (uci)
     reason: str = ""
+    loss: int = 0                   # v3.12: cp the premove may cost vs. playing normally
 
 
 def _answer_score(after: chess.Board, side, evaluate) -> int:
     """Score for us after OUR premove is on the board, with his best answer included.
 
     "He has no answer to the move": even his best reply leaves us at this value. A mate is
-    +MATE, a stalemate 0.
+    +MATE, a stalemate 0.  v3.12: only his captures and checks are tried (plus the quiet
+    position) - a static evaluation drops on a capture, a quiet move only shifts a piece-square
+    value a little, and this runs for EVERY answer of his for every candidate, so it has to
+    stay cheap.  The board is pushed and popped in place (no copies).
     """
     if after.is_checkmate():
         return MATE
     if after.is_stalemate() or after.is_insufficient_material():
         return 0
-    worst = None
-    for r in after.legal_moves:
-        b = after.copy()
-        b.push(r)
-        sc = evaluate(b, side)
-        if worst is None or sc < worst:
+    worst = evaluate(after, side)
+    for r in list(after.legal_moves):
+        if not (after.is_capture(r) or after.gives_check(r)):
+            continue
+        after.push(r)
+        sc = evaluate(after, side)
+        # v3.12: our capture on the square he just moved to - a recapture, a defended piece or
+        # the piece that gave the check (…Bb4 2.Nc3? Bxc3+ 3.bxc3 trades bishop for knight: no
+        # material lost at all).  `is_capture` is asked BEFORE the push: after it the square is
+        # occupied by his own piece and the answer would be True for every move.
+        for c in list(after.legal_moves):
+            if c.to_square != r.to_square or not after.is_capture(c):
+                continue
+            after.push(c)
+            sc2 = evaluate(after, side)
+            after.pop()
+            if sc2 > sc:
+                sc = sc2
+        after.pop()
+        if sc < worst:
             worst = sc
-    return 0 if worst is None else worst
+    return worst
 
 
-def _after_boards(board: chess.Board, opp: list[str]) -> list[tuple[str, chess.Board]]:
-    """[(his move, position after it)] for the legal answers only."""
-    out: list[tuple[str, chess.Board]] = []
-    for o_uci in opp:
-        try:
-            o = chess.Move.from_uci(o_uci)
-        except ValueError:
-            continue
-        if o not in board.legal_moves:
-            continue
-        b = board.copy()
-        b.push(o)
-        out.append((o_uci, b))
+def _prepared_answers(board: chess.Board, side, ev) -> list[tuple[chess.Move, int]]:
+    """[(his move, our score BEFORE our premove)] for every legal answer of his.
+
+    The same for every candidate premove, so it is computed once per position.
+    """
+    place = board.copy()
+    out: list[tuple[chess.Move, int]] = []
+    for o in list(place.legal_moves):
+        place.push(o)
+        out.append((o, ev(place, side)))
+        place.pop()
     return out
 
 
-def safe_premove(board: chess.Board, side="w", opponent_moves=None, candidates=None,
-                 evaluate=None, min_score: int | None = None) -> Decision | None:
-    """The premove that holds in the worst case among his likely answers.
+def _premove_worst(board: chess.Board, mv: chess.Move, side, ev,
+                   prepared: list[tuple[chess.Move, int]] | None = None,
+                   stop_over: int | None = None) -> tuple[int, str | None, int]:
+    """(worst-case score, his worst answer, worst-case cost) of one premove, over ALL his moves.
 
-    For every candidate premove and every likely opponent answer the position is scored from
-    our side with his best reply included (`_answer_score`). A premove the answer made illegal
-    is scored as "the site drops it" (no gain, no loss - a small penalty). The candidate with
-    the best worst case wins; with `min_score` it is only returned when it reaches that bar
-    (the session passes the current standing minus a slack, so a premove never makes the
-    position worse).
+    The site plays a premove after ANY answer of his that leaves it legal, so every legal
+    answer is scored: the position after the premove with his best reply included
+    (`_answer_score`).  An answer that makes the premove illegal drops it on the site: the
+    position is then exactly the one after his move - no premove, no cost.
+
+    The cost is measured PER LINE against what his move alone gives us (`quiet`), so a move of
+    his that wins material by itself is not counted against the premove: only what the premove
+    itself costs counts.  Negative (the premove gained something) is clamped to 0.
+    """
+    if prepared is None:
+        prepared = _prepared_answers(board, side, ev)
+    place = board.copy()
+    worst: int | None = None
+    worst_o: str | None = None
+    max_loss = 0
+    for o, quiet in prepared:
+        o_uci = o.uci()
+        place.push(o)
+        mm = _same_move(place, mv)
+        if mm is None:
+            sc = quiet                            # the site drops the premove: just his move
+        else:
+            place.push(mm)
+            sc = _answer_score(place, side, ev)
+            place.pop()
+        place.pop()
+        if worst is None or sc < worst:
+            worst, worst_o = sc, o_uci
+        if quiet - sc > max_loss:
+            max_loss = quiet - sc
+            if stop_over is not None and max_loss > stop_over:
+                break                             # already too expensive: do not finish
+    return (0 if worst is None else worst), worst_o, max_loss
+
+
+def _pick_answer(answers: list[chess.Move], predicted) -> chess.Move:
+    """His predicted answer when it is legal here, else the first legal one."""
+    for u in [str(x) for x in (predicted or []) if x]:
+        for a in answers:
+            if a.uci() == u:
+                return a
+    return answers[0]
+
+
+def safe_premove(board: chess.Board, side="w", opponent_moves=None, candidates=None,
+                 evaluate=None, min_score: int | None = None,
+                 max_loss: int | None = None) -> Decision | None:
+    """The premove that holds NO MATTER WHAT he plays: the worst case over ALL his answers.
+
+    The site plays a premove after ANY move of his that leaves it legal, so the engine's top
+    lines are not the worst case - a human plays the move nobody predicted.  v3.12: after
+    1.e4 c5 2.Nf3 Nc6 3.Bb5 a premoved castle passed a check over three engine lines and lost
+    the bishop to 3...a6!.  Now every legal answer of his is scored: the position after our
+    premove with his best reply included (`_answer_score`).  If his answer makes the premove
+    illegal the site cancels it: the score is then the position after his move itself.
+
+    The candidate with the best worst case wins.  `max_loss` = how many centipawns the premove
+    may cost in the worst line compared with simply playing a normal move after his move (the
+    session passes --premove-slack, 60 by default): that is the safety bar.  `min_score` is the
+    older absolute bar (worst-case score >= min_score) and is kept for callers that want it.
+    `opponent_moves` - his likely answers, best first: only used to pick the candidates when
+    the engine gave no replies.
     """
     ev = evaluate or quick_eval
     if board is None:
@@ -318,67 +394,61 @@ def safe_premove(board: chess.Board, side="w", opponent_moves=None, candidates=N
     mine = colour_of(side)
     if board.turn == mine:
         return None                      # my turn: play a normal move, not a premove
-    opp = [str(u) for u in (opponent_moves or []) if u]
-    if not opp:
-        opp = [m.uci() for m in board.legal_moves]
-    after = _after_boards(board, opp)
-    if not after:
+    if board.is_game_over():
+        return None                      # a finished game is never premoved
+    place = board.copy()
+    answers = list(place.legal_moves)
+    if not answers:                      # a broken position: no premove rather than a guess
         return None
 
     # Candidate premoves are the moves that are legal AFTER one of his answers: a capture
     # like exd5 only becomes legal after ...d5, so the list cannot come from the position
     # before his move. One move object per (from, to, promotion).
     pool: dict[tuple, chess.Move] = {}
-    for _o_uci, after_o in after:
-        for m in after_o.legal_moves:
+    for o in answers:
+        place.push(o)
+        for m in place.legal_moves:
             pool.setdefault(_key(m), m)
+        place.pop()
     want = {str(u) for u in (candidates or []) if u}
     cand = [m for m in pool.values() if m.uci() in want] if want else []
     if not cand:
-        # no engine replies given: take the best few moves after his most likely answer
-        after0 = after[0][1]
+        # no engine replies given: the best few moves after his most likely answer
+        place.push(_pick_answer(answers, opponent_moves))
         scored: list[tuple[int, chess.Move]] = []
         for mv in pool.values():
-            mm = _same_move(after0, mv)
+            mm = _same_move(place, mv)
             if mm is None:
                 continue
-            b = after0.copy()
-            b.push(mm)
-            scored.append((ev(b, side), mv))
+            place.push(mm)
+            scored.append((ev(place, side), mv))
+            place.pop()
+        place.pop()
         scored.sort(key=lambda x: -x[0])
         cand = [mv for _, mv in scored[:6]]
     if not cand:
         return None
 
+    prepared = _prepared_answers(board, side, ev)
     best: Decision | None = None
     for mv in cand:
-        worst: int | None = None
-        worst_o: str | None = None
-        for o_uci, after_o in after:
-            mm = _same_move(after_o, mv)
-            if mm is None:
-                # his answer made the premove illegal: the site drops it and we play normally
-                sc = ev(after_o, side) - CANCEL_PENALTY
-            else:
-                b = after_o.copy()
-                b.push(mm)
-                sc = _answer_score(b, side, ev)
-            if worst is None or sc < worst:
-                worst, worst_o = sc, o_uci
-        if worst is None:
-            continue
+        worst, worst_o, loss = _premove_worst(board, mv, side, ev, prepared, max_loss)
+        if max_loss is not None and loss > max_loss:
+            continue                              # this one may cost too much: never drag it
         if best is None or worst > best.score:
-            best = Decision(mv.uci(), "safe", worst, worst_o)
+            best = Decision(mv.uci(), "safe", worst, worst_o, loss=loss)
     if best is None:
         return None
     if min_score is not None and best.score < min_score:
         return None
-    best.reason = f"worst case {best.score} cp after {best.answer}"
+    best.reason = (f"worst case {best.score} cp over all {len(answers)} answers "
+                   f"(worst: {best.answer}), costs at most {best.loss} cp")
     return best
 
 
 def decide(board: chess.Board, side="w", opponent_moves=None, candidates=None,
-           evaluate=None, min_score: int | None = None, mate: bool = True) -> Decision | None:
+           evaluate=None, min_score: int | None = None, mate: bool = True,
+           max_loss: int | None = None) -> Decision | None:
     """What to premove now: a mate premove first, else the safest move that holds.
 
     `opponent_moves` = his likely answers, best first (engine MultiPV); `candidates` = our
@@ -388,6 +458,9 @@ def decide(board: chess.Board, side="w", opponent_moves=None, candidates=None,
         return None
     if board.turn == colour_of(side):
         return None
+    if board.is_game_over():
+        return None
+    ev = evaluate or quick_eval
     if mate:
         forced = premove_mate(board, side, None)          # he has no escape at all
         if forced:
@@ -395,9 +468,16 @@ def decide(board: chess.Board, side="w", opponent_moves=None, candidates=None,
         if opponent_moves:
             guess = premove_mate(board, side, [str(u) for u in list(opponent_moves)[:2]])
             if guess:
-                return Decision(guess, "mate", MATE, str(list(opponent_moves)[0]),
-                                "mate after his likely answer")
-    return safe_premove(board, side, opponent_moves, candidates, evaluate, min_score)
+                # v3.12: a guess is not a promise - the premove also fires when he plays
+                # something else, as long as it stays legal, so it has to hold there too
+                worst, worst_o, loss = _premove_worst(board, chess.Move.from_uci(guess),
+                                                     side, ev)
+                ok = (min_score is None or worst >= min_score) and (max_loss is None
+                                                                    or loss <= max_loss)
+                if ok:
+                    return Decision(guess, "mate", worst, worst_o, loss=loss,
+                                    reason="mate after his likely answer, holds after the others")
+    return safe_premove(board, side, opponent_moves, candidates, ev, min_score, max_loss)
 
 
 def likely_lines(infos: dict | None, limit: int = 3) -> tuple[list[str], list[str]]:
