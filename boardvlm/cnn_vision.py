@@ -87,10 +87,18 @@ class CnnVision(BaseVision):
         self.last_flipped = False
         # side to move guessed from the site's last-move highlight ("w"/"b") or None
         self.last_turn = None
+        # v3.10: the turn above came from the geometric tint (two squares of opposite parity),
+        # the reliable source; False = only the network head guessed it
+        self.last_turn_geom = False
         # the move the site's highlight shows: "e2e4" (uci, from+to) or None
         self.last_move = None
         self._orient: bool | None = None     # remembered orientation (None = not known yet)
         self._prev_raw: np.ndarray | None = None
+        self._new_position = False           # v3.10: the last read was a different position
+        self._orient_weak = False            # v3.10: the orientation was a guess (no strong evidence)
+        self._fresh = True                   # v3.10: still at the position a puzzle/new game started on
+        self._cache = None                   # v3.10: last frame -> network output (see read_labels)
+        self._lock = threading.RLock()       # UI thread + recognition worker read the same object
         self.last_hl_cells: list[tuple[int, int]] = []   # squares read as the last-move highlight
         # where the kings stood last time: used when the network does not recognise a custom piece
         self._king_memory: dict[bool, tuple[int, int] | None] = {chess.WHITE: None, chess.BLACK: None}
@@ -147,57 +155,76 @@ class CnnVision(BaseVision):
         """
         if isinstance(warped, np.ndarray) and warped.ndim == 2:
             warped = cv2.cvtColor(warped, cv2.COLOR_GRAY2BGR)
-        cells = synth.cells_from_board(warped, self.size)
-        logits, hl_logit = self._forward(cells)
-        z = logits - logits.max(axis=1, keepdims=True)
-        e = np.exp(z)
-        prob = e / e.sum(axis=1, keepdims=True)
-        labels = prob.argmax(1).reshape(8, 8)
-        conf = float(prob.max(axis=1).mean())
-        # squares highlighted for the last move: (1) the colour at the cell edges against the
-        # colour of the same cell of the opposite parity (works almost always: the tint is
-        # visible at once), (2) the network head - a fallback when the geometry gave no two squares
-        hl_mask = None
-        geom_cells: list[tuple[int, int]] = []
-        try:
-            geom_cells = cv_board.highlight_squares(warped)
-        except Exception:  # noqa: BLE001 - a guess, never break recognition
-            geom_cells = []
-        if len(geom_cells) == 2:
-            hl_mask = np.zeros((8, 8), bool)
-            for r, c in geom_cells:
-                hl_mask[r, c] = True
-        elif hl_logit is not None:
-            # the network - only when it is sure about BOTH squares (otherwise the light pieces
-            # "warm up" the head and it takes them for the highlight)
-            hl8 = hl_logit.reshape(8, 8)
-            flat = hl8.reshape(-1)
-            order = np.argsort(flat)[::-1][:2]
-            if float(flat[order[1]]) > 0.5:
-                hl_mask = np.zeros(64, bool)
-                hl_mask[order] = True
-                hl_mask = hl_mask.reshape(8, 8)
-        # whose move: the site tints the two squares of the last move; the square that still
-        # holds a piece tells which colour just moved (works in the screen orientation)
-        # v3.9: the geometric highlight read is done ONCE and passed on - _turn_from_highlight
-        # used to call highlight_squares() again (two 3.5 ms calls per board)
-        self.last_turn = self._turn_from_highlight(warped, labels, hl_mask, geom_cells=geom_cells)
-        flipped = self._decide_flipped(labels)
-        self.last_flipped = flipped
-        if flipped:
-            labels = labels[::-1, ::-1].copy()
-            if hl_mask is not None:
-                hl_mask = hl_mask[::-1, ::-1].copy()
-        # the network may not recognise a custom piece (an unusual king) -> put the king back
-        self.last_king_notes = []
-        if recover_kings:
-            prob8 = prob.reshape(8, 8, len(synth.CLASSES))
+        # v3.10: the same board picture is read twice on a new position (the live loop's local
+        # sync, then the worker that re-reads the same frame) and again by the periodic check.
+        # The network pass is deterministic: keep its output for the last frame - one 1.9 MB
+        # compare (~0.1 ms) instead of a 9 ms forward.
+        cached = self._cache
+        if cached is not None and cached[0].shape == warped.shape and np.array_equal(cached[0], warped):
+            labels, prob, hl_logit, hl_mask, geom_cells, conf = cached[1:]
+        else:
+            cells = synth.cells_from_board(warped, self.size)
+            logits, hl_logit = self._forward(cells)
+            z = logits - logits.max(axis=1, keepdims=True)
+            e = np.exp(z)
+            prob = e / e.sum(axis=1, keepdims=True)
+            labels = prob.argmax(1).reshape(8, 8)
+            conf = float(prob.max(axis=1).mean())
+            # squares highlighted for the last move: (1) the colour at the cell edges against
+            # the colour of the same cell of the opposite parity (works almost always: the
+            # tint is visible at once), (2) the network head - a fallback when the geometry
+            # gave no two squares
+            hl_mask = None
+            try:
+                geom_cells = cv_board.highlight_squares(warped)
+            except Exception:  # noqa: BLE001 - a guess, never break recognition
+                geom_cells = []
+            if len(geom_cells) == 2:
+                hl_mask = np.zeros((8, 8), bool)
+                for r, c in geom_cells:
+                    hl_mask[r, c] = True
+            elif hl_logit is not None:
+                # the network - only when it is sure about BOTH squares (otherwise the light
+                # pieces "warm up" the head and it takes them for the highlight)
+                hl8 = hl_logit.reshape(8, 8)
+                flat = hl8.reshape(-1)
+                order = np.argsort(flat)[::-1][:2]
+                if float(flat[order[1]]) > 0.5:
+                    hl_mask = np.zeros(64, bool)
+                    hl_mask[order] = True
+                    hl_mask = hl_mask.reshape(8, 8)
+            self._cache = (warped.copy(), labels, prob, hl_logit, hl_mask, geom_cells, conf)
+        # v3.10: the orientation decision, the king memory and the last-move fields are shared
+        # by the UI thread and the recognition worker -> one lock around the cheap state part
+        # (the network pass above stays outside the lock).
+        with self._lock:
+            # whose move: the site tints the two squares of the last move; the square that
+            # still holds a piece tells which colour just moved (works in the screen orientation)
+            self.last_turn = self._turn_from_highlight(warped, labels, hl_mask, geom_cells=geom_cells)
+            self.last_turn_geom = len(geom_cells) == 2
+            flipped = self._decide_flipped(labels, last_turn=self.last_turn,
+                                           hl_reliable=self.last_turn_geom)
+            self.last_flipped = flipped
+            if self._new_position:
+                # v3.10: a new puzzle / a new game - where the kings stood in the old position
+                # says nothing about this one (the king memory is a hint for the same game only)
+                self._king_memory = {chess.WHITE: None, chess.BLACK: None}
             if flipped:
-                prob8 = prob8[::-1, ::-1]
-            labels, self.last_king_notes = self._fix_kings(labels, prob8)
-        # the highlight also names the move itself (from -> to) - used when a frame was missed
-        self.last_move = self._move_from_highlight(labels, hl_mask) if hl_mask is not None else None
-        return labels, conf
+                labels = labels[::-1, ::-1].copy()
+                if hl_mask is not None:
+                    hl_mask = hl_mask[::-1, ::-1].copy()
+            else:
+                labels = labels.copy()
+            # the network may not recognise a custom piece (an unusual king) -> put the king back
+            self.last_king_notes = []
+            if recover_kings:
+                prob8 = prob.reshape(8, 8, len(synth.CLASSES))
+                if flipped:
+                    prob8 = prob8[::-1, ::-1]
+                labels, self.last_king_notes = self._fix_kings(labels, prob8)
+            # the highlight also names the move itself (from -> to) - used when a frame was missed
+            self.last_move = self._move_from_highlight(labels, hl_mask) if hl_mask is not None else None
+            return labels, conf
 
     @staticmethod
     def _rc_name(rc: tuple[int, int]) -> str:
@@ -297,7 +324,8 @@ class CnnVision(BaseVision):
                 return chess.square_name(chess.square(4, chess.square_rank(to))) + sq_name(king)
         return None
 
-    ORIENT_MARGIN = 4   # |score| below this is too weak to change the remembered orientation
+    ORIENT_MARGIN = 4    # |score| below this is too weak to change the remembered orientation
+    ORIENT_STRONG = 8    # |score| this clear is trusted over the last-move highlight
 
     @staticmethod
     def _flip_score(labels: np.ndarray) -> int:
@@ -313,25 +341,146 @@ class CnnVision(BaseVision):
         bb = int(black[6:].sum())
         return (wb + bt) - (wt + bb)
 
-    def _decide_flipped(self, raw: np.ndarray) -> bool:
+    @classmethod
+    def _orient_score(cls, labels: np.ndarray) -> float:
+        """Combined "white at the bottom" score (> 0 normal, < 0 rotated 180) (v3.10).
+
+        Three independent signals, all antisymmetric under a 180-degree turn (a flipped
+        picture gives exactly -score):
+        * armies at home (`_flip_score`) - the opening / middlegame signal;
+        * the kings: a king almost always stands in its own half, which still tells the
+          orientation in a sparse endgame where the home-rank score is zero;
+        * pawns: white pawns advance up the screen, so on average they stand below the black
+          ones (small weight, clipped - it is the weakest of the three).
+        """
+        s = float(cls._flip_score(labels))
+        wk = np.argwhere(labels == _KING_WHITE)
+        bk = np.argwhere(labels == _KING_BLACK)
+        if len(wk) == 1 and len(bk) == 1:
+            s += float(wk[0][0]) - float(bk[0][0])
+        wp = np.argwhere(labels == 1)                 # synth.CLASSES: 1 = white pawn
+        bp = np.argwhere(labels == 7)                 #                   7 = black pawn
+        if len(wp) and len(bp):
+            s += 0.5 * float(np.clip(wp[:, 0].mean() - bp[:, 0].mean(), -3.5, 3.5))
+        return s
+
+    def _decide_flipped(self, raw: np.ndarray, last_turn: str | None = None,
+                        hl_reliable: bool = False) -> bool:
         """Is the board on screen rotated 180 (black at the bottom)?
 
-        The position is the only evidence: usually both armies stand at home (white at the
-        bottom) - a clear signal. In an endgame the signal is weak, so the previous answer is
-        kept. A manual "flip board" shows the same position turned around (the label grid is
-        the 180 rotation of the previous one) -> the orientation is toggled.
+        v3.10 - three sources, strongest first:
+        1. a manual / site "flip board": the label grid is the 180 rotation of the previous
+           one -> the orientation is toggled;
+        2. the position itself (`_orient_score`): a clear score (|s| >= ORIENT_STRONG) is
+           trusted always;
+        3. the last-move highlight on a FRESH position (a new puzzle / new game): puzzle boards
+           are shown from the solver's side and the solver is to move, so the colour that just
+           moved (seen on the tinted squares) names the bottom side exactly: a white move is
+           highlighted -> black to move -> black is at the bottom. This is what still works in
+           a sparse endgame where a king in the enemy half can outvote the real bottom side.
+
+        A NEW position (a new puzzle / a new game: not one move away) drops the remembered
+        orientation; puzzle boards alternate sides, and keeping the old answer read the new
+        puzzle upside down - a legal-looking but rotated position. When the evidence on a fresh
+        position is weak, the decision is marked weak and re-checked once the site's tint shows
+        up (`same` picture, highlight now visible). A move played afterwards ends the fresh
+        state, so the highlight can never flip a game in progress.
         """
         if not self.flip_detect:
+            self._new_position = False
             return False
-        s = self._flip_score(raw)
-        if (self._prev_raw is not None and raw.shape == self._prev_raw.shape
-                and np.array_equal(raw, self._prev_raw[::-1, ::-1])
-                and not np.array_equal(raw, self._prev_raw)):
-            self._orient = not bool(self._orient)        # the board was turned around
-        elif self._orient is None or abs(s) >= self.ORIENT_MARGIN:
-            self._orient = s < 0
+        s = self._orient_score(raw)
+        strong = abs(s) >= self.ORIENT_STRONG
+        prev = self._prev_raw
+        new_pos = False
+        turned = False
+        same = False
+        if prev is not None and raw.shape == prev.shape:
+            if np.array_equal(raw, prev):
+                same = True
+            elif np.array_equal(raw, prev[::-1, ::-1]):
+                self._orient = not bool(self._orient)   # the board was turned around
+                self._orient_weak = False
+                self._fresh = True
+                turned = True
+            elif self._one_move_like(prev, raw):
+                self._fresh = False        # a move was played: not the puzzle start any more
+            else:
+                new_pos = True             # a new puzzle / a new game
+                self._fresh = True
+        elif prev is None:
+            self._fresh = True
+        # highlight rule (only meaningful while `fresh`): side to move == bottom side
+        hl_flip = (last_turn == "b") if (hl_reliable and last_turn in ("w", "b")) else None
+
+        if same and not turned:
+            # the very same picture: the network output cannot have changed, and a second read
+            # must never re-decide (the worker reads the same frame the live loop just read).
+            # The only thing that can appear on an unchanged board is the site's last-move tint:
+            # a weak guess from the first frame is corrected by it (puzzle start, see above).
+            if self._fresh and self._orient_weak and hl_flip is not None:
+                self._orient, self._orient_weak = hl_flip, False
+        elif new_pos or self._orient is None:
+            if strong:
+                self._orient, self._orient_weak = s < 0, False
+            elif hl_flip is not None:
+                self._orient, self._orient_weak = hl_flip, False
+            elif abs(s) >= 1.0:
+                self._orient, self._orient_weak = s < 0, True      # a guess, re-check later
+            else:
+                self._orient_weak = True
+                if self._orient is None:
+                    self._orient = False
+        elif not turned:
+            # a move was played in the same game: the orientation is already decided and must
+            # not wobble on a weak endgame score (a king walking into the enemy half changes
+            # the score sign, and flipping the whole board mid-game was the old "sides mix"
+            # bug). Only a clear home-army picture may correct it.
+            if strong:
+                self._orient, self._orient_weak = s < 0, False
+            elif self._fresh and self._orient_weak and hl_flip is not None:
+                # the first frame of the puzzle had no highlight and a weak position score:
+                # the tint that appeared now names the bottom side reliably
+                self._orient, self._orient_weak = hl_flip, False
         self._prev_raw = raw.copy()
+        self._new_position = bool(new_pos)
         return bool(self._orient)
+
+    @staticmethod
+    def _one_move_like(prev: np.ndarray, cur: np.ndarray) -> bool:
+        """Could `cur` be the same game as `prev` (identical or one move later)? (v3.10)
+
+        A move relocates pieces of ONE colour: a quiet move (one piece), a capture (plus one
+        enemy piece gone), a castle (king + rook of one colour), a promotion (the moved pawn
+        becomes another piece). When pieces of both colours stand on new squares at once it is
+        not a move - it is a new position (a new puzzle / a new game) and the orientation
+        memory must be thrown away. This is what tells a sparse endgame puzzle (two kings
+        relocated) from an ordinary move: a cell count cannot.
+        """
+        diff = prev != cur
+        if not diff.any():
+            return True
+        if int(diff.sum()) > 6:
+            return False                              # a move changes at most 4 squares
+        landed = (cur != 0) & diff                    # squares that got a piece from `cur`
+        if not landed.any():
+            return False                              # pieces only vanished - not a move
+        mover = cur[landed]
+        white = bool((mover <= 6).all())              # 1..6: white pawn .. white king
+        black = bool((mover >= 7).all())
+        if not (white or black):
+            return False                              # both colours arrived -> two sides moved
+        # a capture replaces the enemy piece on the landing square, so the squares that became
+        # EMPTY can only be the mover's own (the from-square, a castling rook). An enemy piece
+        # that simply disappeared is not a single move: that is a new position.
+        gone = (prev != 0) & (cur == 0)
+        vals = prev[gone]
+        if len(vals):
+            if white and bool((vals >= 7).any()):
+                return False
+            if black and bool(((vals > 0) & (vals <= 6)).any()):
+                return False
+        return True
 
     @staticmethod
     def _turn_from_highlight(warped: np.ndarray, labels: np.ndarray,
@@ -370,16 +519,41 @@ class CnnVision(BaseVision):
             return None
         return "b" if k <= 6 else "w"
 
-    @staticmethod
-    def _looks_flipped(labels: np.ndarray) -> bool:
-        """White army on top two ranks and black on the bottom two -> the board is rotated 180."""
-        white = labels <= 6
-        black = labels >= 7
-        white_top = int((white[:2] & (labels[:2] > 0)).sum())
-        white_bottom = int((white[6:] & (labels[6:] > 0)).sum())
-        black_top = int((black[:2] & (labels[:2] > 0)).sum())
-        black_bottom = int((black[6:] & (labels[6:] > 0)).sum())
-        return (white_top + black_bottom) > (white_bottom + black_top) and (white_top + black_bottom) >= 4
+    def fork(self) -> "CnnVision":
+        """A private reader for a worker thread: shares the weights, owns its own memory (v3.10).
+
+        The live loop reads the board on the UI thread (`_cnn_sync`) and the recognition worker
+        reads a frame on its own thread. One shared orientation memory raced: a worker finishing
+        an old frame rewrote the "previous picture", and the next read saw a puzzle as a new
+        position (or missed the change at all). A fork copies the memory once, so the worker
+        continues from the same picture without touching the live state.
+        """
+        clone = CnnVision.__new__(CnnVision)
+        clone.size = self.size
+        clone.p = self.p                  # weights are read-only: shared
+        clone.has_hl_head = self.has_hl_head
+        clone.flip_detect = self.flip_detect
+        clone.calls = 0
+        clone.last_ms = 0.0
+        clone._lock = threading.RLock()
+        with self._lock:
+            # the frame cache is immutable once built (a new frame replaces the tuple), so the
+            # worker starts with the frame the live loop just read -> a cache hit, no second
+            # network pass for the same picture
+            clone._cache = self._cache
+            clone.last_flipped = self.last_flipped
+            clone.last_turn = None
+            clone.last_turn_geom = False
+            clone.last_move = None
+            clone._orient = self._orient
+            clone._prev_raw = None if self._prev_raw is None else self._prev_raw.copy()
+            clone._new_position = False
+            clone._orient_weak = self._orient_weak
+            clone._fresh = self._fresh
+            clone.last_hl_cells = []
+            clone._king_memory = dict(self._king_memory)
+            clone.last_king_notes = []
+        return clone
 
     def read_fen(self, warped: np.ndarray) -> tuple[str, float]:
         import time

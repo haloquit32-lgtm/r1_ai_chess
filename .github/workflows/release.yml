@@ -72,6 +72,7 @@ jobs:
           python tests/test_v36.py
           python tests/test_v371.py
           python tests/test_v38.py
+          python tests/test_v310.py
 
       - name: Build exe (PyInstaller)
         shell: pwsh

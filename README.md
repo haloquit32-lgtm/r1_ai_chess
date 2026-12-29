@@ -3,6 +3,44 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.10.0 — the board knows whose move it is (puzzles with alternating sides)
+
+Puzzle boards alternate sides: one puzzle is solved as White (white at the bottom), the next
+one as Black (the whole board is rotated 180). Keeping the previous orientation read the new
+puzzle upside down — a legal-looking but rotated position, so the app suggested moves for the
+wrong colour. Fixed from three sides:
+
+* **A new position drops the remembered orientation.** `_one_move_like()` tells a move from a
+  new position: a move relocates pieces of ONE colour (a capture replaces the enemy piece on
+  the landing square, castling moves a king + rook), so both sides standing on new squares at
+  once is a new puzzle, not a move — the orientation is decided from the position itself again.
+* **The last-move tint names the bottom side.** On a fresh puzzle the site highlights the
+  opponent's move and the solver is to move: a white piece on the tinted square means Black is
+  at the bottom. This still works in a sparse endgame where a king in the enemy half outvotes
+  the home-army score. The tint is only trusted when the position score is weak
+  (`|score| >= 8` always wins), only while the position is fresh (a move played ends it), and
+  a weak first decision is re-checked as soon as the tint appears. A weak score can no longer
+  flip the board in the middle of a game.
+* **Same pieces, other side to move is adopted.** `_cnn_sync()` used to return "unchanged" for
+  the same placement, so a side-of-move correction never reached the session. Now the tint's
+  side (`last_turn_geom`, the geometric two-square read) is applied, the engine is restarted
+  on the corrected position, and a manual "flip board" only flips the orientation — a flip
+  never changes whose turn it is.
+
+Also in 3.10:
+
+* **Frame cache**: the same board picture is read twice on every new position (the live loop's
+  local sync and the worker that re-reads the same frame, plus the periodic check). The
+  network pass is deterministic, so its output is kept for the last frame: a warm read is
+  0.4 ms instead of 9 ms, identical labels.
+* **The worker reads its own fork**: `CnnVision.fork()` shares the weights and starts with the
+  live frame cache, but owns its orientation memory — a slow worker finishing an old frame
+  can no longer rewrite the live "previous picture".
+* **`_looks_flipped()` removed** (dead code, `_orient_score` replaced it in 3.9) and the
+  two-ply search skips moves that cannot start on a changed square (35-45 legal moves ->
+  2-6 candidates).
+* **`stats["side_changes"]`** counts the side-of-move adoptions.
+
 ## v3.9.0 — latency pass: the whole live loop is 3-15x cheaper
 
 Everything on the hot path (screen grab -> board warp -> change check -> CNN -> engine ->
@@ -259,6 +297,7 @@ python tests/test_v34.py       # human policy, guard, score conversion
 python tests/test_v35.py       # arrow look, knight arrow, arrow reader
 python tests/test_v36.py       # auto-update: version, release parsing, HTTP round-trip, staging, .bat
 python tests/test_v37.py       # reference arrows in blue, castling 2-square arrow, 3x eval bar with the score inside
+python tests/test_v310.py      # puzzle sides alternate: orientation, side to move, my side, worker fork, frame cache
 ```
 
 `tests/test_v36.py` runs without the network (a local HTTP server) and checks the update

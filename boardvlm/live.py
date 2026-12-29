@@ -680,6 +680,8 @@ class BoardTracker:
             return self.board, "first frame"
 
         if self.board.board_fen() == rec_board.board_fen():
+            # the image's turn is only a guess here (a VLM always says "white to move"):
+            # a repeated position must not flip the side the tracker already knows
             return self.board, "unchanged"
 
         hit = self._single_move(self.board, rec_board.board_fen())
@@ -726,7 +728,11 @@ class BoardTracker:
         # board jumped (undo, missed moves, wrong recognition) -> trust vision, guess the turn
         b = rec_board.copy()
         if not turn_known and self.board is not None:
-            b.turn = self.board.turn      # no highlight in the image: keep the turn we knew
+            # v3.10: the image has no last-move highlight. After a jump the old turn is a coin
+            # flip - a new puzzle arbitrarily has White or Black to move, and keeping the
+            # previous puzzle's turn made the app play for the wrong side. The site shows the
+            # player's side at the bottom, and it is the player's move -> the bottom side moves.
+            b.turn = chess.BLACK if flipped else chess.WHITE
         if b.board_fen() == _START_PLACEMENT:
             b.turn = chess.WHITE          # the start position is always White to move
         if not b.is_valid():
@@ -764,7 +770,17 @@ class BoardTracker:
         hit = push_matching(board)
         if hit is not None:
             return hit
+        # v3.10: only a move that starts on a square whose piece differs from the target can be
+        # the first of the two plies (35-45 legal moves -> 2-6 candidates, 15x faster)
+        diff = None
+        try:
+            target = chess.Board(board_fen + " w - - 0 1")
+            diff = {sq for sq in chess.SQUARES if board.piece_at(sq) != target.piece_at(sq)}
+        except Exception:  # noqa: BLE001 - a broken placement: fall back to the plain loop
+            diff = None
         for m1 in board.legal_moves:
+            if diff is not None and m1.from_square not in diff:
+                continue
             mid = board.copy()
             mid.push(m1)
             hit = push_matching(mid)
@@ -1780,7 +1796,8 @@ class LiveSession:
         self._engine_lock = threading.Lock()      # serialises searches on the shared engine
         self._engine_create_lock = threading.Lock()
         self._last_log = (None, 0.0)
-        self.stats = {"frames": 0, "recognitions": 0, "changes": 0, "local_moves": 0}
+        self.stats = {"frames": 0, "recognitions": 0, "changes": 0, "local_moves": 0,
+                      "side_changes": 0}
         # health() -> (ok, message); called before recognising so a dead backend is not hammered
         self.health = health if health is not None else (lambda: check_backend(self.vision, timeout=1.5))
         self.backoff_s = backoff_s
@@ -2007,7 +2024,10 @@ class LiveSession:
         cls = HumanWorker if self.bot == "human" else AnalysisWorker
         kw = {"policy": self.policy, "guard": self.human_guard, "guard_depth": self.human_guard_depth,
               "guard_cp": self.human_guard_cp} if cls is HumanWorker else {}
-        self.worker = cls(self.gen, warped, self.vision, self.sf_path, self.q, self.tracker,
+        # v3.10: the worker reads on its own thread: give it a fork with private memory so a
+        # slow worker finishing an old frame cannot rewrite the live orientation state
+        vision = self.vision.fork() if hasattr(self.vision, "fork") else self.vision
+        self.worker = cls(self.gen, warped, vision, self.sf_path, self.q, self.tracker,
                           self.cfg, engine_getter=self._get_engine, engine_lock=self._engine_lock, **kw)
         self.worker.start()
 
@@ -2142,7 +2162,7 @@ class LiveSession:
                 self.rec = rec
                 self.board = board
                 self._arrow_cand = None
-                if rec is not None:
+                if rec is not None and not str(status).startswith("invalid"):
                     self.flipped = bool(getattr(rec, "flipped", False))
                 self.engine = {}
                 self._eng_first_at = None
@@ -2574,18 +2594,54 @@ class LiveSession:
             return False, False
         try:
             placement = synth.labels_to_placement(labels)
-            turn = getattr(vision, "last_turn", None) or ("w" if self.tracker.board.turn else "b")
+            last_turn = getattr(vision, "last_turn", None)
+            last_flipped = bool(getattr(vision, "last_flipped", False))
+            # v3.10: the geometric tint is the reliable turn source (the network head is a guess)
+            turn_from_geom = bool(getattr(vision, "last_turn_geom", False))
+            # no highlight -> the side at the bottom (the player's side) is to move
+            turn = (last_turn if last_turn in ("w", "b") else None) or ("b" if last_flipped else "w")
             rec_board = chess.Board(f"{placement} {turn}")
         except Exception:  # noqa: BLE001
             return False, False
         before = self.tracker.board.board_fen()
-        if rec_board.board_fen() == before:
-            return True, False                  # only a highlight / dots / animation
         prev = self.tracker.board
+        if rec_board.board_fen() == before:
+            # v3.10: same pieces, different side or orientation. A puzzle swap can show the
+            # same position from the other side (or turn the board 180 for the same position);
+            # the old early return called this "unchanged", so the session kept the previous
+            # side / arrow direction for ever and the app played for the wrong colour.
+            # A manual "flip board" is the same picture rotated: orientation follows, the
+            # side to move is only taken from the last-move tint (the image's own evidence),
+            # never from "bottom side moves" - flipping the board does not change whose turn it is.
+            flip_changed = last_flipped != self.flipped
+            want_turn = (chess.WHITE if last_turn == "w" else chess.BLACK) \
+                if (last_turn in ("w", "b") and turn_from_geom) else None
+            turn_changed = want_turn is not None and want_turn != prev.turn
+            if turn_changed:
+                b = prev.copy()
+                b.turn = want_turn
+                if not b.is_valid():
+                    turn_changed = False          # the side that would move is in check
+            if not flip_changed and not turn_changed:
+                return True, False                # only a highlight / dots / animation
+            self.flipped = last_flipped
+            self._last_msg = None
+            self._set_pos_warp(warp)
+            self.stats["changes"] += 1
+            self.stats["side_changes"] = self.stats.get("side_changes", 0) + 1
+            if turn_changed:
+                prev.turn = want_turn
+                self.tracker.last_move_san = None
+                self.log(f"[live] side to move: {'white' if prev.turn else 'black'} "
+                         f"(same position, flipped={self.flipped})")
+                self._start_engine_worker(prev.copy(), "side to move changed")
+            else:
+                self.log(f"[live] the board is now shown flipped={self.flipped} (same position)")
+            return True, True
         try:
             board, status = self.tracker.update(
-                rec_board, turn_known=bool(getattr(vision, "last_turn", None)),
-                flipped=bool(getattr(vision, "last_flipped", False)),
+                rec_board, turn_known=bool(last_turn),
+                flipped=last_flipped,
                 last_move=getattr(vision, "last_move", None))
         except Exception:  # noqa: BLE001
             self.tracker.board = prev
@@ -2596,9 +2652,14 @@ class LiveSession:
             if not allow_reset or not board.is_valid():
                 self.tracker.board = prev
                 return False, False
-        if board.board_fen() == before:
-            return True, False
-        self.flipped = bool(getattr(vision, "last_flipped", False))
+        if status.startswith("invalid") or board.board_fen() == before:
+            # v3.10: the read did not give a legal position (a mid-animation frame, a covered
+            # board, a stale orientation). This used to return "handled, not moved" and the
+            # live loop silently ignored the change - a new puzzle was never adopted. Restore
+            # the tracked board and report "not handled": the full worker re-reads the frame.
+            self.tracker.board = prev
+            return False, False
+        self.flipped = last_flipped
         self._last_msg = None
         self._set_pos_warp(warp)
         self.stats["changes"] += 1
