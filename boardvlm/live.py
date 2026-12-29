@@ -1287,6 +1287,21 @@ class Cv2Overlay:
         frame = state.get("frame")
         if frame is None:
             return
+        # v3.19.1: the same picture as last tick -> no 6 MB copy, no arrow redraw, no imshow
+        # (the Tk overlay has had this short-circuit since v3.7; this one redrew every tick)
+        boxes0 = list(state.get("boxes") or [])
+        bar0 = state.get("eval_bar")
+        sig = (tuple((b.get("uci"), b.get("hex")) for b in boxes0), state.get("label") or "",
+               bool(state.get("flipped")), state.get("quad") is not None,
+               (round(float(bar0.get("share", 0.5)), 3), bar0.get("text"), tuple(bar0.get("rect") or ()))
+               if bar0 else None)
+        if sig == getattr(self, "_sig", None):
+            try:
+                cv2.waitKey(1)          # the window still has to answer (Esc / the X button)
+            except Exception:           # noqa: BLE001
+                pass
+            return
+        self._sig = sig
         quad = state.get("quad")
         origin = state.get("origin", (0, 0))
         # v3.9: the frame can be a crop of the screen (the live loop grabs the board area only)
@@ -1888,7 +1903,7 @@ class LiveSession:
         # state are the per-tick cost, and a silent board used to pay it 50 times a second.
         self._idle_since = time.time()
         self.idle_poll = bool(idle_poll)      # --no-idle-poll: poll at --poll all the time
-        self.idle_backoff_s = (1.5, 8.0)      # idle thresholds: slow down after 1.5 s, more after 8 s
+        self.idle_backoff_s = (1.5, 8.0, 40.0)  # v3.19.1: 1.5 s -> 35 ms, 8 s -> 60 ms, 40 s -> 120 ms
         self.change_threshold = change_threshold
         self.origin = origin
         self.overlay = overlay or NullOverlay(log=log)
@@ -1956,6 +1971,10 @@ class LiveSession:
         self.min_depth = int(min_depth)  # do not show a move before Stockfish reaches this depth
         self.cnn_check_ms = int(cnn_check_ms)   # periodic CNN "did the board really change?" check
         self._last_cnn_check = 0.0
+        # v3.19.1: the periodic CNN check backs off (x2 up to 8x) while the board stays the
+        # same, and is skipped entirely when the board is the picture the CNN read last time
+        self._cnn_iv_ms = float(self.cnn_check_ms)
+        self._cnn_check_warp = None
         # auto-play (--play): the mouse drags the best move
         self.play = bool(play)
         self.play_depth = int(play_depth)
@@ -2052,12 +2071,64 @@ class LiveSession:
         if not self.idle_poll:
             return base
         idle = time.time() - self._idle_since
-        a, b = self.idle_backoff_s
+        a, b = self.idle_backoff_s[0], self.idle_backoff_s[1]
+        c = self.idle_backoff_s[2] if len(self.idle_backoff_s) > 2 else None
         if idle < a:
             return base
         if idle < b:
             return max(base, min(35, base * 2))
-        return max(base, min(60, base * 4))
+        if c is None or idle < c:
+            return max(base, min(60, base * 4))
+        return max(base, min(120, base * 8))     # v3.19.1: a board silent for 40 s -> 120 ms
+
+    FRAME_NOISE = 0.15      # v3.19.1: mean |diff| on a 1/8 grid below this = the same picture
+
+    @classmethod
+    def _frame_quiet(cls, prev, frame) -> bool:
+        """v3.19.1: is `frame` the same picture as `prev`?
+
+        The old `np.array_equal` compared 1.9 MB byte by byte (0.43 ms a call) and called ANY
+        changed pixel a change: a cursor over the board or a clock ticking inside the crop sent
+        the loop through the warp, the checkerboard test and the square diff on every poll.
+        Here both frames are sampled on a 1/8 grid (~0.13 ms) and the mean |difference| is
+        compared with the noise floor: a cursor is ~0.04, a selection highlight ~0.4, a real
+        move ~0.6.
+        """
+        if prev is None or getattr(prev, "shape", None) != getattr(frame, "shape", None):
+            return False
+        d = prev[::8, ::8].astype(np.int16) - frame[::8, ::8].astype(np.int16)
+        return float(np.abs(d).mean()) < cls.FRAME_NOISE
+
+    def _cnn_check_due(self, warp) -> bool:
+        """v3.19.1: is the periodic CNN check due?  (and is there anything to ask)
+
+        The check exists for a change the pixel threshold missed.  While the board keeps
+        changing it runs every `--cnn-check-ms`; while the board stays the same the interval
+        doubles up to 8x, and the check is SKIPPED when the straightened board is the very
+        picture the CNN read last time - the same picture cannot give another answer.
+        """
+        if self.cnn_check_ms <= 0 or warp is None or self.quad is None:
+            return False
+        if self.tracker.board is None or self.last_warp is None:
+            return False
+        if not hasattr(self.vision, "read_labels"):
+            return False
+        if (time.time() - self._last_cnn_check) * 1000.0 < self._cnn_iv_ms:
+            return False
+        if self._cnn_check_warp is not None and not board_changed(
+                self._cnn_check_warp, warp, self.change_threshold):
+            self._last_cnn_check = time.time()      # nothing to ask: wait one interval
+            return False
+        return True
+
+    def _cnn_check_done(self, moved: bool) -> None:
+        """v3.19.1: the CNN check ran - back off while it finds nothing, reset on a move."""
+        base = float(self.cnn_check_ms)
+        self._last_cnn_check = time.time()
+        if moved:
+            self._cnn_iv_ms = base
+        else:
+            self._cnn_iv_ms = min(base * 8.0, max(base, self._cnn_iv_ms * 2.0))
 
     def _mouse_held(self) -> bool:
         try:
@@ -2684,7 +2755,7 @@ class LiveSession:
         self._bar_memo = (key, placement)
         return placement
 
-    def _eval_bar(self) -> dict | None:
+    def _eval_bar(self, fen: str | None = None) -> dict | None:
         if self.eval_bar_mode == "off" or self.quad is None or self.frame is None:
             return None
         if self.board is not None and self.board.is_checkmate():
@@ -2708,7 +2779,8 @@ class LiveSession:
             # remember the value: while Stockfish thinks about the NEXT move the bar keeps
             # showing it instead of blinking away and back on every move
             share, label = float(sh[0]), sh[1]
-            fen = self.board.fen() if self.board is not None else None
+            if fen is None and self.board is not None:
+                fen = self.board.fen()
             ema = self._bar_ema
             if ema is not None and ema.get("fen") == fen and 0.0 < share < 1.0:
                 prev = float(ema["share"])
@@ -2744,7 +2816,10 @@ class LiveSession:
 
     def state(self) -> dict:
         opp = self._opp_turn()
-        in_game = self.in_game()
+        # v3.19.1: one fen() a tick - in_game() and the eval bar's "same position" key used to
+        # build it again (chess.Board.fen() is ~0.05 ms each time, 60 ticks a second)
+        fen = self.board.fen() if self.board is not None else None
+        in_game = True if fen is None else fen.split(" ", 1)[0] != _START_PLACEMENT
         shown = self.arrows if (in_game and (self.opponent_arrows or not opp)) else []
         if self.hide_arrows:
             shown = []
@@ -2794,10 +2869,10 @@ class LiveSession:
                      else "not in a game - no arrows",
             "status": self.status,
             "flipped": self.flipped,
-            "fen": self.board.fen() if self.board is not None else None,
+            "fen": fen,
             "turn": ("w" if self.board.turn else "b") if self.board is not None else None,
             "arrow_scale": self.arrow_scale,
-            "eval_bar": self._eval_bar(),
+            "eval_bar": self._eval_bar(fen),
             "premove": self.premove,
             "puzzle": self.puzzle.on,
         }
@@ -3255,6 +3330,8 @@ class LiveSession:
         """A new position was applied: the puzzle "Next" timer starts again."""
         self._board_changed_at = time.time()
         self._puzzle_tries = 0
+        if hasattr(self, "_cnn_iv_ms"):
+            self._cnn_iv_ms = float(self.cnn_check_ms)     # v3.19.1: a real change -> fast checks
 
     def _puzzle_observe(self, prev_board, board, status: str) -> None:
         """A new position was read: is the board a puzzle now? (v3.18, --puzzle auto)"""
@@ -3423,9 +3500,7 @@ class LiveSession:
         # v3.19: the grabber returns the SAME array when the picture did not change (the raw
         # BGRA shot was equal): `is` is free, the 1 MB compare is skipped on the hot path
         prev_frame = self._grab_prev
-        same = (prev_frame is frame) or (
-            prev_frame is not None and prev_frame.shape == frame.shape
-            and bool(np.array_equal(prev_frame, frame)))
+        same = (prev_frame is frame) or self._frame_quiet(prev_frame, frame)
         # v3.19: `_idle_since` is NOT reset here any more.  A cursor moving over the board, a
         # clock ticking inside the crop - the pixels change every frame while the POSITION is
         # the same, and the loop stayed at 20 ms warping and diffing an unchanged board for
@@ -3612,19 +3687,17 @@ class LiveSession:
                                 self._backoff_until = now + self.backoff_s
                                 self._pending = True
                                 self._report(msg)
-        elif (not same and self.cnn_check_ms > 0 and warp is not None and self.quad is not None
-              and self.tracker.board is not None and self.last_warp is not None
-              and hasattr(self.vision, "read_labels")
-              and (time.time() - self._last_cnn_check) * 1000.0 >= self.cnn_check_ms):
+        elif (not same and self._cnn_check_due(warp)):
             # pixels say "nothing changed" - still ask the CNN now and then: a tiny change
             # (a highlight moved, a piece slipped under the threshold) must not freeze the board.
             # v3.9: only for a frame that differs at all - an identical frame (the common case,
             # the board waits for a move) cannot hide a change, so the 8 ms check is skipped
-            self._last_cnn_check = time.time()
             try:
                 _handled, moved = self._cnn_sync(warp, allow_reset=False)
             except Exception:  # noqa: BLE001
                 moved = False
+            self._cnn_check_warp = warp
+            self._cnn_check_done(moved)
             if moved:
                 self.last_warp = warp
                 self._set_pos_warp(warp)

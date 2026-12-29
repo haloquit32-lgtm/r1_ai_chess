@@ -3,6 +3,32 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.19.1 — the idle loop costs nothing, even when the screen is not frozen
+
+v3.19 stopped the engine and slowed the polling down. Two things still burned CPU while the
+board simply waited for a move:
+
+* **any changed pixel was a change.** `np.array_equal` compared 1.9 MB every tick (0.43 ms)
+  and — worse — a cursor over the board or a clock ticking inside the crop sent the loop
+  through `warp_board` (1.3 ms) + the checkerboard test + the square diff on **every** poll.
+  A frame is now compared on a 1/8 grid (0.13 ms) and the mean |difference| is compared with
+  the noise floor: a cursor is ~0.04, a selection highlight ~0.4, a real move ~0.6, the
+  threshold is `FRAME_NOISE = 0.15`. A noise frame is "the same picture": no warp at all
+  (measured: 2.5 ms -> 0.26 ms a tick on a cursor-over-board frame);
+* **the periodic CNN check** counted as "due" every 800 ms whenever the frame differed at all
+  — 30 ms of CNN a call, ~4 % of a core for a board that had not changed. Now it is **skipped**
+  when the straightened board is the picture the CNN read last time, and the interval doubles
+  while it keeps finding nothing (800 -> 1600 -> 3200 -> 6400 ms); a real move resets it;
+* a third idle tier: a board silent for 40 s is polled at **120 ms** (20 -> 35 -> 60 -> 120);
+* `state()` builds the FEN **once a tick** — `in_game()` and the eval bar's "same position"
+  key used to build it again (~0.05 ms each, 60 ticks a second);
+* the OpenCV overlay got the same "same picture -> do not redraw" short-circuit the Tk overlay
+  has had since v3.7 (it copied 6 MB and called `imshow` every tick).
+
+* Tests: `tests/test_v3191.py` (the noise floor against a real move, no warp on a noise
+  frame, the CNN backoff and the skip of the same picture, the 120 ms tier, one FEN a tick,
+  the OpenCV overlay short-circuit).
+
 ## v3.19.0 — CPU: the engine stops at depth 20, the idle board is polled less
 
 The program kept the CPU busy all the time, and the biggest reason was not the loop:
