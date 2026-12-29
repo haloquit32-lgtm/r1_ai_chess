@@ -344,7 +344,10 @@ def test_check_mate_stalemate():
                 assert ok is False, sess.status
                 assert sess.worker is None and sess.arrows == [] and sess.engine == {}
                 assert sess._eng_depth == -1 and sess.board is pos
-                assert sess.status == think.game_over_text(pos), sess.status
+                # v3.8: the result is told for the player ("Checkmate - you won") when the
+                # side he plays is known, the neutral wording otherwise
+                assert sess.status in (think.game_over_text(pos), think.game_result(pos, sess._my_side())), sess.status
+                assert sess.status == think.game_result(pos, sess._my_side()), sess.status
             # check (not mate): the engine runs as usual
             sess.engine = {}
             ok = sess._start_engine_worker(chk)

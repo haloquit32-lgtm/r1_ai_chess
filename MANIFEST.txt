@@ -1,9 +1,24 @@
-CHESS-VLM 3.7.1 — what is in the archive
+CHESS-VLM 3.8.0 — what is in the archive
 
 Unpack the archive (for example into C:\Users\<you>\Desktop\chess-vlm) and open PowerShell
 in that folder, or just double-click chessvlm-live.exe in the release zip.
 
-WHAT IS NEW IN 3.7.1 (tray icon, a working update, a deeper blue icon)
+WHAT IS NEW IN 3.8.0 (blue launcher, any version on demand, engine fixes)
+  * AI R1CHESS Launcher.exe - the blue launcher window: sidebar (Main / Settings / Power of
+    Engine), banner, three mode cards, ENGINE STATUS, version picker, PLAY, update hint.
+    - any version can be downloaded into its own folder (versions never conflict), removed
+      with a confirmation, and selected with one click;
+    - Power of Engine: CPU threads, hash memory, GPU switch, presets -> --threads/--hash;
+    - Settings is empty for now.
+  * Bug fixes:
+    - the fast local move detector said "move (local)" instead of the real move, and the
+      eval bar could flip the sign (-6 -> +6) because the score was converted with the
+      wrong side to move; every engine line now carries its own side to move;
+    - a mate / stalemate / draw is announced for you ("Checkmate - you won"), and the site's
+      result window over the board clears the arrows and the eval bar at once;
+    - a board covered by that window is never fed to the board reader any more.
+
+WHAT WAS NEW IN 3.7.1 (tray icon, a working update, a deeper blue icon)
   * The overlay is frameless and click-through, so Esc can never reach it - the only way out
     was Task Manager.  Now: a notification-area icon (click it -> Exit / Check for updates /
     Open the log file / Open the program folder) and the global key Ctrl+Alt+Q
@@ -39,6 +54,7 @@ WHAT WAS NEW IN 3.6.1 (rollback to the 3.6 Python build + three fixes)
 
 FILES
   live.py                 entry point: screen -> CNN -> Stockfish -> arrows over the board
+  launcher.py             entry point: the launcher window (versions, engine power, PLAY)
   cli.py                  engine discovery and one-shot FEN analysis helpers
   boardvlm/
     live.py               LiveSession: capture, detection, tracking, overlay, auto-play

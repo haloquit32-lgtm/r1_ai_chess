@@ -71,6 +71,7 @@ jobs:
         run: |
           python tests/test_v36.py
           python tests/test_v371.py
+          python tests/test_v38.py
 
       - name: Build exe (PyInstaller)
         shell: pwsh
@@ -80,6 +81,16 @@ jobs:
         shell: pwsh
         run: |
           if (-not (Test-Path dist/ChessVLM/chessvlm-live.exe)) { throw "chessvlm-live.exe was not built" }
+          if (-not (Test-Path "dist/ChessVLM/ChessVLM Launcher.exe")) { throw "ChessVLM Launcher.exe was not built" }
+          $lout = & "dist/ChessVLM/ChessVLM Launcher.exe" --version 2>&1 | Out-String
+          Write-Host "launcher stdout: $lout"
+          # windowed exe: the version also lands in %LOCALAPPDATA%\ChessVLM\launcher.log
+          $llog = Join-Path $env:LOCALAPPDATA "ChessVLM\launcher.log"
+          $lText = if (Test-Path $llog) { Get-Content $llog -Raw } else { "" }
+          Write-Host "launcher log: $lText"
+          if (($lout + $lText) -notmatch "chess-vlm launcher $env:APP_VERSION") {
+            throw "launcher --version mismatch (stdout: $lout / log: $lText)"
+          }
           $out = & dist/ChessVLM/chessvlm-live.exe --version 2>&1 | Out-String
           Write-Host "stdout: $out"
           # the exe is a windowed app (console=False): its output goes to the log file

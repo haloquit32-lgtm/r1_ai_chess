@@ -110,6 +110,21 @@ def hex_to_rgb(h: str) -> tuple[int, int, int]:
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
 
 
+def info_turn(info: dict | None, board: chess.Board | None) -> str:
+    """Side to move the engine line `info` was computed for: "w" or "b" (v3.8).
+
+    Engine scores are always from the side to move.  The line carries the turn it was
+    computed for in `_turn` (set together with `position fen`); `board` is only the fallback
+    for old callers/tests.  Using the stored turn is what keeps the eval bar from flipping
+    sign when the tracked board has already moved on to the next move.
+    """
+    if info:
+        t = info.get("_turn")
+        if t in ("w", "b"):
+            return t
+    return "w" if (board is None or board.turn) else "b"
+
+
 def line_cp(info: dict) -> float | None:
     """Score of a Stockfish line in centipawns, from the side-to-move point of view."""
     if not info or "score" not in info:
@@ -1382,11 +1397,13 @@ class AnalysisWorker(threading.Thread):
     def __init__(self, gen: int, warped: np.ndarray | None, vision: BaseVision, sf_path: str,
                  q: "queue.Queue", tracker: BoardTracker, cfg: WorkerCfg,
                  known_board: chess.Board | None = None,
+                 known_status: str | None = None,
                  engine_getter=None, engine_lock: "threading.Lock | None" = None):
         super().__init__(daemon=True)
         self.gen = gen
         self.warped = warped
         self.known_board = known_board   # set -> skip the VLM, the board was detected locally
+        self.known_status = known_status # v3.8: "move Nf3" instead of the old "move (local)"
         self.vision = vision
         self.sf_path = sf_path
         self.q = q
@@ -1413,7 +1430,9 @@ class AnalysisWorker(threading.Thread):
         cfg = self.cfg
         if self.known_board is not None:
             # fast path: the move was found locally on the board diff, no VLM call at all
-            board, status = self.known_board, "move (local)"
+            # v3.8: report the real move ("move Nf3"), not the internal "move (local)" tag:
+            # that text used to sit on the overlay label until the engine reached min_depth
+            board, status = self.known_board, (self.known_status or "move")
             self.q.put(("recognized", self.gen, (None, board, status)))
         else:
             try:
@@ -1447,6 +1466,11 @@ class AnalysisWorker(threading.Thread):
 
     def _run_engine(self, board: chess.Board, cfg) -> None:
         """Stream Stockfish for `board` into the queue (HumanWorker replaces this)."""
+        # v3.8: the side to move is fixed HERE, together with `position fen`, and travels with
+        # every line.  The session used to convert the score with self.board.turn at display
+        # time; if that board had moved on (the next move was already applied) the number came
+        # out with the sign of the other side - the "-6 became +6" bug on the eval bar.
+        turn0 = "w" if board.turn else "b"
         shared = self.engine_getter is not None
         sf: Stockfish | None = None
         locked = False
@@ -1472,6 +1496,8 @@ class AnalysisWorker(threading.Thread):
                     break
                 if self.stop_event.is_set():
                     continue  # keep draining until the engine answers `stop` with bestmove
+                upd = dict(upd)
+                upd["_turn"] = turn0
                 self.q.put(("engine", self.gen, (board, upd)))
         except EngineError as e:
             # the engine process died (crash / killed): tell the session so it restarts it
@@ -1560,9 +1586,11 @@ class HumanWorker(AnalysisWorker):
                             pass
             if self.stop_event.is_set():
                 return
+            turn0 = "w" if board.turn else "b"
             for i, c in enumerate(cands[:2]):
                 info = {"multipv": i + 1, "depth": 99, "pv": [c["uci"]], "score_kind": "cp",
-                        "score": cp, "human": True, "guard": guarded, "prob": c.get("prob")}
+                        "score": cp, "human": True, "guard": guarded, "prob": c.get("prob"),
+                        "_turn": turn0}
                 self.q.put(("engine", self.gen, (board, info)))
         except Exception as e:  # noqa: BLE001
             self.q.put(("error", self.gen, str(e)))
@@ -1654,6 +1682,10 @@ class LiveSession:
         self._backoff_until = 0.0
         self._last_msg = None
         self._pending = False   # a board change waiting for the backend to come back
+        self._over_text = ""    # v3.8: the game on the board is finished ("Checkmate - you won")
+        self._covered_at = 0.0  # v3.8: when the board was last seen covered (result window)
+        self._covered_since = 0.0   # v3.8: when the cover started (a flicker is ignored)
+        self.covered_grace_s = 0.25  # v3.8: how long a cover must last to count as "game over"
         self.local_moves = local_moves   # try the no-VLM move detection before calling the model
         self.min_depth = int(min_depth)  # do not show a move before Stockfish reaches this depth
         self.cnn_check_ms = int(cnn_check_ms)   # periodic CNN "did the board really change?" check
@@ -1886,7 +1918,7 @@ class LiveSession:
             self._eng_depth = -1
             self._eng_pending = {}
             return False
-        over = think.game_over_text(board)          # v3.2: mate / stalemate / draw
+        over = self._game_over(board)               # v3.8: mate / stalemate / draw (for you)
         if over:
             self._cancel_worker()
             self.gen += 1
@@ -1900,6 +1932,7 @@ class LiveSession:
             self._say(over)
             self.log(f"[live] {over}")
             return False
+        self._over_text = ""
         self._cancel_worker()
         self.gen += 1
         self.board = board
@@ -1916,7 +1949,7 @@ class LiveSession:
         kw = {"policy": self.policy, "guard": self.human_guard, "guard_depth": self.human_guard_depth,
               "guard_cp": self.human_guard_cp} if cls is HumanWorker else {}
         self.worker = cls(self.gen, None, self.vision, self.sf_path, self.q, self.tracker,
-                          self.cfg, known_board=board,
+                          self.cfg, known_board=board, known_status=status,
                           engine_getter=self._get_engine, engine_lock=self._engine_lock, **kw)
         self.worker.start()
         return True
@@ -2008,9 +2041,11 @@ class LiveSession:
                 self._arrows_pending = None
                 self.status = status
                 if board is not None:
-                    over = think.game_over_text(board)
+                    over = self._game_over(board)
                     if over:
                         self.status = over
+                    elif not self._covered_check(self.last_warp):
+                        self._over_text = ""      # a new game started
                 dt = time.time() - getattr(self, "_worker_t0", time.time())
                 self.log(f"[live] {self.status}: {board.fen()}  ({dt:.1f}s)")
                 for w in (rec.warnings[:2] if rec is not None else []):
@@ -2049,6 +2084,115 @@ class LiveSession:
                 self._report(payload)
                 self._backoff_until = time.time() + self.backoff_s
                 self._pending = True
+
+    def _game_over(self, board: chess.Board | None) -> str:
+        """Result text for a finished position, remembered in `self._over_text` (v3.8)."""
+        if board is None:
+            return ""
+        txt = think.game_result(board, self._my_side())
+        if txt:
+            self._over_text = txt
+        return txt
+
+    def _board_lost(self, score: float = 0.0) -> None:
+        """The board is not on screen any more.
+
+        v3.8: a game was being played, so a vanished board is the site's result window (a
+        minimised window looks the same - the message says both).  When the last position
+        the app saw had a mate in one for the mover, that is what just happened: the result
+        is announced at once instead of "board not found".
+        """
+        board = self.board
+        if board is not None and not self._over_text and self.in_game():
+            try:
+                mv = think.mate_in_one(board)
+            except Exception:  # noqa: BLE001
+                mv = None
+            if mv is not None:
+                mine = ("w" if board.turn else "b") == self._my_side()
+                self._over_text = "Checkmate - you won" if mine else "Checkmate - you lost"
+                self._cancel_worker()
+                self.gen += 1
+                self.arrows = []
+                self.engine = {}
+                self._eng_depth = -1
+                self._eng_pending = {}
+                self._arrows_pending = None
+                self._report(self._over_text)
+                self._say(self._over_text)
+                self.log(f"[live] {self._over_text} (the result window covers the board)")
+                return
+        if self._over_text:
+            self._report(self._over_text + " (result window on the board)")
+            return
+        self._report(
+            f"board not found (score {score:.2f}): a window covers the board or the site's "
+            f"game-over window is on it - arrows are off until the board is back. "
+            f"Move or minimise that window, or pass --bbox x0,y0,x1,y1 (screen coordinates)")
+        if board is not None and self.in_game():
+            self.arrows = []
+            self.engine = {}
+            self._eng_depth = -1
+            self._eng_pending = {}
+
+    def _handle_covered(self, now: float | None = None) -> None:
+        """A frame whose board is covered by the site's dialog (v3.8).
+
+        Nothing is read from a covered board: the dialog is not a chess position.  After
+        `covered_grace_s` (a tooltip or a highlight animation is not a result) the frame is
+        announced as the end of the game: the arrows disappear at once (they used to stay
+        over the mate and the dialog for the whole read timeout) and the overlay says what
+        happened.
+        """
+        now = time.time() if now is None else float(now)
+        if not self._covered_since:
+            self._covered_since = now
+        if now - self._covered_since < self.covered_grace_s:
+            return
+        self._covered_at = now
+        if not self._over_text:
+            self._covered_game_over()
+
+    def _covered_game_over(self) -> None:
+        """The result window appeared over a live game (resign / draw / mate) (v3.8)."""
+        txt = "Game over - the result window is on the board"
+        board = self.board
+        if board is not None and not board.is_game_over(claim_draw=False):
+            # the last position had a mate in one for the mover: that is what just happened
+            try:
+                if think.mate_in_one(board) is not None:
+                    mine = ("w" if board.turn else "b") == self._my_side()
+                    txt = "Checkmate - you won" if mine else "Checkmate - you lost"
+            except Exception:  # noqa: BLE001
+                pass
+        self._over_text = txt
+        self._cancel_worker()
+        self.gen += 1
+        self.arrows = []
+        self.engine = {}
+        self._eng_depth = -1
+        self._eng_pending = {}
+        self._arrows_pending = None
+        self.status = txt
+        self._report(txt)
+        self._say(txt)
+        self.log(f"[live] {txt}")
+
+    def _covered_check(self, warp: np.ndarray | None) -> bool:
+        """The board is on screen but a window (the site's result / rematch dialog) covers it.
+
+        v3.8: chess.com and lichess drop their result window over the middle of the board the
+        moment a game ends.  The corners stay visible, so the board is still "found" and the
+        reader used to feed the dialog to the CNN and come back with a garbage position -
+        the app never understood that the game was over.  A covered board fails the
+        checkerboard test (the dialog is a flat panel over a chunk of the squares).
+        """
+        if warp is None:
+            return False
+        try:
+            return cv_board.checkerboard_score(warp) < 0.90
+        except Exception:  # noqa: BLE001
+            return False
 
     def _report(self, msg: str) -> None:
         """Show an error/status line; log it only when it changes (no spam every poll)."""
@@ -2127,7 +2271,7 @@ class LiveSession:
                 san = None
         if pv and self.board is not None and san is None:
             return self.status           # stale move: say what is going on instead
-        kind, val = score_to_white(info, "w" if (self.board is not None and self.board.turn) else "b")
+        kind, val = score_to_white(info, info_turn(info, self.board))
         ev = format_score(kind, val)
         depth = info.get("depth", "?")
         tag = "human" if info.get("human") else f"d{depth}"
@@ -2177,8 +2321,11 @@ class LiveSession:
             return {"side": placement["side"], "rect": placement["rect"],
                     "free": bool(placement["free"]), "share": share,
                     "text": self._bar_last["text"]}
-        white_to_move = True if self.board is None else bool(self.board.turn)
-        sh = eval_share(self.engine.get(1), white_to_move) if self.engine else None
+        if self._over_text:
+            return None            # v3.8: game over (resign / draw / result window): no bar
+        info1 = self.engine.get(1) if self.engine else None
+        white_to_move = info_turn(info1, self.board) == "w"
+        sh = eval_share(info1, white_to_move) if info1 else None
         if sh is not None:
             # remember the value: while Stockfish thinks about the NEXT move the bar keeps
             # showing it instead of blinking away and back on every move
@@ -2258,7 +2405,7 @@ class LiveSession:
             "boxes": boxes,
             "opponent_turn": opp,
             "in_game": in_game,
-            "label": self._label() if in_game or self.board is None
+            "label": (self._over_text or self._label()) if (in_game or self.board is None)
                      else "not in a game - no arrows",
             "status": self.status,
             "flipped": self.flipped,
@@ -2478,14 +2625,26 @@ class LiveSession:
             if score < 0.90 and self.bbox is None:
                 # no board on screen (a window covers it?): do not send a random crop to the VLM
                 self.quad = None
-                self._report(
-                    f"board not found (score {score:.2f}). A window must not cover the board - "
-                    f"move or minimise it, or pass --bbox x0,y0,x1,y1 (screen coordinates)")
+                self._board_lost(score)
                 self._drain()
                 self.overlay.update(self.state())
                 return
             self.quad = det["quad"]
             warp = det["warped"]
+        # v3.8: chess.com / lichess drop their result window (win / loss / draw / resign)
+        # over the middle of the board the moment a game ends.  The corners stay visible, so
+        # the board is still "found" - the reader would hand the dialog to the CNN and come
+        # back with a made-up position and the app would never notice the game is over.
+        # A covered board fails the checkerboard test: stop reading it, drop the arrows and
+        # announce the result (an exact one when the position itself says mate / stalemate).
+        if self._covered_check(warp):
+            self._handle_covered()
+            self._drain()
+            self.overlay.update(self.state())
+            return
+        self._covered_since = 0.0
+        # a result is on screen but the board came back (a new game started, the dialog was
+        # closed): the remembered result is dropped by the next successful recognition
         if board_changed(self.last_warp, warp, self.change_threshold):
             now = time.time()
             if self._wait_settle(warp, now):

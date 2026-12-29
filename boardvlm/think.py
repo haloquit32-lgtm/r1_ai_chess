@@ -248,6 +248,48 @@ def check_text(board: chess.Board) -> str:
     return f"Check! {who_en.capitalize()} to move — must get out of check."
 
 
+def game_result(board: chess.Board, my_side: str | None = None) -> str:
+    """Result of a finished game, told for the player when `my_side` ("w"/"b") is known.
+
+    "Checkmate - you won" / "Checkmate - you lost" / "Stalemate - draw" / ... and "" while the
+    game is still on.  `my_side` None keeps the neutral "Checkmate! White wins" wording.
+    """
+    if board.is_checkmate():
+        winner_white = not board.turn
+        if my_side in ("w", "b"):
+            won = (my_side == "w") == winner_white
+            return "Checkmate - you won" if won else "Checkmate - you lost"
+        return f"Checkmate! {'White' if winner_white else 'Black'} wins"
+    if board.is_stalemate():
+        return "Stalemate - draw"
+    if board.is_insufficient_material():
+        return "Draw: insufficient material"
+    if board.is_seventyfive_moves() or board.is_fivefold_repetition():
+        return "Draw"
+    return ""
+
+
+def mate_in_one(board: chess.Board) -> chess.Move | None:
+    """The mating move for the side to move, if there is one (v3.8).
+
+    Used when the board is covered by the site's result window right after a move: the
+    previous position said "mate in 1", the position after the move cannot be read - the
+    game is over and the side to move delivered mate.
+    """
+    if board is None or board.is_game_over(claim_draw=False):
+        return None
+    try:
+        for mv in list(board.legal_moves):
+            board.push(mv)
+            mate = board.is_checkmate()
+            board.pop()
+            if mate:
+                return mv
+    except Exception:  # noqa: BLE001
+        return None
+    return None
+
+
 def game_over_text(board: chess.Board) -> str:
     """'Checkmate! White wins', 'Stalemate — draw' ... or '' while the game is still on."""
     if board.is_checkmate():
@@ -269,7 +311,7 @@ def explain_engine(board: chess.Board, info: dict, my_turn: bool | None = None) 
     pv = info.get("pv") or []
     if not pv:
         return ""
-    kind, val = score_to_white(info, "w" if board.turn else "b")
+    kind, val = score_to_white(info, info.get("_turn") or ("w" if board.turn else "b"))
     if kind == "mate":
         n = abs(int(val))
         ev = f"mate: {_side(val > 0).capitalize()} mates in {n}"

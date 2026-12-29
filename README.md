@@ -3,6 +3,41 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.8.0 — the blue launcher, any version on demand, engine fixes
+
+* **AI R1CHESS Launcher** (`ChessVLM Launcher.exe`, `launcher.py` + `boardvlm/launcher_ui.py`):
+  the blue window from the mockup — rounded frame with its own title bar, sidebar
+  (Main / Settings / Power of Engine; no Resources), the wide banner, three mode cards
+  (AI VS PLAYER / AI ANALYSIS / TOURNAMENTS), the ENGINE STATUS panel with the power ring,
+  the version picker, the big PLAY button and the update hint in the bottom-left corner.
+  * **Any version, side by side.** The picker lists what is installed and what GitHub has
+    (`boardvlm/versions.py`): a click downloads `ChessVLM-win64.zip` of that release into
+    `%LOCALAPPDATA%\ChessVLM\versions\<version>\`. Versions never conflict — each one has
+    its own folder — and a trash button next to every installed version asks
+    "Delete version X?" before the folder is removed.
+  * **Update hint.** When a newer release exists, the bottom-left says
+    "Update X is available — click here to download it" and the banner subtitle switches to
+    UPDATE AVAILABLE.
+  * **Power of Engine** page: CPU threads (1..cores), hash memory (MB), GPU switch (with the
+    note that Stockfish 17.1 is a CPU engine), Light/Balanced/Maximum presets, live power ring.
+    The launcher passes `--threads N --hash M` to the game on every start.
+  * **Settings** page: empty for now.
+  * Mode cards choose the flags of the launch: AI VS PLAYER = default live assist,
+    AI ANALYSIS = `--movetime 2000`, TOURNAMENTS = `--eval-bar off --no-opponent-arrows`.
+* **Bug: "move (local)" and the flipped evaluation.** The fast local move detector labelled
+  the position `move (local)` instead of the real move; and the engine score was converted to
+  White with the *current* `board.turn`, which by then had already moved on to the next move —
+  so `-6` became `+6` on the eval bar. Every engine line now carries the side to move it was
+  searched for (`_turn`), `live.info_turn()` uses it everywhere, and the label shows the real
+  move (`move Nf3`).
+* **Game over is understood at once.** Checkmate / stalemate / insufficient material /
+  repetition are announced for the player ("Checkmate - you won" / "you lost", "Stalemate -
+  draw"). When the site's result window (resign, draw, mate) drops over the board, the
+  checkerboard test notices a covered board within ~0.25 s: arrows and the eval bar are
+  cleared immediately (they used to cover the mate and the dialog), and the overlay says
+  "Game over - the result window is on the board" (or the exact result when the last position
+  had a mate in one). A new game on the board clears the notice by itself.
+
 ## v3.7.1 — tray icon (Exit), self-healing update, deeper blue icon
 
 * **You can close the app again.** The overlay is frameless, click-through and never takes
@@ -166,7 +201,7 @@ re-read from scratch) — see `--once` / `--diagnose` for a quick check.
 See [AUTO_UPDATE.md](AUTO_UPDATE.md). In short:
 
 ```powershell
-chessvlm-live.exe --version         # chess-vlm 3.7.1
+chessvlm-live.exe --version         # chess-vlm 3.8.0
 chessvlm-live.exe --update-now      # check, download, stage, exit
 chessvlm-live.exe --update-check off
 ```
