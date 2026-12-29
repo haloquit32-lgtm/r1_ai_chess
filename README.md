@@ -3,6 +3,36 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.11.0 — premoves and auto-play on a key
+
+While the opponent thinks, the app puts a premove on the board: the site plays it the moment his
+move arrives, so the reply is instantaneous. One press of a key (default `a`) makes the mouse
+play the whole game by itself.
+
+* **A premove is recognised from the position, not from the site.** A move of MY colour that
+  appears on the board while it is the opponent's turn can only be a premove — the same code
+  works on any site. The tracked game does not change, the premove is remembered and drawn as an
+  orange arrow (`#ff9f1c`). When his move and the premove appear together the tracker applies
+  both at once (from the last-move tint or from the premove itself); when his move makes the
+  premove illegal the site drops it and the app plays on as usual. A finished game
+  (checkmate/stalemate) and a promotion are never premoved.
+* **What to premove.** A mate premove first: our move that is checkmate right after his move —
+  the forced one (every answer of his is mated) or the guess over his two most likely engine
+  answers. Otherwise the SAFEST move: every candidate is scored in the worst case over his
+  likely answers (the `MultiPV` lines: `pv[0]` = his move, `pv[1]` = our reply) with HIS best
+  reply counted (`_answer_score`). A premove that costs more than `--premove-slack` centipawns
+  (default 60) in the worst case is refused, and a premove the answer made illegal is scored as
+  "the site drops it" (a small penalty). A capture that only becomes legal after his move
+  (exd5 after ...d5) is a candidate too.
+* **Auto-play does not wait for `--play-depth` anymore.** The engine lines of ANY depth are kept
+  (`_eng_fast`); when `--auto-budget-ms` (default 120 ms) has passed, the best move known at that
+  moment is dragged. `--play-depth` / `--play-delay` still apply when the engine gets there first.
+* **The autoplay key** (`--bind-autoplay`, default `a`). A bare key is *polled*
+  (`GetAsyncKeyState`), not registered, so it keeps typing in every other window; a chord
+  (`ctrl+shift+p`) is registered globally as before. A held key counts as one press (300 ms
+  debounce): one press = auto-play on, the next one = off.
+* `--no-premove` turns premoves off — auto-play then only plays on your own turn.
+
 ## v3.10.0 — the board knows whose move it is (puzzles with alternating sides)
 
 Puzzle boards alternate sides: one puzzle is solved as White (white at the bottom), the next
@@ -198,6 +228,10 @@ python live.py --backend mock --mock-fen "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNB
 | `--arrow-scale F` | arrow size relative to the reference arrow (default 1.0) |
 | `--eval-bar auto\|left\|right\|off` | vertical evaluation bar next to the board, the score is written inside it |
 | `--bind-play F8` | global hotkey: one press drags the best move once (Windows) |
+| `--bind-autoplay a` | global key: press → auto-play on, press again → off. A bare key is polled, so it keeps typing everywhere else (`off` = no key) |
+| `--premove` / `--no-premove` | with auto-play: put a premove on the board while the opponent thinks (on by default) |
+| `--premove-slack N` | how many centipawns a safe premove may cost in the worst case (default 60) |
+| `--auto-budget-ms N` | auto-play drags the best move it has after this many ms (default 120; no waiting for `--play-depth`) |
 | `--hide-arrows` | start with the arrows hidden |
 | `--bot human` | pick the move with the human-policy network (two arrows, `--human-guard off` to disable the blunder guard) |
 | `--no-opponent-arrows` | show nothing while it is the opponent's move |
@@ -232,6 +266,8 @@ python live.py
   opponent's). Castling is drawn as the king's two-square arrow (e1 -> g1). The evaluation
   bar sits left of the board, its score is written inside it on the leading side.
 * `--play` drags the best move for you; `--bind-play F8` does one move per key press.
+* `--bind-autoplay` (default `a`) switches auto-play on and off at any moment; with it on the
+  mouse answers every move and, while the opponent thinks, puts a safe premove on the board.
 * `--bot human` shows two candidate moves from the human-policy network (`boardvlm/data/human_policy.npz`).
 
 ## How accurate it is

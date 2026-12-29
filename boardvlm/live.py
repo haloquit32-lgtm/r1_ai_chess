@@ -22,6 +22,7 @@ import cv2
 import numpy as np
 
 from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
+from . import premove
 from .autoplay import drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
@@ -67,6 +68,9 @@ ARROW_HEX = ["#2f7df6", "#4d93f7", "#8c8c8c"]
 # the arrow is not "your" move (Stockfish always answers for the side to move)
 ARROW_BGR_OPP = [(221, 166, 70), (196, 164, 102), (140, 140, 140)]
 ARROW_HEX_OPP = ["#46a6dd", "#66a4c4", "#8c8c8c"]
+
+# v3.11: the premove arrow (the move that is already on the board for the next turn)
+PREMOVE_RGB = (255, 159, 28)
 
 # Colour scale of the candidate arrows: the best move is the vivid blue, a worse move fades
 # out towards grey as the evaluation drops (in centipawns) compared to the best line.
@@ -1742,6 +1746,9 @@ class LiveSession:
                  min_depth: int = 0, cnn_check_ms: int = 400,
                  play: bool = False, play_depth: int = 12, play_delay_ms: int = 150,
                  play_mouse=None, play_dry_run: bool = False,
+                 premove: bool = False, premove_slack_cp: int = 60,
+                 premove_cooldown_ms: int = 1200, auto_budget_ms: int = 120,
+                 premove_min_depth: int = 6,
                  think: bool = True, mouse_down=None,
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
@@ -1826,6 +1833,19 @@ class LiveSession:
         self.play_dry_run = bool(play_dry_run)
         self._play_tries: dict[str, tuple[int, float]] = {}
         self._eng_first_at: float | None = None
+        # ---- v3.11: premoves (a move put on the board while the opponent thinks) ----------
+        self.premove_enabled = bool(premove)   # auto-play may premove (--premove of the CLI)
+        self.premove_slack_cp = int(premove_slack_cp)
+        self.premove_cooldown_ms = int(premove_cooldown_ms)
+        self.auto_budget_ms = int(auto_budget_ms)
+        self.premove_min_depth = int(premove_min_depth)   # his answers are read from here on
+        self._premove_key: str | None = None    # the position last decided (do not redo it)
+        self._premove_at = 0.0
+        self.premove: str | None = None        # uci of the premove that is on the board now
+        self.premove_kind = ""                 # "mate" | "safe" | "board"
+        self._eng_fast: dict[int, dict] = {}   # newest engine line at ANY depth
+        self._eng_fast_at: float | None = None
+        self.stats.update({"premoves": 0, "premove_mates": 0})
         self._rewind_prev = None
         # thought stream to the log (--no-think turns it off)
         self.think_enabled = bool(think)
@@ -2013,7 +2033,7 @@ class LiveSession:
         # the old picture of the previous position is no longer valid: while we re-read, there is
         # no arrow (otherwise an "old" arrow would hang on the board after a rewind)
         self.arrows = []
-        self.engine = {}
+        self._clear_engine()
         self._eng_depth = -1
         self._eng_pending = {}
         self._arrows_pending = None
@@ -2045,7 +2065,7 @@ class LiveSession:
             self._report("position was not recognised correctly (" + ", ".join(probs)
                          + ") - engine not started, waiting for the next move")
             self.arrows = []
-            self.engine = {}
+            self._clear_engine()
             self._eng_depth = -1
             self._eng_pending = {}
             return False
@@ -2054,7 +2074,7 @@ class LiveSession:
             self._cancel_worker()
             self.gen += 1
             self.board = board
-            self.engine = {}
+            self._clear_engine()
             self.arrows = []
             self._eng_depth = -1
             self._eng_pending = {}
@@ -2067,7 +2087,7 @@ class LiveSession:
         self._cancel_worker()
         self.gen += 1
         self.board = board
-        self.engine = {}
+        self._clear_engine()
         self._eng_first_at = None
         self.arrows = []
         self._eng_depth = -1          # v3.2: a new position starts from depth 0 - the old
@@ -2085,6 +2105,14 @@ class LiveSession:
         self.worker.start()
         return True
 
+    def _clear_engine(self) -> None:
+        """Drop the engine lines of the previous position (shown lines + the quick ones)."""
+        self.engine = {}
+        self._eng_fast = {}
+        self._eng_fast_at = None
+        self._eng_depth = -1
+        self._eng_pending = {}
+
     # -- engine crash recovery ------------------------------------------------
     def _engine_failed(self, err: str, fen: str | None = None) -> None:
         """Stockfish died (crash / killed): drop the process and restart it on the same board."""
@@ -2100,7 +2128,7 @@ class LiveSession:
         self.report_engine_restart()
         self._restart_at = time.time() + 0.4
         self.arrows = []
-        self.engine = {}
+        self._clear_engine()
         self._eng_depth = -1
         self._eng_pending = {}
         self._arrows_pending = None
@@ -2140,12 +2168,13 @@ class LiveSession:
             self.overlay.close()
         except Exception:
             pass
-        hk = getattr(self, "hotkey", None)
-        if hk is not None:
-            try:
-                hk.stop()
-            except Exception:
-                pass
+        for name in ("hotkey", "autoplay_key"):
+            hk = getattr(self, name, None)
+            if hk is not None:
+                try:
+                    hk.stop()
+                except Exception:  # noqa: BLE001
+                    pass
 
     # -- messages ------------------------------------------------------------
     def _drain(self) -> None:
@@ -2158,13 +2187,16 @@ class LiveSession:
             if gen != self.gen:
                 continue  # stale: board already changed
             if kind == "recognized":
+                prev_place = self.board.board_fen() if self.board is not None else None
                 rec, board, status = payload
                 self.rec = rec
                 self.board = board
+                if self.premove and (board is None or board.board_fen() != prev_place):
+                    self._clear_premove("a new position was read")
                 self._arrow_cand = None
                 if rec is not None and not str(status).startswith("invalid"):
                     self.flipped = bool(getattr(rec, "flipped", False))
-                self.engine = {}
+                self._clear_engine()
                 self._eng_first_at = None
                 self.arrows = []
                 self._eng_depth = -1
@@ -2193,6 +2225,13 @@ class LiveSession:
                 # and the arrows jump around: publish a set only when the whole depth is in.
                 mpv = int(info.get("multipv", 1) or 1)
                 depth = int(info.get("depth", 0) or 0)
+                if depth >= 1:
+                    # v3.11: the newest line of every MultiPV slot, at ANY depth. Auto-play
+                    # has to move "as soon as the move is seen" and a premove needs his likely
+                    # answers at once; waiting for --min-depth 12 would waste the whole point.
+                    self._eng_fast[mpv] = info
+                    if self._eng_fast_at is None:
+                        self._eng_fast_at = time.time()
                 if depth < self.min_depth:
                     continue        # too shallow to show: wait for a reliable best move
                 if depth > self._eng_depth:
@@ -2245,7 +2284,7 @@ class LiveSession:
                 self._cancel_worker()
                 self.gen += 1
                 self.arrows = []
-                self.engine = {}
+                self._clear_engine()
                 self._eng_depth = -1
                 self._eng_pending = {}
                 self._arrows_pending = None
@@ -2262,7 +2301,7 @@ class LiveSession:
             f"Move or minimise that window, or pass --bbox x0,y0,x1,y1 (screen coordinates)")
         if board is not None and self.in_game():
             self.arrows = []
-            self.engine = {}
+            self._clear_engine()
             self._eng_depth = -1
             self._eng_pending = {}
 
@@ -2300,7 +2339,7 @@ class LiveSession:
         self._cancel_worker()
         self.gen += 1
         self.arrows = []
-        self.engine = {}
+        self._clear_engine()
         self._eng_depth = -1
         self._eng_pending = {}
         self._arrows_pending = None
@@ -2531,6 +2570,12 @@ class LiveSession:
             arrows_bgr.append((uci, bgr, idx))
             arrows_hex.append(hx)
         self._col_state = cur
+        if self.premove:
+            # v3.11: the premove is drawn as an orange arrow (it is already on the board, the
+            # site will play it the moment the opponent moves)
+            boxes = [{"uci": self.premove, "bgr": rgb_to_bgr(PREMOVE_RGB), "rgb": PREMOVE_RGB,
+                      "hex": rgb_to_hex(PREMOVE_RGB), "rank": 0, "delta_cp": None,
+                      "premove": True}] + boxes
         return {
             "frame": self.frame,
             "frame_offset": self._frame_off,
@@ -2550,6 +2595,7 @@ class LiveSession:
             "turn": ("w" if self.board.turn else "b") if self.board is not None else None,
             "arrow_scale": self.arrow_scale,
             "eval_bar": self._eval_bar(),
+            "premove": self.premove,
         }
 
     def _detect_with_other_side(self, warp: np.ndarray,
@@ -2568,7 +2614,14 @@ class LiveSession:
             return None
         if mv is None:
             return None
-        if hl_cur and len(hl_cur) == 2 and not _move_cells(alt, mv, self.flipped) <= hl_cur:
+        cells = _move_cells(alt, mv, self.flipped)
+        highlighted = bool(hl_cur and len(hl_cur) == 2 and cells <= hl_cur)
+        if hl_cur and len(hl_cur) == 2 and not highlighted:
+            return None
+        if ("w" if alt.turn else "b") == self._my_side() and not highlighted:
+            # v3.11: MY piece moved while the opponent is to move - that is a premove (the site
+            # plays it after his move), not a wrong side to move: do not flip the game. Only a
+            # move the site itself tints as the last move is taken as a real move.
             return None
         board.turn = alt.turn    # accept the corrected side to move, then the move itself
         return mv
@@ -2605,6 +2658,17 @@ class LiveSession:
             return False, False
         before = self.tracker.board.board_fen()
         prev = self.tracker.board
+        if rec_board.board_fen() != before:
+            # v3.11: a move of MY colour on the board while the opponent is to move can only be
+            # a premove (any site - this compares positions, not interface elements). The
+            # tracked position does not change: the site plays the premove after his move.
+            pre = premove.detect_premove(prev, rec_board.board_fen(), self._my_side())
+            if pre is not None:
+                if pre != self.premove:
+                    self._set_premove(pre, source="board")
+                return True, False
+        elif self.premove:
+            self._clear_premove("the site dropped it (the board is back)")
         if rec_board.board_fen() == before:
             # v3.10: same pieces, different side or orientation. A puzzle swap can show the
             # same position from the other side (or turn the board 180 for the same position);
@@ -2639,13 +2703,29 @@ class LiveSession:
                 self.log(f"[live] the board is now shown flipped={self.flipped} (same position)")
             return True, True
         try:
+            # v3.11: a premove that is on the board is the move the site will play: it is the
+            # last move of the position (after his move), so the tracker's highlight search
+            # restores the two moves at once even when the site does not tint them
+            last_move = getattr(vision, "last_move", None) or (self.premove or None)
             board, status = self.tracker.update(
                 rec_board, turn_known=bool(last_turn),
-                flipped=last_flipped,
-                last_move=getattr(vision, "last_move", None))
+                flipped=last_flipped, last_move=last_move)
         except Exception:  # noqa: BLE001
             self.tracker.board = prev
             return False, False
+        if status.startswith("reset") and self.premove and last_move != self.premove:
+            # the tint named HIS move (or nothing at all): the picture is his move PLUS our
+            # premove.  Retry with the premove as the highlight - otherwise the two-ply jump
+            # falls to "reset" and the full worker re-reads the board (and the premove is lost).
+            self.tracker.board = prev
+            try:
+                b2, st2 = self.tracker.update(
+                    rec_board, turn_known=bool(last_turn),
+                    flipped=last_flipped, last_move=self.premove)
+            except Exception:  # noqa: BLE001
+                b2, st2 = None, status
+            if b2 is not None and not st2.startswith(("reset", "invalid")):
+                board, status = b2, st2
         if status.startswith("reset"):
             # the position changed by more than one move: a rewind of the game / a rearrangement.
             # We take it only if the position is legal at all (otherwise the full worker decides)
@@ -2659,6 +2739,8 @@ class LiveSession:
             # the tracked board and report "not handled": the full worker re-reads the frame.
             self.tracker.board = prev
             return False, False
+        if self.premove:
+            self._clear_premove("a new position is on the board")
         self.flipped = last_flipped
         self._last_msg = None
         self._set_pos_warp(warp)
@@ -2678,7 +2760,8 @@ class LiveSession:
         self._say("Hotkey: playing the best move.")
 
     def _play_move(self) -> None:
-        """--play: drag the best move automatically; or one drag per hotkey press (v3.3)."""
+        """Auto-play: drag the best move (v3.11: as soon as one is known) or premove; one
+        drag per hotkey press (v3.3)."""
         manual = False
         with self._move_lock:
             if self._move_requests > 0:
@@ -2691,12 +2774,30 @@ class LiveSession:
         if self.board is None or self.quad is None:
             return
         if self._opp_turn():
+            # v3.11: the opponent thinks - this is the moment for a premove. Auto-play only:
+            # a manual press still waits for our own move, as it always did.
+            if self.play and self.premove_enabled and not self._manual_pending:
+                self._premove_now()
             return                      # opponent's turn: the request waits for our move
         info = self.engine.get(1)
+        if not info and self.play:
+            info = self._eng_fast.get(1)        # v3.11: a move at any depth, not only shown ones
         if not info:
             return
+        now = time.time()
         depth = int(info.get("depth", 0) or 0)
-        if depth < self.play_depth and not info.get("human"):
+        if info.get("human"):
+            ready = (self._eng_first_at is not None
+                     and (now - self._eng_first_at) * 1000.0 >= self.play_delay_ms)
+        elif depth >= self.play_depth:
+            ready = (self._eng_first_at is not None
+                     and (now - self._eng_first_at) * 1000.0 >= self.play_delay_ms)
+        else:
+            # v3.11: auto-play moves as soon as it has a move - when the budget ran out the
+            # best move known at that moment is dragged (no waiting for play_depth at all)
+            ready = bool(self.play and depth >= 1 and self._eng_fast_at is not None
+                         and (now - self._eng_fast_at) * 1000.0 >= self.auto_budget_ms)
+        if not ready:
             return
         pv = info.get("pv") or []
         if not pv:
@@ -2707,9 +2808,6 @@ class LiveSession:
         except ValueError:
             return
         if mv not in self.board.legal_moves:
-            return
-        now = time.time()
-        if self._eng_first_at is None or (now - self._eng_first_at) * 1000.0 < self.play_delay_ms:
             return
         key = self.board.fen()
         tries, last = self._play_tries.get(key, (0, 0.0))
@@ -2747,6 +2845,103 @@ class LiveSession:
         ok = drag_move(self.play_mouse, p_from, p_to)
         self.log(f"[play] {'dragged' if ok else 'failed'}: {san}  {p_from} -> {p_to}")
         self._manual_pending = False
+
+    # -- v3.11: premoves -------------------------------------------------------
+    def toggle_autoplay(self) -> bool:
+        """The autoplay bind: one press makes the moves by itself, the next one stops it."""
+        self.play = not bool(self.play)
+        msg = ("Auto-play ON: I make every move as soon as I see it"
+               + (" (with safe premoves)" if self.premove_enabled else "") + ".") if self.play \
+            else "Auto-play OFF."
+        self.log(f"[play] {msg}")
+        self._say(msg)
+        return self.play
+
+    def _set_premove(self, uci: str, source: str = "board", kind: str = "") -> None:
+        """Remember the premove that is on the board now and say what it is."""
+        self.premove = uci
+        self.premove_kind = kind or "board"
+        san = uci
+        try:
+            if self.board is not None:
+                base = premove.my_turn_copy(self.board, self._my_side())
+                mv = chess.Move.from_uci(uci)
+                if mv in base.legal_moves:
+                    san = base.san(mv)
+        except Exception:  # noqa: BLE001 - a name is only for the log
+            pass
+        self.log(f"[premove] {san} ({uci}) is on the board - the site plays it when he moves "
+                 f"[{source}]")
+        self._say(f"Premove on the board: {san} - it will be played the moment he moves.")
+
+    def _clear_premove(self, why: str) -> None:
+        if not self.premove:
+            return
+        self.log(f"[premove] {self.premove} is gone: {why}")
+        self.premove = None
+        self.premove_kind = ""
+
+    def _premove_now(self) -> None:
+        """Put a premove on the board while the opponent thinks (v3.11).
+
+        A mate premove first - the site plays it the instant he moves - else the safest move:
+        his likely answers are the engine MultiPV lines (pv[0] = his move, pv[1] = our reply)
+        and a premove is only made when the worst of those answers leaves us no worse than we
+        stand now (`premove_slack_cp` is the slack allowed).
+        """
+        if self.board is None or self.quad is None or self.premove:
+            return
+        if self._over_text or self.board.is_game_over():
+            return                      # the game is over: nothing to premove on a finished board
+        if self.play_mouse is None and not self.play_dry_run:
+            return
+        now = time.time()
+        key = "pre:" + self.board.fen()
+        tries, last = self._play_tries.get(key, (0, 0.0))
+        if tries >= 2 or (last and (now - last) * 1000.0 < self.premove_cooldown_ms):
+            return
+        # the decision costs a few ms (every candidate x every answer): once per position per
+        # cooldown, not on every 20 ms poll
+        if (self._premove_key == key
+                and (now - self._premove_at) * 1000.0 < self.premove_cooldown_ms):
+            return
+        infos = self._eng_fast or self.engine
+        info = infos.get(1) or {}
+        depth = int(info.get("depth", 0) or 0)
+        if depth < self.premove_min_depth:
+            # his answers are a depth-1 guess: wait a few plies, but not for ever
+            waited_ms = ((now - self._eng_fast_at) * 1000.0) if self._eng_fast_at else 0.0
+            if waited_ms < self.auto_budget_ms * 2:
+                return
+        self._premove_key, self._premove_at = key, now
+        opp, replies = premove.likely_lines(infos)
+        if not opp:
+            return
+        side = self._my_side()
+        base = premove.quick_eval(premove.my_turn_copy(self.board, side), side)
+        dec = premove.decide(self.board, side, opp, replies, evaluate=premove.quick_eval,
+                             min_score=base - self.premove_slack_cp)
+        if dec is None or len(dec.uci) >= 5:       # a promotion needs the site's piece chooser
+            return
+        sq = move_squares(dec.uci)
+        if sq is None:
+            return
+        p_from = square_center_screen(sq[0], self.quad, origin=self.origin, flipped=self.flipped)
+        p_to = square_center_screen(sq[1], self.quad, origin=self.origin, flipped=self.flipped)
+        if self.play_dry_run:
+            # print-only: no mouse, and no attempt is spent (the cooldown paces the log)
+            self.log(f"[premove] would drag {dec.uci} ({dec.kind}: {dec.reason}) "
+                     f"{p_from} -> {p_to}")
+            return
+        self._play_tries[key] = (tries + 1, now)
+        ok = drag_move(self.play_mouse, p_from, p_to)
+        self.log(f"[premove] {'dragged' if ok else 'failed'}: {dec.uci} "
+                 f"({dec.kind}: {dec.reason})  {p_from} -> {p_to}")
+        if ok:
+            self.stats["premoves"] += 1
+            if dec.kind == "mate":
+                self.stats["premove_mates"] += 1
+            self._set_premove(dec.uci, source=dec.kind, kind=dec.kind)
 
     def _wait_settle(self, warp: np.ndarray, now: float) -> bool:
         """True while a board change has not yet lasted `settle_ms` on screen.
@@ -2948,6 +3143,7 @@ class LiveSession:
                 if mv is not None:
                     prev_board = self.tracker.board.copy()
                     board, status = self.tracker.apply_move(mv)
+                    self._clear_premove("a move was played")
                     self._last_msg = None
                     self.last_warp = warp
                     self._set_pos_warp(warp)

@@ -30,7 +30,7 @@ import threading
 import time
 
 from boardvlm import cv_board, live, think, tray as tray_mod, updater
-from boardvlm.hotkeys import GlobalHotkey
+from boardvlm.hotkeys import GlobalHotkey, make_watcher
 from boardvlm.cnn_vision import CnnVision
 from boardvlm.vision import MockVision, OllamaVision, OpenAIVision
 from boardvlm.version import __version__ as VERSION
@@ -206,6 +206,21 @@ def main() -> int:
     p.add_argument("--bind-play", default="F8",
                    help="global hotkey: drag the best move once per press (default F8; "
                         "'off' = no hotkey; e.g. ctrl+shift+p). Works on Windows.")
+    p.add_argument("--bind-autoplay", default="a",
+                   help="global key: press -> the mouse starts making every move by itself "
+                        "(press again -> off). Default 'a'; 'off' = no key. A bare letter is "
+                        "polled, not registered, so it keeps typing in other windows.")
+    p.add_argument("--premove", dest="premove", action="store_true", default=True,
+                   help="with auto-play: put a premove on the board while the opponent thinks "
+                        "(a mate at once, else the safest move). On by default.")
+    p.add_argument("--no-premove", dest="premove", action="store_false",
+                   help="never premove: only play on your own turn")
+    p.add_argument("--premove-slack", type=int, default=60,
+                   help="how many centipawns a safe premove may cost in the worst case "
+                        "(default 60)")
+    p.add_argument("--auto-budget-ms", type=int, default=120,
+                   help="auto-play thinks at most this long before it drags the best move it "
+                        "has (default 120 ms; no waiting for --play-depth)")
     p.add_argument("--hide-arrows", action="store_true",
                    help="start with the hint arrows hidden")
     p.add_argument("--turn", choices=["w", "b"], default=None, help="side to move on the FIRST frame")
@@ -349,11 +364,18 @@ def main() -> int:
         overlay = live.make_overlay(a.overlay)
 
     play_mode = bool(a.play or a.play_dry_run)
-    play_mouse = live.make_mouse(dry_run=a.play_dry_run) if play_mode else None
+    # v3.11: the autoplay bind ('a') drags the moves too, so it needs the mouse even when
+    # --play was not passed
+    _bind = str(a.bind_autoplay or "").strip().lower()
+    want_mouse = play_mode or _bind not in ("", "off", "none", "no", "0")
+    play_mouse = live.make_mouse(dry_run=a.play_dry_run) if want_mouse else None
     if play_mode and play_mouse is None:
         print("[error] auto-play needs Windows (or pyautogui); --play-dry-run only prints the moves",
               file=sys.stderr)
         return 2
+    if not play_mode and want_mouse and play_mouse is None:
+        print("[warn] no mouse backend (Windows or pyautogui): the autoplay key will do nothing",
+              file=sys.stderr)
 
     # --- is the vision backend actually alive? ---------------------------------
     ok, msg = check_backend(vision)
@@ -411,6 +433,8 @@ def main() -> int:
         opponent_arrows=a.opponent_arrows, min_depth=a.min_depth,
         play=play_mode, play_depth=a.play_depth, play_delay_ms=a.play_delay,
         play_mouse=play_mouse, play_dry_run=a.play_dry_run,
+        premove=a.premove, premove_slack_cp=a.premove_slack,
+        auto_budget_ms=a.auto_budget_ms,
         think=not a.no_think,
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,
         hide_arrows=a.hide_arrows,
@@ -420,11 +444,21 @@ def main() -> int:
 
     # v3.3: the hotkey is registered by this process itself (no launcher); one drag per press
     hotkey = None
+    autoplay_key = None
     if not a.once and not a.diagnose:
         try:
             hotkey = GlobalHotkey(a.bind_play, session.request_move, log=print)
             if hotkey.start():
                 session.hotkey = hotkey
+        except Exception as e:  # noqa: BLE001
+            print(f"[bind] {e}", flush=True)
+        # v3.11: the autoplay bind - one press and the mouse makes every move by itself
+        try:
+            autoplay_key = make_watcher(a.bind_autoplay, session.toggle_autoplay, log=print)
+            if autoplay_key.start():
+                session.autoplay_key = autoplay_key
+            else:
+                autoplay_key = None
         except Exception as e:  # noqa: BLE001
             print(f"[bind] {e}", flush=True)
 
@@ -514,6 +548,12 @@ def main() -> int:
         a.arrow_scale, a.eval_bar))
     if hotkey is not None and getattr(hotkey, "active", False):
         print("  hotkey %s: press -> the mouse drags the best move once; press again -> the next move" % a.bind_play)
+    if autoplay_key is not None and getattr(autoplay_key, "active", False):
+        print("  autoplay %s: press -> the mouse starts making every move by itself; press again -> off"
+              % a.bind_autoplay)
+        if play_mouse is not None:
+            print("  premoves: %s (a mate at once, else the safest move while the opponent thinks)"
+                  % ("ON" if a.premove else "off"))
     if play_mode:
         print("  AUTO-PLAY: " + ("dry-run (the mouse is not moved)" if a.play_dry_run else
                                  "the mouse will drag the best move on your turn") +
@@ -559,7 +599,7 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
         live.end_high_res_timer()
-        for obj in (hotkey, exit_hotkey):
+        for obj in (hotkey, autoplay_key, exit_hotkey):
             if obj is not None:
                 try:
                     obj.stop()

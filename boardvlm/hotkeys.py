@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import sys
 import threading
+import time
 
 MOD_ALT = 0x0001
 MOD_CONTROL = 0x0002
@@ -160,3 +161,134 @@ class GlobalHotkey:
             except Exception:  # noqa: BLE001
                 pass
             self._ok = False
+
+
+class KeyPoller:
+    """A single key (no modifiers) polled with GetAsyncKeyState - the key is NOT registered.
+
+    `RegisterHotKey` takes the key away from every other window: a bind on a bare letter (the
+    autoplay bind 'a') would stop typing that letter everywhere. Polling asks Windows "was the
+    key pressed since the last poll?" (the low bit of GetAsyncKeyState) and leaves the key
+    alone, so it keeps working in every other program.
+
+    `reader` is the "was it pressed?" function: the Windows one by default, a fake in tests.
+    """
+
+    def __init__(self, bind="a", callback=None, log=print, reader=None, interval_ms: int = 25,
+                 debounce_ms: int = 0):
+        self.bind = bind
+        self.callback = callback
+        self.log = log
+        self._reader = reader
+        self.interval_ms = int(interval_ms)
+        self.debounce_ms = int(debounce_ms)     # a held key = ONE press (auto-repeat)
+        self._last_fire = 0.0
+        self._thread: threading.Thread | None = None
+        self._stop = threading.Event()
+        self._vk = 0
+        self._ok = False
+
+    @property
+    def active(self) -> bool:
+        return bool(self._ok and self._thread is not None and self._thread.is_alive())
+
+    @staticmethod
+    def _win_reader(vk: int):
+        """Windows: True when the key was pressed since the previous call."""
+        import ctypes
+        u32 = ctypes.windll.user32
+        return lambda: bool(u32.GetAsyncKeyState(int(vk)) & 0x0001)
+
+    def start(self) -> bool:
+        """Begin polling. True when the key is being watched."""
+        try:
+            parsed = parse_bind(self.bind)
+        except ValueError as e:
+            self.log(f"[bind] {e}")
+            return False
+        if parsed is None:
+            return False
+        _mods, vk = parsed
+        self._vk = vk
+        if self._reader is None:
+            if sys.platform != "win32":
+                self.log("[bind] the global key works on Windows only "
+                         "(on other systems use --play to make the moves)")
+                return False
+            try:
+                self._reader = self._win_reader(vk)
+            except Exception as e:  # noqa: BLE001
+                self.log(f"[bind] {e}")
+                return False
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._loop, daemon=True)
+        self._thread.start()
+        self._ok = True
+        return True
+
+    def poll(self) -> bool:
+        """One look at the key: True when it fired (the thread calls this; tests too)."""
+        try:
+            if self._reader is not None and self._reader():
+                now = time.time()
+                if self.debounce_ms and (now - self._last_fire) * 1000.0 < self.debounce_ms:
+                    return False               # the key is still held: the same press
+                self._last_fire = now
+                if self.callback is not None:
+                    self.callback()
+                return True
+        except Exception as e:  # noqa: BLE001 - a callback error must not kill the loop
+            self.log(f"[bind] error: {e}")
+        return False
+
+    def _loop(self) -> None:
+        while not self._stop.is_set():
+            self.poll()
+            self._stop.wait(self.interval_ms / 1000.0)
+
+    def stop(self) -> None:
+        self._stop.set()
+        self._ok = False
+        t = self._thread
+        self._thread = None
+        if t is not None and t.is_alive() and t is not threading.current_thread():
+            t.join(timeout=0.3)
+
+
+class _NoKey:
+    """A key that is off ('off' / an unparsable bind): start() says no, stop() is harmless."""
+
+    def __init__(self, bind=None, log=print):
+        self.bind = bind
+        self.log = log
+
+    @property
+    def active(self) -> bool:
+        return False
+
+    def start(self) -> bool:
+        return False
+
+    def stop(self) -> None:
+        pass
+
+
+def make_watcher(bind, callback, log=print):
+    """The right watcher for a bind (v3.11).
+
+    A bind with modifiers is registered globally (RegisterHotKey - nobody types Ctrl+Shift+P
+    by accident). A bare key ('a') is polled (KeyPoller) so that it keeps working in every
+    other program. 'off' / a bad bind gives a watcher that never fires.
+    """
+    try:
+        parsed = parse_bind(bind)
+    except ValueError as e:
+        log(f"[bind] {e}")
+        return _NoKey(bind, log=log)
+    if parsed is None:
+        return _NoKey(bind, log=log)
+    mods, _vk = parsed
+    if mods:
+        return GlobalHotkey(bind, callback, log=log)
+    # a held bare key repeats: one press must toggle auto-play once, not thirty times
+    return KeyPoller(bind, callback, log=log, debounce_ms=300)
