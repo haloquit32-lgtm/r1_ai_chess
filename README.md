@@ -19,7 +19,9 @@ picked up. Now every step of the path is a real mouse input event:
   button held — a 0-px step never starts a drag in the browser) → the smooth path
   (16 steps, 10 ms each) → a 70 ms hold on the target → button UP;
 * if input injection is blocked (an elevated browser: UIPI), the cursor still follows the path
-  through `SetCursorPos` instead of freezing in one spot.
+  through `SetCursorPos` instead of freezing in one spot, and the log says so once:
+  `[mouse] mouse input is blocked (the game window runs as administrator?)` — run this app
+  as administrator too then.
 
 ## v3.11.0 — premoves and auto-play on a key
 

@@ -87,6 +87,7 @@ class WinMouse(MouseBase):
             _fields_ = [("x", ctypes.c_int32), ("y", ctypes.c_int32)]
         self._POINT = _POINT
         self._u = ctypes.windll.user32
+        self._warned = False
 
     def desk_rect(self) -> tuple[int, int, int, int]:
         """The virtual desktop rectangle in physical pixels: (x, y, width, height)."""
@@ -108,6 +109,11 @@ class WinMouse(MouseBase):
         if (not self._u.GetCursorPos(self._ct.byref(pt))
                 or abs(pt.x - px) > 3 or abs(pt.y - py) > 3):
             self._u.SetCursorPos(px, py)
+            if not getattr(self, "_warned", False):
+                self._warned = True
+                print("[mouse] mouse input is blocked (the game window runs as administrator?) "
+                      "- the cursor moves, but the page may not see the drag. "
+                      "Start this app as administrator too.", flush=True)
 
     def button_down(self):
         self._u.mouse_event(self.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
