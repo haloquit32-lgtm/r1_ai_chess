@@ -39,6 +39,12 @@ except ImportError:  # pragma: no cover
 
 WARP = cv_board.BOARD  # 800
 
+# --- v3.13: the auto-play retry budget --------------------------------------------------
+PLAY_MAX_TRIES = 5
+"""How many drags auto-play may spend on the same position before it pauses for PLAY_RESET_S."""
+PLAY_RESET_S = 6.0
+"""After this long an exhausted position is tried again: auto-play never stalls for good."""
+
 # How big the move arrows are relative to the reference look of arrow_style.py.
 # v3.7: 1.0 -- the arrows are drawn exactly like the reference (solid blue, see arrow_style).
 ARROW_SCALE = 1.0
@@ -1748,7 +1754,7 @@ class LiveSession:
                  play_mouse=None, play_dry_run: bool = False,
                  premove: bool = False, premove_slack_cp: int = 60,
                  premove_cooldown_ms: int = 1200, auto_budget_ms: int = 120,
-                 premove_min_depth: int = 6,
+                 premove_min_depth: int = 6, play_retry_ms: int = 800,
                  think: bool = True, mouse_down=None,
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
@@ -1832,6 +1838,7 @@ class LiveSession:
         self.play_mouse = play_mouse
         self.play_dry_run = bool(play_dry_run)
         self._play_tries: dict[str, tuple[int, float]] = {}
+        self.play_retry_s = max(0.1, play_retry_ms / 1000.0)   # v3.13: first retry pause
         self._eng_first_at: float | None = None
         # ---- v3.11: premoves (a move put on the board while the opponent thinks) ----------
         self.premove_enabled = bool(premove)   # auto-play may premove (--premove of the CLI)
@@ -2816,9 +2823,15 @@ class LiveSession:
             if last and (now - last) < 0.6:
                 return
         else:
-            if tries >= 2:
-                return
-            if tries and (now - last) < 1.5:        # give the site time to react; no double drag
+            # v3.13: never give up after two tries.  A drag can be swallowed (an unfocused
+            # browser eats the first click, the site is still animating his move), so the
+            # budget is PLAY_MAX_TRIES attempts with a growing pause, and after PLAY_RESET_S
+            # the budget is restored - auto-play never stalls on a position for good.
+            if tries >= PLAY_MAX_TRIES:
+                if (now - last) < PLAY_RESET_S:
+                    return
+                tries = 0
+            if tries and (now - last) < self.play_retry_s * (1.0 + 0.4 * tries):
                 return
         sq = move_squares(uci)
         if sq is None:
@@ -2843,7 +2856,10 @@ class LiveSession:
         self._say(f"Playing the move with the mouse: {think.ru_san(san)} "
                   f"({chess.square_name(mv.from_square)} -> {chess.square_name(mv.to_square)}).")
         ok = drag_move(self.play_mouse, p_from, p_to)
-        self.log(f"[play] {'dragged' if ok else 'failed'}: {san}  {p_from} -> {p_to}")
+        self.log(f"[play] {'dragged' if ok else 'failed'} (attempt {tries + 1}/{PLAY_MAX_TRIES}): "
+                 f"{san}  {p_from} -> {p_to}")
+        if len(self._play_tries) > 128:            # a long game: forget the old positions
+            self._play_tries = {key: self._play_tries.get(key, (0, now))}
         self._manual_pending = False
 
     # -- v3.11: premoves -------------------------------------------------------
@@ -2898,7 +2914,11 @@ class LiveSession:
         now = time.time()
         key = "pre:" + self.board.fen()
         tries, last = self._play_tries.get(key, (0, 0.0))
-        if tries >= 2 or (last and (now - last) * 1000.0 < self.premove_cooldown_ms):
+        if tries >= PLAY_MAX_TRIES:                # v3.13: the budget is restored, not lost
+            if (now - last) < PLAY_RESET_S:
+                return
+            tries = 0
+        if last and (now - last) * 1000.0 < self.premove_cooldown_ms * (1 + tries):
             return
         # the decision costs a few ms (every candidate x every answer): once per position per
         # cooldown, not on every 20 ms poll
@@ -2937,8 +2957,8 @@ class LiveSession:
             return
         self._play_tries[key] = (tries + 1, now)
         ok = drag_move(self.play_mouse, p_from, p_to)
-        self.log(f"[premove] {'dragged' if ok else 'failed'}: {dec.uci} "
-                 f"({dec.kind}: {dec.reason})  {p_from} -> {p_to}")
+        self.log(f"[premove] {'dragged' if ok else 'failed'} (attempt {tries + 1}/{PLAY_MAX_TRIES}): "
+                 f"{dec.uci} ({dec.kind}: {dec.reason})  {p_from} -> {p_to}")
         if ok:
             self.stats["premoves"] += 1
             if dec.kind == "mate":

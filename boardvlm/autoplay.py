@@ -171,8 +171,8 @@ def make_mouse(dry_run: bool = False):
         return None
 
 
-def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 10.0,
-              hold_ms: float = 70.0, pre_ms: float = 90.0, grab_px: float = 4.0) -> bool:
+def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 6.5,
+              hold_ms: float = 45.0, pre_ms: float = 60.0, grab_px: float = 4.0) -> bool:
     """Press the button on `p_from`, drag to `p_to`, release. True when the events were sent.
 
     The same thing a hand does: cursor on the piece, button DOWN, a short pause, a grab move
@@ -180,6 +180,10 @@ def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 10.0,
     the button held - a move of 0 px never starts it), the smooth path, a short hold on the
     target, button UP.  The button is always released in `finally` - a stuck button is worse
     than a failed drag.
+
+    v3.13: the whole gesture takes 254 ms instead of 390 ms (1.5x faster): the same 16 steps
+    (the browser needs a real path of move events), the pauses cut from 90/70 ms to 60/45 ms
+    and the step from 10 ms to 6.5 ms.
     """
     if mouse is None:
         return False

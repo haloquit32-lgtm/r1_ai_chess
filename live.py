@@ -221,6 +221,9 @@ def main() -> int:
     p.add_argument("--auto-budget-ms", type=int, default=120,
                    help="auto-play thinks at most this long before it drags the best move it "
                         "has (default 120 ms; no waiting for --play-depth)")
+    p.add_argument("--play-retry-ms", type=int, default=800,
+                   help="pause before a repeated drag of the same move (grows with the attempt, "
+                        "default 800 ms; the retry budget is 5 attempts, restored after 6 s)")
     p.add_argument("--hide-arrows", action="store_true",
                    help="start with the hint arrows hidden")
     p.add_argument("--turn", choices=["w", "b"], default=None, help="side to move on the FIRST frame")
@@ -434,7 +437,7 @@ def main() -> int:
         play=play_mode, play_depth=a.play_depth, play_delay_ms=a.play_delay,
         play_mouse=play_mouse, play_dry_run=a.play_dry_run,
         premove=a.premove, premove_slack_cp=a.premove_slack,
-        auto_budget_ms=a.auto_budget_ms,
+        auto_budget_ms=a.auto_budget_ms, play_retry_ms=a.play_retry_ms,
         think=not a.no_think,
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,
         hide_arrows=a.hide_arrows,

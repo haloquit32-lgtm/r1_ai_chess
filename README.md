@@ -3,6 +3,22 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.13.0 — auto-play never gives up after two drags, and the drag is 1.5x faster
+
+* **Retry budget: 5 attempts instead of 2.** Auto-play used to drag a move twice and then stop
+  on that position for good (`tries >= 2`). If the site swallowed both drags (an unfocused
+  browser eats the first click, the page is still animating his move), the game stalled.
+  Now `PLAY_MAX_TRIES = 5` attempts with a growing pause (`--play-retry-ms`, default 800 ms:
+  0.8 s, 1.1 s, 1.4 s, 1.8 s), and after `PLAY_RESET_S = 6 s` the budget is restored —
+  auto-play never stalls on a position for good. The log names the attempt:
+  `[play] dragged (attempt 2/5): Nf3  (450, 420) -> (450, 270)`.
+* **The same budget for premoves**: a premove the site dropped is put again, the pause grows
+  with the attempt, and the old positions are pruned from `_play_tries` (a long game does not
+  grow the dict).
+* **The drag gesture is 1.5x faster**: 390 ms -> 254 ms. The same 16-step path (the browser
+  needs a real sequence of move events), the pauses cut from 90/70 ms to 60/45 ms and the
+  step from 10 ms to 6.5 ms.
+
 ## v3.12.0 — a premove is checked against EVERY answer of his
 
 In a game 1.e4 c5 2.Nf3 Nc6 3.Bb5 the app premoved the castle and the opponent played 3...a6!,
