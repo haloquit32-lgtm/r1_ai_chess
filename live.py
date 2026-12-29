@@ -225,6 +225,22 @@ def main() -> int:
                    help="premove on the static scan alone (the v3.12 behaviour)")
     p.add_argument("--premove-verify-depth", type=int, default=10,
                    help="depth of the premove confirmation search (default 10, ~15 ms a call)")
+    p.add_argument("--puzzle", choices=["auto", "on", "off"], default="auto",
+                   help="puzzle mode: auto = detect a puzzle (the board jumped to a new "
+                        "position with you to move), on = always, off = never. In puzzle mode "
+                        "there are no premoves - the reply of the puzzle is awaited")
+    p.add_argument("--puzzle-next", default="",
+                   help="screen point x,y of the site's Next button (rochess / Roblox): it is "
+                        "clicked when the puzzle has stopped answering; chess.com and lichess "
+                        "load the next puzzle by themselves (leave empty)")
+    p.add_argument("--puzzle-idle-ms", type=int, default=2500,
+                   help="how long a puzzle may stay silent after your move before the Next "
+                        "point is clicked (default 2500 ms)")
+    p.add_argument("--puzzle-click-ms", type=int, default=1500,
+                   help="pause between two clicks on the Next point (default 1500 ms)")
+    p.add_argument("--no-promo-drag", dest="promo_drag", action="store_false", default=True,
+                   help="do not drag a pawn to the last rank to promote: the move is only "
+                        "shown by the arrow (v3.17 behaviour)")
     p.add_argument("--auto-budget-ms", type=int, default=120,
                    help="auto-play thinks at most this long before it drags the best move it "
                         "has (default 120 ms; no waiting for --play-depth)")
@@ -445,6 +461,8 @@ def main() -> int:
         play_mouse=play_mouse, play_dry_run=a.play_dry_run,
         premove=a.premove, premove_slack_cp=a.premove_slack,
         verify_premoves=a.premove_verify, premove_verify_depth=a.premove_verify_depth,
+        puzzle_mode=a.puzzle, puzzle_next=a.puzzle_next, puzzle_idle_ms=a.puzzle_idle_ms,
+        puzzle_click_ms=a.puzzle_click_ms, promo_drag=a.promo_drag,
         auto_budget_ms=a.auto_budget_ms, play_retry_ms=a.play_retry_ms,
         think=not a.no_think,
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,
@@ -567,6 +585,9 @@ def main() -> int:
                   "every answer of his%s)"
                   % ("ON" if a.premove else "off",
                      ", confirmed by Stockfish" if (a.premove and a.premove_verify) else ""))
+            print("  puzzles: %s%s; promotion: %s" % (
+                a.puzzle, (" (Next button at %s)" % a.puzzle_next) if a.puzzle_next else "",
+                "the pawn is dragged to the last rank" if a.promo_drag else "arrow only"))
     if play_mode:
         print("  AUTO-PLAY: " + ("dry-run (the mouse is not moved)" if a.play_dry_run else
                                  "the mouse will drag the best move on your turn") +

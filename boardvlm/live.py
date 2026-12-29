@@ -22,8 +22,8 @@ import cv2
 import numpy as np
 
 from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
-from . import premove, premove_verify
-from .autoplay import drag_move, left_button_down, make_mouse
+from . import premove, premove_verify, puzzle
+from .autoplay import click_at, drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
 from .vision import BaseVision
@@ -44,6 +44,11 @@ PLAY_MAX_TRIES = 5
 """How many drags auto-play may spend on the same position before it pauses for PLAY_RESET_S."""
 PLAY_RESET_S = 6.0
 """After this long an exhausted position is tried again: auto-play never stalls for good."""
+
+# v3.18: after dragging a pawn to the last rank the site shows its piece chooser and the
+# board does not change until a piece is picked: do not drag the same pawn again for a while.
+PROMO_WAIT_S = 20.0
+"""How long a promotion drag is not repeated (the piece chooser is open on the board)."""
 
 # How big the move arrows are relative to the reference look of arrow_style.py.
 # v3.7: 1.0 -- the arrows are drawn exactly like the reference (solid blue, see arrow_style).
@@ -1820,6 +1825,8 @@ class LiveSession:
                  premove_cooldown_ms: int = 1200, auto_budget_ms: int = 120,
                  premove_min_depth: int = 6, play_retry_ms: int = 800,
                  verify_premoves: bool = False, premove_verify_depth: int = 10,
+                 puzzle_mode: str = "auto", puzzle_next=None, puzzle_idle_ms: int = 2500,
+                 puzzle_click_ms: int = 1500, promo_drag: bool = True,
                  think: bool = True, mouse_down=None,
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
@@ -1916,6 +1923,19 @@ class LiveSession:
         # game).  A separate small engine: the shared one analyses his position right now.
         self.premove_verifier = (premove_verify.PremoveVerifier(sf_path, depth=premove_verify_depth)
                                  if (premove and verify_premoves and sf_path) else None)
+        # ---- v3.18: puzzles (a puzzle is not a game) ---------------------------------------
+        self.puzzle = puzzle.PuzzleMode(puzzle_mode)   # --puzzle auto|on|off
+        self.puzzle_next = puzzle.parse_point(puzzle_next)   # --puzzle-next x,y (rochess)
+        self.puzzle_idle_ms = int(puzzle_idle_ms)    # silent this long -> the puzzle is over
+        self.puzzle_click_ms = int(puzzle_click_ms)  # pause between two clicks on Next
+        self._board_changed_at = time.time()         # when the position last changed
+        self._puzzle_click_at = 0.0
+        self._puzzle_tries = 0
+        # v3.18: a promotion is played like a person plays it - the pawn is dragged to the last
+        # rank and the site opens its piece chooser (`--no-promo-drag` = the old "do nothing")
+        self.promo_drag = bool(promo_drag)
+        self._promo_wait: dict[str, float] = {}
+        self.stats.update({"puzzle_next_clicks": 0, "promotions": 0})
         self._premove_key: str | None = None    # the position last decided (do not redo it)
         self._premove_at = 0.0
         self.premove: str | None = None        # uci of the premove that is on the board now
@@ -2163,11 +2183,13 @@ class LiveSession:
             self.status = over
             self._say(over)
             self.log(f"[live] {over}")
+            self._note_board_change()      # v3.18: the mate is the last position of the game
             return False
         self._over_text = ""
         self._cancel_worker()
         self.gen += 1
         self.board = board
+        self._note_board_change()
         self._clear_engine()
         self._eng_first_at = None
         self.arrows = []
@@ -2288,6 +2310,8 @@ class LiveSession:
                     continue
                 self.rec = rec
                 self.board = board
+                self._note_board_change()
+                self._puzzle_observe(getattr(self, "_rewind_prev", None), board, status)
                 if self.premove and (board is None or board.board_fen() != prev_place):
                     self._clear_premove("a new position was read")
                 self._arrow_cand = None
@@ -2709,6 +2733,7 @@ class LiveSession:
             "arrow_scale": self.arrow_scale,
             "eval_bar": self._eval_bar(),
             "premove": self.premove,
+            "puzzle": self.puzzle.on,
         }
 
     def _detect_with_other_side(self, warp: np.ndarray,
@@ -2887,6 +2912,7 @@ class LiveSession:
             self._say(think.explain_rewind(prev, board))
         else:
             self._say(think.explain_move(prev, board))
+        self._puzzle_observe(prev, board, status)
         self._start_engine_worker(board, status)
         return True, True
 
@@ -2972,12 +2998,41 @@ class LiveSession:
         sq = move_squares(uci)
         if sq is None:
             return
-        self._play_tries[key] = (tries + 1, now)
         try:
             san = self.board.san(mv)
         except Exception:  # noqa: BLE001
             san = uci
-        if len(uci) >= 5:                       # promotion: the site shows a piece chooser
+        if mv.promotion and self.promo_drag:
+            # v3.18: a promotion is played the way a person plays it - the pawn is dragged to
+            # the last rank and the site opens its piece chooser.  Until a piece is picked the
+            # pawn still stands on its square (the board does not change), so the drag is not
+            # repeated for PROMO_WAIT_S and the chooser is left to the player.
+            waited = self._promo_wait.get(key)
+            if waited is not None and (now - waited) < PROMO_WAIT_S:
+                return
+            p_from = square_center_screen(sq[0], self.quad, origin=self.origin, flipped=self.flipped)
+            p_to = square_center_screen(sq[1], self.quad, origin=self.origin, flipped=self.flipped)
+            if self.play_dry_run or self.play_mouse is None:
+                self.log(f"[play] would drag the pawn to promote ({san}): {p_from} -> {p_to}")
+                self._promo_wait[key] = now
+                self._manual_pending = False
+                return
+            if len(self._promo_wait) > 64:
+                self._promo_wait = {key: now}
+            self._promo_wait[key] = now
+            self._play_tries[key] = (tries + 1, now)
+            self._say(f"Promotion {think.ru_san(san)}: I drag the pawn to "
+                      f"{chess.square_name(mv.to_square)} - pick the piece in the site's chooser.")
+            ok = drag_move(self.play_mouse, p_from, p_to)
+            if ok:
+                self.stats["promotions"] = self.stats.get("promotions", 0) + 1
+            self.log(f"[play] {'dragged the pawn to' if ok else 'failed to drag the pawn to'} "
+                     f"{chess.square_name(mv.to_square)} ({san}): the site shows its piece "
+                     f"chooser, pick the piece there  {p_from} -> {p_to}")
+            self._manual_pending = False
+            return
+        self._play_tries[key] = (tries + 1, now)
+        if len(uci) >= 5:                       # a promotion with --no-promo-drag: only the arrow
             self.log(f"[play] {san}: promotion - play this move yourself")
             self._play_tries[key] = (2, now)
             self._manual_pending = False
@@ -3053,6 +3108,12 @@ class LiveSession:
             return
         if self._over_text or self.board.is_game_over():
             return                      # the game is over: nothing to premove on a finished board
+        if self.puzzle.on:
+            # v3.18: a puzzle.  The site plays the opponent's reply by itself; a premove put on
+            # the board now would be played the instant that reply appears - and when the
+            # puzzle's reply is not the one the engine predicted, the premove is a wrong move
+            # and the puzzle is lost.  Wait for the puzzle's reply instead.
+            return
         if self.play_mouse is None and not self.play_dry_run:
             return
         now = time.time()
@@ -3112,6 +3173,59 @@ class LiveSession:
             if dec.kind == "mate":
                 self.stats["premove_mates"] += 1
             self._set_premove(dec.uci, source=dec.kind, kind=dec.kind)
+
+    # -- v3.18: puzzles ---------------------------------------------------------
+    def _note_board_change(self) -> None:
+        """A new position was applied: the puzzle "Next" timer starts again."""
+        self._board_changed_at = time.time()
+        self._puzzle_tries = 0
+
+    def _puzzle_observe(self, prev_board, board, status: str) -> None:
+        """A new position was read: is the board a puzzle now? (v3.18, --puzzle auto)"""
+        if board is None:
+            return
+        was = self.puzzle.on
+        now_on = self.puzzle.observe(prev_board, board, self._my_side(), status)
+        if now_on == was:
+            return
+        if now_on:
+            self.log(f"[puzzle] puzzle mode ON ({status}): the reply of the puzzle is awaited, "
+                     f"no premoves" + (", Next is clicked when it stops answering"
+                                       if self.puzzle_next else ""))
+            self._say("Puzzle detected: I wait for the puzzle's reply instead of premoving.")
+        else:
+            self.log("[puzzle] puzzle mode off (the initial position: a normal game)")
+            self._say("A normal game now: premoves are back.")
+
+    def _puzzle_tick(self, now: float | None = None) -> None:
+        """v3.18: click the site's "Next" button when the puzzle has stopped answering.
+
+        rochess (Roblox) needs the click; chess.com / lichess load the next puzzle by
+        themselves (no --puzzle-next point -> nothing is clicked anywhere).  The click only
+        happens when it is the opponent's move (our move was just played) and the board has
+        not changed for --puzzle-idle-ms: the puzzle owes us no reply any more.
+        """
+        if not self.puzzle.on or self.puzzle_next is None or self.board is None:
+            return
+        if not self._opp_turn():
+            return                      # it is my move: the puzzle is waiting for me, not for Next
+        now = time.time() if now is None else float(now)
+        if not puzzle.next_due(now, self._board_changed_at, self._puzzle_click_at,
+                               self._puzzle_tries, self.puzzle_idle_ms, self.puzzle_click_ms):
+            return
+        self._puzzle_click_at = now
+        self._puzzle_tries += 1
+        x, y = self.puzzle_next
+        if self.play_dry_run or self.play_mouse is None:
+            self.log(f"[puzzle] would click Next at ({x:.0f}, {y:.0f}) "
+                     f"(attempt {self._puzzle_tries}, the puzzle has been silent for "
+                     f"{(now - self._board_changed_at) * 1000.0:.0f} ms)")
+            return
+        ok = click_at(self.play_mouse, x, y)
+        if ok:
+            self.stats["puzzle_next_clicks"] = self.stats.get("puzzle_next_clicks", 0) + 1
+        self.log(f"[puzzle] {'clicked' if ok else 'failed to click'} Next at ({x:.0f}, {y:.0f}) "
+                 f"(attempt {self._puzzle_tries})")
 
     def _verify_premove(self, dec, side: str, opp) -> bool:
         """v3.15: Stockfish's verdict on the candidate before the drag.
@@ -3423,6 +3537,7 @@ class LiveSession:
 
         self._drain()
         self._play_move()
+        self._puzzle_tick()
         self.overlay.update(self.state())
         if getattr(self.overlay, "closed", False):
             self.done = True

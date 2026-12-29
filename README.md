@@ -3,6 +3,42 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.18.0 — puzzles are not games; a promotion goes to the last rank
+
+### Puzzle mode (`--puzzle auto|on|off`, auto by default)
+
+A puzzle page is not a game, and the session now knows it. **A puzzle is detected** as a board
+that *jumped* to a new position (no single move of the last picture explains it), that is not
+the initial position, with **your** move to make; the flag is dropped the moment the initial
+position is read again (a normal game started).
+
+* **The puzzle's reply is awaited.** The site plays the opponent's reply by itself. While the
+  session thought "he is thinking" it put the *next* solution move on the board as a **premove**
+  — and the site played it the instant its own reply appeared. When that reply was not the one
+  the engine had predicted (a puzzle has its own scripted line), the premove was still played
+  if it was legal: a wrong move, the puzzle failed. In puzzle mode there are no premoves.
+* **The next puzzle.** chess.com and lichess load it by themselves — the board jumps (a reset)
+  and the session simply reads the new position. rochess (Roblox) waits for a click on its
+  **Next** button: `--puzzle-next x,y` is that point on the screen. The session clicks it when
+  the puzzle has stopped answering — it is the opponent's turn (your move was just played) and
+  the board has not changed for `--puzzle-idle-ms` (2500 ms), one click per `--puzzle-click-ms`
+  (1500 ms), at most 5 tries per position.
+* `state()` reports `"puzzle": true/false`; the log says `[puzzle] puzzle mode ON (reset …)`.
+
+### Promotion: the pawn is dragged to the last rank
+
+Auto-play used to refuse a promotion ("promotion — play this move yourself") and do nothing.
+Now a promoting move is played the way a person plays it: the pawn is **dragged to the last
+rank** (`e7 -> e8`), the site opens its piece chooser, and the piece is picked there. Until a
+piece is picked the pawn still stands on its square (the board does not change), so the drag
+is not repeated for 20 s (`PROMO_WAIT_S`) — the chooser stays open for you. `--no-promo-drag`
+keeps the old behaviour: the arrow points to the last rank and nothing is dragged. The arrow
+and the box of a promotion always point to the promotion square (`e7e8q` -> `e7 -> e8`,
+label `e8=Q`).
+
+* Tests: `tests/test_v318.py` (detection, no premove in a puzzle, the Next click and its
+  cooldowns, promotion drag to the last rank, arrow-only mode).
+
 ## v3.17.0 — a premove is not a move (the eval bar and the phantom arrow)
 
 Two bugs the user saw, one root cause.

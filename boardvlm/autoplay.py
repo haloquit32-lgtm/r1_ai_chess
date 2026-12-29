@@ -250,6 +250,36 @@ def _nudge(mouse, x: float, y: float) -> None:
             pass
 
 
+def click_at(mouse, x, y, hold_ms: float = 45.0, pre_ms: float = 40.0) -> bool:
+    """Move the cursor to (x, y) and click there: a real move, button down, button up.
+
+    v3.18: the puzzle "Next" button on rochess (Roblox).  The cursor is put on the point with
+    a real move event and the button is always released in `finally` - a stuck button is worse
+    than a missed click.
+    """
+    if mouse is None:
+        return False
+    x, y = float(x), float(y)
+    pressed = False
+    try:
+        mouse.move_to(x, y)
+        if not _wait_cursor(mouse, x, y):
+            mouse.move_to(x, y)               # the first move was lost: one more
+            _wait_cursor(mouse, x, y, timeout_s=0.15)
+        _nudge(mouse, x, y)                   # a real move event on the point itself
+        time.sleep(max(0.0, pre_ms / 1000.0))
+        mouse.button_down()
+        pressed = True
+        time.sleep(max(0.0, hold_ms / 1000.0))
+        return True
+    finally:
+        if pressed:
+            try:
+                mouse.button_up()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 6.5,
               hold_ms: float = 45.0, pre_ms: float = 60.0, grab_px: float = 4.0) -> bool:
     """Press the button on `p_from`, drag to `p_to`, release. True when the events were sent.
