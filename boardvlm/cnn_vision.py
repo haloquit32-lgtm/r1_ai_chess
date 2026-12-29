@@ -92,6 +92,9 @@ class CnnVision(BaseVision):
         self.last_turn_geom = False
         # the move the site's highlight shows: "e2e4" (uci, from+to) or None
         self.last_move = None
+        # v3.16: orientation read from the board's own coordinates (True = turned around),
+        # None = no coordinates on this board
+        self.last_coord_flip: bool | None = None
         self._orient: bool | None = None     # remembered orientation (None = not known yet)
         self._prev_raw: np.ndarray | None = None
         # v3.14: set by the live session while a premove is on the board (see _decide_flipped)
@@ -163,7 +166,7 @@ class CnnVision(BaseVision):
         # compare (~0.1 ms) instead of a 9 ms forward.
         cached = self._cache
         if cached is not None and cached[0].shape == warped.shape and np.array_equal(cached[0], warped):
-            labels, prob, hl_logit, hl_mask, geom_cells, conf = cached[1:]
+            labels, prob, hl_logit, hl_mask, geom_cells, conf, coord_flip = cached[1:]
         else:
             cells = synth.cells_from_board(warped, self.size)
             logits, hl_logit = self._forward(cells)
@@ -195,17 +198,30 @@ class CnnVision(BaseVision):
                     hl_mask = np.zeros(64, bool)
                     hl_mask[order] = True
                     hl_mask = hl_mask.reshape(8, 8)
-            self._cache = (warped.copy(), labels, prob, hl_logit, hl_mask, geom_cells, conf)
+            # v3.16: the rank numbers / file letters printed on the board say which way round
+            # it is - a fixed reference that does not depend on the position (the old score
+            # needed an opening position; a sparse endgame puzzle could flip the board)
+            try:
+                coord_flip = cv_board.coord_orientation(warped)
+            except Exception:  # noqa: BLE001 - a hint, never a reason to fail a read
+                coord_flip = None
+            self._cache = (warped.copy(), labels, prob, hl_logit, hl_mask, geom_cells, conf,
+                           coord_flip)
         # v3.10: the orientation decision, the king memory and the last-move fields are shared
         # by the UI thread and the recognition worker -> one lock around the cheap state part
         # (the network pass above stays outside the lock).
         with self._lock:
             # whose move: the site tints the two squares of the last move; the square that
             # still holds a piece tells which colour just moved (works in the screen orientation)
-            self.last_turn = self._turn_from_highlight(warped, labels, hl_mask, geom_cells=geom_cells)
+            prev_raw = self._prev_raw          # the previous frame, for the piece-diff turn
+            self.last_turn = self._turn_from_highlight(warped, labels, hl_mask,
+                                                       geom_cells=geom_cells,
+                                                       prev_labels=prev_raw)
             self.last_turn_geom = len(geom_cells) == 2
+            self.last_coord_flip = coord_flip
             flipped = self._decide_flipped(labels, last_turn=self.last_turn,
-                                           hl_reliable=self.last_turn_geom)
+                                           hl_reliable=self.last_turn_geom,
+                                           coord_flip=coord_flip)
             self.last_flipped = flipped
             if self._new_position:
                 # v3.10: a new puzzle / a new game - where the kings stood in the old position
@@ -367,7 +383,7 @@ class CnnVision(BaseVision):
         return s
 
     def _decide_flipped(self, raw: np.ndarray, last_turn: str | None = None,
-                        hl_reliable: bool = False) -> bool:
+                        hl_reliable: bool = False, coord_flip: bool | None = None) -> bool:
         """Is the board on screen rotated 180 (black at the bottom)?
 
         v3.10 - three sources, strongest first:
@@ -454,6 +470,12 @@ class CnnVision(BaseVision):
                 # the first frame of the puzzle had no highlight and a weak position score:
                 # the tint that appeared now names the bottom side reliably
                 self._orient, self._orient_weak = hl_flip, False
+        if coord_flip is not None:
+            # v3.16: the board's own letters and numbers are the strongest source there is:
+            # the rank number in the top-left square is the 8 (white at the bottom) or the 1
+            # (turned around).  It does not care about the position, the highlight, "fresh"
+            # or a puzzle that swaps sides, so it overrides the score and the tint.
+            self._orient, self._orient_weak = bool(coord_flip), False
         self._prev_raw = raw.copy()
         self._new_position = bool(new_pos)
         return bool(self._orient)
@@ -495,15 +517,48 @@ class CnnVision(BaseVision):
         return True
 
     @staticmethod
+    def _mover_from_diff(prev: np.ndarray | None, cur: np.ndarray | None) -> str | None:
+        """Which colour moved, read from the pieces themselves (v3.16).
+
+        A move takes pieces of ONE colour off some squares and puts a piece of that colour on
+        another one (a capture also removes an enemy piece, a castle moves two of its own).
+        Both halves are required, so one misread square can never name a mover.  Two colours
+        arriving at once (his move + our premove in one frame) -> None.
+        """
+        if prev is None or cur is None:
+            return None
+        if getattr(prev, "shape", None) != getattr(cur, "shape", None):
+            return None
+        d = prev != cur
+        if not bool(d.any()):
+            return None
+        gained = d & (cur != 0) & (prev == 0)
+        lost = d & (cur == 0) & (prev != 0)
+        if not bool(gained.any()) or not bool(lost.any()):
+            return None
+        cols = {("w" if int(cur[r, c]) <= 6 else "b") for r, c in np.argwhere(gained)}
+        if len(cols) != 1:
+            return None
+        mover = cols.pop()
+        gone = {("w" if int(prev[r, c]) <= 6 else "b") for r, c in np.argwhere(lost)}
+        return mover if mover in gone else None
+
+    @staticmethod
     def _turn_from_highlight(warped: np.ndarray, labels: np.ndarray,
                              hl_mask: np.ndarray | None = None,
-                             geom_cells: list[tuple[int, int]] | None = None) -> str | None:
+                             geom_cells: list[tuple[int, int]] | None = None,
+                             prev_labels: np.ndarray | None = None) -> str | None:
         """Side to move from the last-move highlight.
 
         The site tints exactly two squares: `from` (now empty) and `to` (the piece that just
         moved sits there). The colour of that piece says who moved -> the other colour moves now.
         Castling: both squares hold pieces of the same colour (king + rook). Two sources are
         combined: the CNN highlight head (learned tint detector) and the colour heuristic.
+
+        v3.16: the pieces themselves are the first source.  `prev_labels` (the previous frame)
+        tells which colour left a square and arrived on another one - that works even when the
+        tint is missing, stale or a third square (a check) is lit; a frame where a misread
+        square changed colour has no consistent pair and names nobody.
         """
         cells: list[tuple[int, int]] | None = None
         cnn_cells = [tuple(map(int, x)) for x in np.argwhere(hl_mask)] if hl_mask is not None else []
@@ -520,16 +575,17 @@ class CnnVision(BaseVision):
             both = sorted(set(cnn_cells) | set(geom_cells))
             if len(both) == 2:
                 cells = both
-        if cells is None:
+        tint_mover: str | None = None
+        if cells is not None:
+            occupied = [int(labels[r, c]) for r, c in cells if int(labels[r, c]) != 0]
+            if len(occupied) == 1:
+                tint_mover = "w" if occupied[0] <= 6 else "b"
+            elif len(occupied) == 2 and (occupied[0] <= 6) == (occupied[1] <= 6):
+                tint_mover = "w" if occupied[0] <= 6 else "b"   # castling: king and rook
+        mover = CnnVision._mover_from_diff(prev_labels, labels) or tint_mover
+        if mover is None:
             return None
-        occupied = [int(labels[r, c]) for r, c in cells if int(labels[r, c]) != 0]
-        if len(occupied) == 1:
-            k = occupied[0]
-        elif len(occupied) == 2 and (occupied[0] <= 6) == (occupied[1] <= 6):
-            k = occupied[0]          # castling: king and rook of the same colour
-        else:
-            return None
-        return "b" if k <= 6 else "w"
+        return "b" if mover == "w" else "w"
 
     def fork(self) -> "CnnVision":
         """A private reader for a worker thread: shares the weights, owns its own memory (v3.10).
@@ -557,6 +613,7 @@ class CnnVision(BaseVision):
             clone.last_turn = None
             clone.last_turn_geom = False
             clone.last_move = None
+            clone.last_coord_flip = None
             clone._orient = self._orient
             clone._prev_raw = None if self._prev_raw is None else self._prev_raw.copy()
             clone._new_position = False

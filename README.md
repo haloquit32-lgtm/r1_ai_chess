@@ -3,6 +3,33 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.16.0 — the board's own letters and numbers decide the orientation; the pieces say who moved
+
+**Puzzle bug (arrows mirrored a white move).** A puzzle board is shown from the solver's side
+and flips between puzzles. The app's orientation memory could turn the board the wrong way for
+a moment (a fast flip, a sparse position, the highlight arriving one frame late) — the arrows
+then pointed the other way and an auto-play drag went to a mirrored square. The rank numbers and
+file letters printed on the board are a fixed reference that does not depend on the position at
+all: the top-left square carries the rank number **8** when white is at the bottom and **1**
+when the board is turned around, and the glyph "8" has about twice the ink of "1".
+
+* `cv_board.coord_orientation()`: reads the small glyph in the corner of the squares (the piece
+  is a much bigger blob than the glyph, the plain square colour is the median of the cell's
+  border ring). It only trusts coordinates the board really has: a glyph on squares that hold
+  **no piece** must appear in at least 3 cells of the left column / bottom row, and the corner
+  glyphs must match the line's own glyph size (a piece detail is not a coordinate). Otherwise
+  `None` — no coordinates on the board (a site setting), no answer.
+* `CnnVision` stores it per frame (`last_coord_flip`) and applies it **after** the position
+  score and the highlight rule: the coordinates are the strongest source there is, so they
+  override both, on a new position and mid-game alike.
+* **Who moved** is now read from the pieces themselves (`_mover_from_diff`): which colour left
+  squares and arrived on new ones, both halves required (a misread square can never name a
+  mover). It works when the highlight is missing, stale or a third square is lit; a frame where
+  two colours moved at once (his move + our premove) names nobody and the old tint rule answers.
+* Tests: `tests/test_v316.py` (real chess.com screenshot -> white at the bottom; synthetic
+  labelled boards normal/turned; no coordinates -> `None`; the reader follows the coordinates
+  even in a sparse endgame; the mover from the pieces, and the two-moves-in-one-frame case).
+
 ## v3.15.0 — every premove is confirmed by Stockfish before it is dragged
 
 The premove check of v3.12 was a static evaluation (material + piece-square) over every answer

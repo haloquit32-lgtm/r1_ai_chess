@@ -344,6 +344,115 @@ def _refine_quad(img: np.ndarray, quad: np.ndarray, steps=(16, 8, 4, 2, 1)) -> n
     return make(x0, x1, y0, y1)
 
 
+# --------------------------------------------------------------------------- v3.16: coordinates
+# The rank numbers and file letters printed on the board (chess.com / lichess: inside the
+# squares - a rank number in the top-left corner of the left column, a file letter in the
+# bottom-right corner of the bottom row) are a fixed reference that does not depend on the
+# position.  The top-left square is a8 (number 8 -> white at the bottom) or a1 (number 1 ->
+# the board is turned around); "8" carries about twice the ink of "1".
+#
+# A piece has details of the same size in the corner of its square (a rook's crenellation is
+# an 8x12 blob too), so a glyph is only trusted on a square that has NO piece: there the small
+# blob can only be a coordinate.  Those empty squares prove the board is labelled at all.
+
+def _cell_glyph(cell_img: np.ndarray, corner: str = "tl") -> tuple[int, int, int, int] | None:
+    """(area, w, h, y) of the small coordinate glyph in a corner of a square, or None."""
+    if cell_img is None or getattr(cell_img, "ndim", 0) != 3:
+        return None
+    h, w = cell_img.shape[:2]
+    if h < 16 or w < 16:
+        return None
+    blk = cell_img.astype(np.float32)
+    b = max(2, int(min(h, w) * 0.06))
+    ring = np.concatenate([blk[:b].reshape(-1, 3), blk[-b:].reshape(-1, 3),
+                           blk[:, :b].reshape(-1, 3), blk[:, -b:].reshape(-1, 3)])
+    base = np.median(ring, axis=0)
+    mask = (np.abs(blk - base).sum(2) > 55.0).astype(np.uint8)
+    if corner == "tl":
+        y0, y1, x0, x1 = 1, int(0.45 * h), 1, int(0.45 * w)
+    else:                                     # "br"
+        y0, y1, x0, x1 = int(0.55 * h), h - 1, int(0.55 * w), w - 1
+    box = mask[y0:y1, x0:x1]
+    if box.size == 0:
+        return None
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(box, 8)
+    cell_area = float(h * w)
+    best = None
+    for i in range(1, n):
+        x, y, bw, bh, area = (int(stats[i, 0]), int(stats[i, 1]), int(stats[i, 2]),
+                              int(stats[i, 3]), int(stats[i, 4]))
+        if area < 0.0012 * cell_area or area > 0.05 * cell_area:
+            continue
+        if bh < 0.06 * h or bh > 0.32 * h or bw < 0.025 * w or bw > 0.26 * w:
+            continue
+        if x + bw >= box.shape[1] - 1 or y + bh >= box.shape[0] - 1:
+            continue                           # runs out of the corner box: the piece, not the glyph
+        if best is None or area > best[0]:
+            best = (area, bw, bh, y)
+    return best
+
+
+def _cell_has_piece(cell_img: np.ndarray) -> bool:
+    """True when the square holds a piece (a big blob of its own colour)."""
+    h, w = cell_img.shape[:2]
+    blk = cell_img.astype(np.float32)
+    b = max(2, int(min(h, w) * 0.06))
+    ring = np.concatenate([blk[:b].reshape(-1, 3), blk[-b:].reshape(-1, 3),
+                           blk[:, :b].reshape(-1, 3), blk[:, -b:].reshape(-1, 3)])
+    base = np.median(ring, axis=0)
+    mask = (np.abs(blk - base).sum(2) > 55.0).astype(np.uint8)
+    n, _lab, stats, _cent = cv2.connectedComponentsWithStats(mask, 8)
+    for i in range(1, n):
+        if int(stats[i, 4]) >= 0.10 * h * w:
+            return True
+    return False
+
+
+def coord_orientation(warped: np.ndarray) -> bool | None:
+    """Is the board on screen rotated 180 (black at the bottom)?  None = no coordinates read.
+
+    v3.16: the rank number in the top-left square is "8" when white is at the bottom and "1"
+    when the board is turned - the ink of the two (top-left square against the bottom-left one)
+    decides.  The board must be labelled at all: a glyph on an EMPTY square (no piece there) is
+    the proof.  No coordinates on the board (a site setting), no empty square on the edge, a
+    weak contrast -> None, never a guess.
+    """
+    if warped is None or getattr(warped, "ndim", 0) != 3:
+        return None
+    h, w = warped.shape[:2]
+    ch, cw = h / 8.0, w / 8.0
+    if ch < 16 or cw < 16:
+        return None
+    try:
+        col = [warped[int(r * ch):int((r + 1) * ch), 0:int(cw)] for r in range(8)]
+        row = [warped[int(7 * ch):h, int(c * cw):int((c + 1) * cw)] for c in range(8)]
+        glyph_col = [_cell_glyph(c, "tl") for c in col]
+        glyph_row = [_cell_glyph(c, "br") for c in row]
+        ev_col = [g for c, g in zip(col, glyph_col) if g and not _cell_has_piece(c)]
+        ev_row = [g for c, g in zip(row, glyph_row) if g and not _cell_has_piece(c)]
+        proof = len(ev_col) + len(ev_row)
+    except Exception:  # noqa: BLE001 - an orientation hint must never break a read
+        return None
+    if proof < 3:
+        return None                           # no coordinates on this board (or nothing legible)
+    # the glyphs of a line all look the same (one font, one size): a blob that does not match
+    # the line's own reliable glyphs is a piece detail, not a coordinate
+    wm = float(np.median([g[1] for g in ev_col])) if ev_col else float(np.median([g[1] for g in ev_row]))
+    hm = float(np.median([g[2] for g in ev_col])) if ev_col else float(np.median([g[2] for g in ev_row]))
+    top, bot = glyph_col[0], glyph_col[7]     # a8/a1 and a1/a8: the rank numbers 8 and 1
+    if not top or not bot:
+        return None
+    for g in (top, bot):
+        if abs(g[1] - wm) > max(2.0, 0.45 * wm) or abs(g[2] - hm) > max(2.0, 0.45 * hm):
+            return None                       # a piece detail, not the coordinate glyph
+    at, ab = float(top[0]), float(bot[0])
+    if at >= 1.35 * ab:
+        return False                          # the 8 is on top -> white at the bottom
+    if ab >= 1.35 * at:
+        return True                           # the 8 is at the bottom -> turned around
+    return None
+
+
 def find_board(img: np.ndarray, bbox: tuple[int, int, int, int] | None = None) -> dict:
     """Locate the chessboard.
 
