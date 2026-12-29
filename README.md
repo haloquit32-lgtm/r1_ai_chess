@@ -3,6 +3,44 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.19.0 — CPU: the engine stops at depth 20, the idle board is polled less
+
+The program kept the CPU busy all the time, and the biggest reason was not the loop:
+**Stockfish ran `go infinite` on 2-4 threads for the whole game** — including the seconds when
+the board simply waited for a move. Measured on this machine: `go infinite` with 2 threads
+uses **200 % of one core** non-stop, while `go depth 20` takes ~1 s and then the same process
+sits at **0 %**.
+
+* **`--max-depth N` (default 20, `0` = search forever).** The search is stopped at that depth
+  (a `stop` is sent once every MultiPV line of that depth is in); the last lines stay in the
+  session — the arrows and the eval bar remain, nothing is cleared. The engine idles at 0 %
+  until the next position. `--min-depth 12`, auto-play and premoves are untouched (they read
+  the first lines at depth 1, not depth 20).
+* **Adaptive polling (`--no-idle-poll` turns it off).** 20 ms while something happens → 35 ms
+  after 1.5 s of silence → 60 ms after 8 s; the first real change snaps back to 20 ms. Noise
+  (a cursor over the board, a clock ticking inside the crop) is *not* a change: the timer is
+  reset only by a new board detection, a move (`board_changed`) or the result window — before,
+  any pixel diff kept the loop at 20 ms warping an unchanged board forever.
+* **The grabber returns the same array when the screen did not change** (the raw BGRA shot is
+  compared byte-for-byte): the BGRA→BGR conversion is skipped and `frame is prev_frame`
+  short-circuits the 1 MB pixel compare. Idle tick: **0.32 ms → 0.07 ms**, and it now runs
+  3× less often.
+* **The Tk overlay redraws a bar-only change at most ~25 fps** — the streaming engine changed
+  the bar colour every few ms and every change deleted and redrew the whole canvas. A new
+  arrow or a new label is still drawn at once.
+* **The crop rectangle is computed once per detection**, not on every tick.
+* **The premove decision** (the UI-thread stutter on the opponent's turn): cached for the same
+  position + the same engine lines (it was recomputed every cooldown tick, ~40 ms each time);
+  `_same_move` no longer builds the whole move list (a masked generation + `is_legal` for
+  castling / en passant); `quick_eval` asks the board once instead of three times.
+  `premove.decide`: 42 → 35 ms, and usually not called at all.
+* `--cnn-check-ms` default 400 → 800 (the periodic "did the board really change" CNN pass,
+  ~20 ms a call, only when the picture differs at all).
+
+* Tests: `tests/test_v319.py` (the search stops at max-depth and the worker ends, adaptive
+  polling incl. noise NOT resetting the timer, the grabber cache, the 1 MB compare skipped,
+  the crop memo, the overlay throttling, the premove cache and castling/en-passant detection).
+
 ## v3.18.1 — `--puzzle-next` accepts every spelling of the point
 
 `"640,700"`, `"640, 700"`, `"640 700"`, `"640x700"`, `"640;700"` and a `(640, 700)` pair are all

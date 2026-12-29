@@ -172,6 +172,16 @@ def main() -> int:
     p.add_argument("--min-depth", type=int, default=12,
                    help="show a move only after Stockfish reaches this depth (default 12: "
                         "the first arrow is already the right move)")
+    p.add_argument("--max-depth", type=int, default=20,
+                   help="stop the search at this depth (default 20, 0 = search forever). "
+                        "v3.19: go infinite kept the CPU at 200-400%% for the whole game; "
+                        "depth 20 is reached in about a second and then the engine idles "
+                        "at 0%% until the next position")
+    p.add_argument("--idle-poll", dest="idle_poll", action="store_true", default=True,
+                   help="slow the polling down while the board is unchanged (default on: "
+                        "20 -> 35 -> 60 ms; the first change snaps it back to 20 ms)")
+    p.add_argument("--no-idle-poll", dest="idle_poll", action="store_false",
+                   help="poll at --poll ms all the time (the old behaviour)")
     p.add_argument("--side", choices=["w", "b"], default=None,
                    help="your colour: arrows for the opponent's move are drawn light blue and labelled "
                         "'opponent:' (default: auto - black when the board is flipped)")
@@ -456,7 +466,8 @@ def main() -> int:
         turn=a.turn, castling=a.castling, ep=a.en_passant, threads=a.threads, hash_mb=a.hash,
         overlay=overlay, origin=origin, local_moves=a.local_moves,
         settle_ms=a.settle_ms, arrow_settle_ms=a.arrow_settle_ms, my_side=a.side,
-        opponent_arrows=a.opponent_arrows, min_depth=a.min_depth,
+        opponent_arrows=a.opponent_arrows, min_depth=a.min_depth, max_depth=a.max_depth,
+        idle_poll=a.idle_poll,
         play=play_mode, play_depth=a.play_depth, play_delay_ms=a.play_delay,
         play_mouse=play_mouse, play_dry_run=a.play_dry_run,
         premove=a.premove, premove_slack_cp=a.premove_slack,
@@ -573,6 +584,10 @@ def main() -> int:
         print(f"  [check] could not check the screen: {_e}")
     print("  one big arrow = the best move (blue = your move, light blue = the opponent's move);")
     print("  the arrow is shown from depth %d and updates at once as the search deepens." % a.min_depth)
+    print("  the search stops at depth %s (0 = never); the board is polled at %d ms, %s" % (
+        a.max_depth if a.max_depth else "unlimited", a.poll,
+        "slower while it does not change (--no-idle-poll: fixed rate)" if a.idle_poll
+        else "at a fixed rate"))
     print("  arrow size: %.2f of the old look; thin eval bar: %s; drawn-arrow review: removed (v3.3)" % (
         a.arrow_scale, a.eval_bar))
     if hotkey is not None and getattr(hotkey, "active", False):

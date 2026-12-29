@@ -107,10 +107,16 @@ def quick_eval(board: chess.Board, side="w") -> int:
     passes its own evaluator.
     """
     mine = colour_of(side)
-    if board.is_checkmate():
-        return -MATE if board.turn == mine else MATE
-    if board.is_stalemate() or board.is_insufficient_material():
+    # v3.19: `is_checkmate()` and `is_stalemate()` each asked `is_check()` and each generated
+    # legal moves (the second one even twice: is_stalemate calls is_checkmate).  One check,
+    # one move generation.
+    if board.is_insufficient_material():
         return 0
+    if board.is_check():
+        if not any(board.generate_legal_moves()):
+            return -MATE if board.turn == mine else MATE
+    elif not any(board.generate_legal_moves()):
+        return 0                     # stalemate
     # v3.12: the piece bitboards instead of piece_map() - same score, 1.8x faster (this runs
     # thousands of times per premove decision: every candidate x every answer of his)
     total = 0
@@ -150,11 +156,27 @@ def _key(mv: chess.Move) -> tuple[int, int, int | None]:
 
 
 def _same_move(after: chess.Board, mv: chess.Move) -> chess.Move | None:
-    """`mv` as a legal move of `after` (same from/to/promotion), or None when it is illegal."""
-    for m in after.legal_moves:
-        if (m.from_square == mv.from_square and m.to_square == mv.to_square
-                and m.promotion == mv.promotion):
-            return m
+    """`mv` as a legal move of `after` (same from/to/promotion), or None when it is illegal.
+
+    v3.19: the generation is restricted to the two squares of the move (`from_mask`/`to_mask`):
+    a full `legal_moves` list was built for every answer of his for every candidate premove.
+    """
+    try:
+        for m in after.generate_legal_moves(from_mask=chess.BB_SQUARES[mv.from_square],
+                                            to_mask=chess.BB_SQUARES[mv.to_square]):
+            if m.promotion == mv.promotion:
+                return m
+        # the masked generation leaves out castling (the king's two-square move) and en
+        # passant (a capture onto an EMPTY square): ask `is_legal` directly - it does not
+        # build the whole move list either, and it is the exact rule check
+        cand = chess.Move(mv.from_square, mv.to_square, promotion=mv.promotion)
+        if after.is_legal(cand):
+            return cand
+    except Exception:  # noqa: BLE001 - an older python-chess: the plain loop
+        for m in after.legal_moves:
+            if (m.from_square == mv.from_square and m.to_square == mv.to_square
+                    and m.promotion == mv.promotion):
+                return m
     return None
 
 
@@ -283,17 +305,22 @@ def _answer_score(after: chess.Board, side, evaluate) -> int:
     if after.is_stalemate() or after.is_insufficient_material():
         return 0
     worst = evaluate(after, side)
+    # v3.19: one push per answer of his instead of two.  `gives_check` pushes and pops the move
+    # to ask `is_check()`, and the old loop pushed it again right after: 30 answers x 2 pushes
+    # per `_answer_score` call, ~3500 pushes per decision.  Now the move is pushed once and
+    # `is_check()` is asked in place; and the recapture scan generates only moves TO the
+    # square he moved to (`to_mask`) instead of his whole legal move list again.
     for r in list(after.legal_moves):
-        if not (after.is_capture(r) or after.gives_check(r)):
-            continue
+        capture = after.is_capture(r)
         after.push(r)
+        check = after.is_check()
+        if not (capture or check):
+            after.pop()
+            continue
         sc = evaluate(after, side)
-        # v3.12: our capture on the square he just moved to - a recapture, a defended piece or
-        # the piece that gave the check (…Bb4 2.Nc3? Bxc3+ 3.bxc3 trades bishop for knight: no
-        # material lost at all).  `is_capture` is asked BEFORE the push: after it the square is
-        # occupied by his own piece and the answer would be True for every move.
-        for c in list(after.legal_moves):
-            if c.to_square != r.to_square or not after.is_capture(c):
+        to_sq = chess.BB_SQUARES[r.to_square]
+        for c in after.generate_legal_moves(to_mask=to_sq):
+            if not after.is_capture(c):
                 continue
             after.push(c)
             sc2 = evaluate(after, side)

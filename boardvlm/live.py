@@ -938,6 +938,11 @@ class MssGrabber(BaseGrabber):
         import mss
         self._sct = mss.mss()
         self.region = region
+        # v3.19: the raw BGRA buffer of the last shot and the BGR frame made from it.  When the
+        # screen did not change the raw bytes are equal and the SAME array object is returned:
+        # the BGRA->BGR conversion (and the 1 MB compare in the loop) are skipped for free.
+        self._last_raw = None
+        self._last_bgr = None
         if region:
             x0, y0, x1, y1 = region
             self._mon = {"left": int(x0), "top": int(y0), "width": int(x1 - x0), "height": int(y1 - y0)}
@@ -955,15 +960,26 @@ class MssGrabber(BaseGrabber):
         """
         return cv2.cvtColor(np.asarray(shot), cv2.COLOR_BGRA2BGR)
 
+    def _shot_bgr(self, mon):
+        """Grab `mon` and return its BGR frame (v3.19: cached by the raw BGRA bytes)."""
+        shot = self._sct.grab(mon)
+        raw = getattr(shot, "raw", None)
+        if raw is not None and self._last_raw is not None and raw == self._last_raw:
+            return self._last_bgr
+        bgr = self._to_bgr(shot)
+        if raw is not None:
+            self._last_raw, self._last_bgr = raw, bgr
+        return bgr
+
     def grab(self) -> np.ndarray:
-        return self._to_bgr(self._sct.grab(self._mon))
+        return self._shot_bgr(self._mon)
 
     def grab_rect(self, rect: tuple[int, int, int, int]) -> np.ndarray:
         """Capture only `rect` (frame coordinates) - mss copies just those pixels (v3.9)."""
         x0, y0, x1, y1 = (int(v) for v in rect)
         mon = {"left": self._left + x0, "top": self._top + y0,
                "width": max(1, x1 - x0), "height": max(1, y1 - y0)}
-        return self._to_bgr(self._sct.grab(mon))
+        return self._shot_bgr(mon)
 
     def close(self) -> None:
         try:
@@ -1368,6 +1384,8 @@ class TkOverlay:
             pass
         # what was drawn last time: if the state did not change, the canvas is not touched
         self._sig = None
+        self._drawn_at = 0.0
+        self.min_redraw_s = 0.04       # v3.19: at most ~25 redraws a second
         self._exclude_from_capture()
         self._make_click_through()
 
@@ -1477,12 +1495,23 @@ class TkOverlay:
         label = state.get("label")
         # the same picture as last frame -> do not touch the canvas at all (this is the hot path:
         # the overlay is redrawn 30-50 times a second, most of the time nothing has changed)
-        key = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
-               quad is not None, round(scale, 3),
-               (round(float(bar["share"]), 3), bar.get("text"), tuple(bar["rect"])) if bar else None)
+        main = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
+                quad is not None, round(scale, 3))
+        key = (main, (round(float(bar["share"]), 3), bar.get("text"), tuple(bar["rect"]))
+               if bar else None)
         if key == self._sig:
             return
+        # v3.19: the engine streams a line per depth - the eval bar moves every few ms and every
+        # change deleted and redrew the whole canvas.  A BAR-ONLY change is redrawn at most
+        # ~25 fps: the newest state is picked up by the next tick (20 ms later), nothing is
+        # lost.  A new arrow or a new label is drawn at once.
+        drawn_at = getattr(self, "_drawn_at", 0.0)
+        min_s = getattr(self, "min_redraw_s", 0.04)
+        if main == getattr(self, "_sig_main", None) and drawn_at and (now - drawn_at) < min_s:
+            return
+        self._drawn_at = now
         self._sig = key
+        self._sig_main = main
         c.delete("all")
         if quad is not None:
             anchors = state.get("anchors") or {}
@@ -1532,7 +1561,8 @@ class TkOverlay:
         # after(poll_ms) added the whole step time on top (a 6 ms step polled every 26 ms
         # instead of 20, and even after the fast step the 15 ms floor held the rate down)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        self.root.after(int(max(1, round(self.session.poll_ms - elapsed_ms))), self._tick)
+        delay = self.session.poll_delay_ms()          # v3.19: slower while the board is silent
+        self.root.after(int(max(1, round(delay - elapsed_ms))), self._tick)
 
     def start(self) -> None:
         self._make_click_through(verbose=False)   # re-apply once the window is really mapped
@@ -1572,7 +1602,8 @@ def make_overlay(kind: str = "auto", log=print):
 class WorkerCfg:
     tiles: int = 1
     multipv: int = 2
-    movetime_ms: int | None = None      # None -> go infinite until the board changes
+    movetime_ms: int | None = None      # None -> search until depth/movetime/board change
+    max_depth: int = 20                 # v3.19: stop the search at this depth (0 = never)
     threads: int = 2
     hash_mb: int = 64
     turn: str | None = None
@@ -1691,6 +1722,13 @@ class AnalysisWorker(threading.Thread):
                 self._timer = threading.Timer(cfg.movetime_ms / 1000.0, sf.stop)
                 self._timer.daemon = True
                 self._timer.start()
+            # v3.19: `go infinite` on 2-4 threads kept the CPU at 200-400 % for the whole
+            # game - also while the board simply waited for a move.  The analysis is now
+            # stopped at `max_depth`: the depth the bar and the arrows need is reached in
+            # about a second, and after that the engine idles (0 % CPU) until the next
+            # position.  The last lines stay in the session - nothing is cleared.
+            stop_at = int(getattr(cfg, "max_depth", 0) or 0)
+            _depth, _at_depth = -1, 0
             for upd in sf.iter_updates():
                 if "bestmove" in upd:
                     break
@@ -1698,6 +1736,13 @@ class AnalysisWorker(threading.Thread):
                     continue  # keep draining until the engine answers `stop` with bestmove
                 upd = dict(upd)
                 upd["_turn"] = turn0
+                if stop_at:
+                    d = int(upd.get("depth", 0) or 0)
+                    if d != _depth:
+                        _depth, _at_depth = d, 0
+                    _at_depth += 1
+                    if d >= stop_at and _at_depth >= max(1, int(cfg.multipv)):
+                        sf.stop()       # enough: idle until the position changes
                 self.q.put(("engine", self.gen, (board, upd)))
         except EngineError as e:
             # the engine process died (crash / killed): tell the session so it restarts it
@@ -1818,7 +1863,8 @@ class LiveSession:
                  overlay=None, origin=(0, 0), log=print, health=None, backoff_s: float = 5.0,
                  local_moves: bool = True, settle_ms: int = 0, arrow_settle_ms: int = 0,
                  my_side: str | None = None, opponent_arrows: bool = True,
-                 min_depth: int = 0, cnn_check_ms: int = 400,
+                 min_depth: int = 0, cnn_check_ms: int = 800, max_depth: int = 20,
+                 idle_poll: bool = True,
                  play: bool = False, play_depth: int = 12, play_delay_ms: int = 150,
                  play_mouse=None, play_dry_run: bool = False,
                  premove: bool = False, premove_slack_cp: int = 60,
@@ -1837,6 +1883,12 @@ class LiveSession:
         self.sf_path = sf_path
         self.bbox = bbox
         self.poll_ms = poll_ms
+        # v3.19: adaptive polling - a board that has not changed for a few seconds is polled
+        # less often (20 -> 35 -> 60 ms by default): the capture, the compare and the overlay
+        # state are the per-tick cost, and a silent board used to pay it 50 times a second.
+        self._idle_since = time.time()
+        self.idle_poll = bool(idle_poll)      # --no-idle-poll: poll at --poll all the time
+        self.idle_backoff_s = (1.5, 8.0)      # idle thresholds: slow down after 1.5 s, more after 8 s
         self.change_threshold = change_threshold
         self.origin = origin
         self.overlay = overlay or NullOverlay(log=log)
@@ -1848,7 +1900,8 @@ class LiveSession:
         self.human_guard_cp = int(human_guard_cp)
         self.log = log
         self.cfg = WorkerCfg(tiles=tiles, multipv=multipv, movetime_ms=movetime_ms, threads=threads,
-                             hash_mb=hash_mb, turn=turn, castling=castling, ep=ep, log=log)
+                             hash_mb=hash_mb, turn=turn, castling=castling, ep=ep, log=log,
+                             max_depth=max_depth)
         self.tracker = BoardTracker(castling, ep)
         self.q: "queue.Queue" = queue.Queue()
         self.gen = 0
@@ -1992,6 +2045,19 @@ class LiveSession:
         for line in str(text).splitlines():
             if line.strip():
                 self.log("[thought] " + line.strip())
+
+    def poll_delay_ms(self) -> int:
+        """v3.19: the pause before the next step - grows while the board stays unchanged."""
+        base = max(1, int(self.poll_ms))
+        if not self.idle_poll:
+            return base
+        idle = time.time() - self._idle_since
+        a, b = self.idle_backoff_s
+        if idle < a:
+            return base
+        if idle < b:
+            return max(base, min(35, base * 2))
+        return max(base, min(60, base * 4))
 
     def _mouse_held(self) -> bool:
         try:
@@ -3148,8 +3214,18 @@ class LiveSession:
         # v3.12: the bar is what the premove may COST in the worst line (over every answer of
         # his), not an absolute score: his move may win material by itself, and that is not
         # the premove's fault (`premove._premove_worst` measures the cost per line).
-        dec = premove.decide(self.board, side, opp, replies, evaluate=premove.quick_eval,
-                             max_loss=self.premove_slack_cp)
+        # v3.19: the decision is the same for the same position and the same engine lines - it
+        # was re-computed on every cooldown tick (~40 ms on the UI thread each time).  Cached
+        # by (position, his likely answers, our replies); a deeper search that changes a line
+        # changes the key and the decision is made again.
+        ck = (key, tuple(opp), tuple(replies))
+        cached = getattr(self, "_premove_cache", None)
+        if cached is not None and cached[0] == ck:
+            dec = cached[1]
+        else:
+            dec = premove.decide(self.board, side, opp, replies, evaluate=premove.quick_eval,
+                                 max_loss=self.premove_slack_cp)
+            self._premove_cache = (ck, dec)
         if dec is None or len(dec.uci) >= 5:       # a promotion needs the site's piece chooser
             return
         if self.premove_verifier is not None and not self._verify_premove(dec, side, opp):
@@ -3302,11 +3378,18 @@ class LiveSession:
         q = self.quad
         if q is not None:
             try:
-                qa = np.asarray(q, dtype=np.float64).reshape(4, 2)
-                rect = (max(0, int(np.floor(qa[:, 0].min())) - self.BAR_CROP_PAD),
-                        max(0, int(np.floor(qa[:, 1].min())) - self.BOARD_CROP_PAD),
-                        int(np.ceil(qa[:, 0].max())) + self.BOARD_CROP_PAD,
-                        int(np.ceil(qa[:, 1].max())) + self.BOARD_CROP_PAD)
+                # v3.19: the crop rectangle is the same on every tick - it is recomputed only
+                # when the quad object changes (a new detection replaces the array)
+                memo = getattr(self, "_crop_memo", None)
+                if memo is not None and memo[0] is q:
+                    rect = memo[1]
+                else:
+                    qa = np.asarray(q, dtype=np.float64).reshape(4, 2)
+                    rect = (max(0, int(np.floor(qa[:, 0].min())) - self.BAR_CROP_PAD),
+                            max(0, int(np.floor(qa[:, 1].min())) - self.BOARD_CROP_PAD),
+                            int(np.ceil(qa[:, 0].max())) + self.BOARD_CROP_PAD,
+                            int(np.ceil(qa[:, 1].max())) + self.BOARD_CROP_PAD)
+                    self._crop_memo = (q, rect)
                 if rect[2] - rect[0] >= 16 and rect[3] - rect[1] >= 16:
                     f = self.grabber.grab_rect(rect)
                     if f is not None:
@@ -3337,8 +3420,17 @@ class LiveSession:
         # v3.9: the picture did not change by a single pixel -> there is nothing to warp, to
         # test or to detect.  This is the common case (the board waits for a move): the loop
         # used to warp the board and run the checkerboard test 1.5 times on every 20 ms tick.
-        same = (self._grab_prev is not None and self._grab_prev.shape == frame.shape
-                and bool(np.array_equal(self._grab_prev, frame)))
+        # v3.19: the grabber returns the SAME array when the picture did not change (the raw
+        # BGRA shot was equal): `is` is free, the 1 MB compare is skipped on the hot path
+        prev_frame = self._grab_prev
+        same = (prev_frame is frame) or (
+            prev_frame is not None and prev_frame.shape == frame.shape
+            and bool(np.array_equal(prev_frame, frame)))
+        # v3.19: `_idle_since` is NOT reset here any more.  A cursor moving over the board, a
+        # clock ticking inside the crop - the pixels change every frame while the POSITION is
+        # the same, and the loop stayed at 20 ms warping and diffing an unchanged board for
+        # ever (warp 1.3 + checkerboard 0.6 + diff 0.9 ms per tick).  The timer is reset only
+        # on a real change: a new board detected, a move (board_changed), the result window.
         if same and self._cur_covered:
             # the result window is still on the board: the grace timer keeps running
             self._handle_covered()
@@ -3390,6 +3482,7 @@ class LiveSession:
                     return
                 self.quad = det["quad"]
                 warp = det["warped"]
+                self._idle_since = time.time()      # v3.19: a board was (re)detected
             self._cur_warp = warp
         # v3.8: chess.com / lichess drop their result window (win / loss / draw / resign)
         # over the middle of the board the moment a game ends.  The corners stay visible, so
@@ -3399,6 +3492,7 @@ class LiveSession:
         # announce the result (an exact one when the position itself says mate / stalemate).
         if not same and self._covered_check(warp):
             self._cur_covered = True
+            self._idle_since = time.time()         # v3.19: the result window appeared
             self._handle_covered()
             self._drain()
             self.overlay.update(self.state())
@@ -3409,6 +3503,7 @@ class LiveSession:
         # closed): the remembered result is dropped by the next successful recognition
         if (not same) and board_changed(self.last_warp, warp, self.change_threshold):
             now = time.time()
+            self._idle_since = now                 # v3.19: a real change - poll fast again
             if self._wait_settle(warp, now):
                 # the picture is still moving (a piece is being dragged / animation) - wait
                 self._settling = True       # v3.9: keep the change pipeline alive while waiting
@@ -3549,7 +3644,7 @@ class LiveSession:
                 t0 = time.perf_counter()
                 self.step()
                 dt = time.perf_counter() - t0
-                time.sleep(max(0.001, self.poll_ms / 1000.0 - dt))
+                time.sleep(max(0.001, self.poll_delay_ms() / 1000.0 - dt))
         except KeyboardInterrupt:
             self.log("\n[live] stopped by the user")
         finally:
