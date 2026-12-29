@@ -3,6 +3,27 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.7.1 — tray icon (Exit), self-healing update, deeper blue icon
+
+* **You can close the app again.** The overlay is frameless, click-through and never takes
+  keyboard focus, so `Esc` could not reach it and the only way out was Task Manager. Now there
+  is a **notification-area icon** (bottom-right, next to the clock): click it ->
+  `Exit` / `Check for updates` / `Open the log file` / `Open the program folder`. A global key
+  **Ctrl+Alt+Q** does the same (`--exit-hotkey`, `''` turns it off), and `--tray off` hides the icon.
+* **The update actually installs.** Three blockers are gone: (1) the app never exited, so the
+  `.bat` never got its turn; (2) the `.bat` gave up after an hour of waiting for the app's PID —
+  it now waits a day; (3) a dropped 157 MB download put the updater into a 6-hour cooldown — the
+  download now resumes with `Range: bytes=N-`, retries 3 times and logs its progress, and the
+  cooldown is 30 minutes. A version that was unpacked but not applied is installed on the next
+  start: the app relaunches the `.bat` with its own PID and quits at once, so the swap follows a
+  second later and the new exe starts by itself. After a successful download the tray says:
+  "Version X is downloaded - it installs when you exit the app".
+* **New icon.** The pale rook is gone: `tools/make_icon.py` draws the same rook on a deep-blue
+  gradient (`#3f8cf8 -> #1f5cd0`, white rook, blue keyhole) and writes `assets/chessvlm.ico`
+  (16/24/32/48/64/128/256) + `assets/chessvlm.png`. The icon is embedded in the exe
+  (`icon=` in `chessvlm.spec`), so Explorer, the taskbar and any desktop shortcut take it
+  automatically; `ChessVLM.ico` is also shipped next to the exe for pinning by hand.
+
 ## v3.7.0 — reference arrows in blue, castling fixed, 3x eval bar with the score inside
 
 Three things from the v3.7 brief:
@@ -145,7 +166,7 @@ re-read from scratch) — see `--once` / `--diagnose` for a quick check.
 See [AUTO_UPDATE.md](AUTO_UPDATE.md). In short:
 
 ```powershell
-chessvlm-live.exe --version         # chess-vlm 3.7.0
+chessvlm-live.exe --version         # chess-vlm 3.7.1
 chessvlm-live.exe --update-now      # check, download, stage, exit
 chessvlm-live.exe --update-check off
 ```

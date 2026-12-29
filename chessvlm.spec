@@ -29,9 +29,10 @@ def _datas() -> list[tuple[str, str]]:
         p = os.path.join(DATA_DIR, name)
         if os.path.isfile(p):
             out.append((p, os.path.join("boardvlm", "data")))
-    icon = os.path.join(ROOT, "assets", "chessvlm.ico")
-    if os.path.isfile(icon):
-        out.append((icon, "assets"))
+    for name in ("chessvlm.ico", "chessvlm.png"):      # window icon + tray icon (v3.7.1)
+        p = os.path.join(ROOT, "assets", name)
+        if os.path.isfile(p):
+            out.append((p, "assets"))
     # Stockfish for THIS platform only (the Windows build bundles the .exe)
     if os.path.isdir(SF_DIR):
         for name in sorted(os.listdir(SF_DIR)):
@@ -60,7 +61,11 @@ a_live = Analysis(  # noqa: F821
                    "boardvlm.cv_board", "boardvlm.arrow_reader", "boardvlm.arrow_style",
                    "boardvlm.hotkeys", "boardvlm.human_engine", "boardvlm.autoplay",
                    "boardvlm.think", "boardvlm.synth", "boardvlm.vision",
-                   "boardvlm.updater", "boardvlm.version"],
+                   "boardvlm.updater", "boardvlm.version", "boardvlm.tray",
+                   # v3.7.1: the notification-area icon (optional at runtime, bundled when pip
+                   # has it; pystray picks its Win32 backend through an importlib lookup that
+                   # PyInstaller cannot see)
+                   "pystray", "pystray._win32", "pystray._util", "pystray._util.win32", "six"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["matplotlib", "pandas", "scipy", "PyQt5", "PySide2", "PySide6", "tkinter.test"],
@@ -77,6 +82,9 @@ exe_live = EXE(  # noqa: F821
     bootloader_ignore_signals=False,
     strip=False,
     upx=False,
+    # v3.7.1: the exe carries the blue rook icon - Explorer, the taskbar and a desktop shortcut
+    # take it from here
+    icon=os.path.join(ROOT, "assets", "chessvlm.ico"),
     console=False,          # windowed: no console window, the log goes to %LOCALAPPDATA%\ChessVLM\chessvlm.log
 )
 

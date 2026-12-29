@@ -56,7 +56,8 @@ EXE_NAME = "chessvlm-live.exe"
 USER_AGENT = "chess-vlm-updater"
 STAGING_NAME = ".chessvlm-update"
 STATE_FILE = "update_state.json"
-COOLDOWN_S = 6 * 3600          # do not retry a failed/staged update more often than this
+COOLDOWN_S = 30 * 60           # do not retry a failed/staged update more often than this
+                               # (v3.7.1: 6 h locked a user out after one dropped connection)
 
 
 class UpdateError(RuntimeError):
@@ -267,54 +268,80 @@ def fetch_sha256(url: str, timeout: float = 10.0) -> str | None:
 
 
 def download_asset(url: str, dest, sha256: str | None = None, timeout: float = 30.0,
-                   progress: Callable[[int, int], None] | None = None) -> str:
+                   progress: Callable[[int, int], None] | None = None,
+                   tries: int = 3, retry_pause: float = 2.0,
+                   log: Callable[[str], None] | None = None) -> str:
     """Stream the zip to `dest`, verify SHA-256 when given, return the path.
 
     The file is written to `<dest>.part` and renamed only after the hash matches, so a
     broken download never looks like a finished one.
+
+    v3.7.1: the transfer survives a dropped link.  157 MB over a flaky connection used to die
+    on the first ReadTimeout, and the app then sat in the cooldown for hours.  Now the bytes
+    already on disk stay in `.part` and the next attempt asks for `Range: bytes=N-` (the
+    GitHub release CDN supports it, HTTP 206).  A server that ignores the range answers 200
+    and the transfer simply starts over.  A hash mismatch throws the part away and retries.
     """
     import requests
 
     dest = Path(dest)
     dest.parent.mkdir(parents=True, exist_ok=True)
     part = dest.with_suffix(dest.suffix + ".part")
-    h = hashlib.sha256()
-    done = 0
-    try:
-        with requests.get(url, headers=_headers(), stream=True, timeout=timeout) as r:
-            if r.status_code >= 400:
-                raise UpdateError(f"download failed: HTTP {r.status_code}")
-            total = int(r.headers.get("Content-Length") or 0)
-            with open(part, "wb") as f:
-                for chunk in r.iter_content(1 << 16):
-                    if not chunk:
-                        continue
-                    f.write(chunk)
-                    h.update(chunk)
-                    done += len(chunk)
-                    if progress:
-                        progress(done, total)
-    except UpdateError:
+    log = log or (lambda *_: None)
+    tries = max(1, int(tries))
+    last_err: Exception | None = None
+
+    for attempt in range(1, tries + 1):
+        part_size = part.stat().st_size if part.is_file() else 0
+        headers = _headers()
+        if part_size:
+            headers["Range"] = f"bytes={part_size}-"
         try:
-            part.unlink()
-        except OSError:
-            pass
-        raise
-    except Exception as e:  # noqa: BLE001
-        try:
-            part.unlink()
-        except OSError:
-            pass
-        raise UpdateError(f"download interrupted: {e}") from e
-    got = h.hexdigest().lower()
-    if sha256 and got != sha256.strip().lower():
-        try:
-            part.unlink()
-        except OSError:
-            pass
-        raise UpdateError(f"sha256 mismatch: expected {sha256[:12]}, got {got[:12]}")
-    os.replace(part, dest)
-    return str(dest)
+            with requests.get(url, headers=headers, stream=True, timeout=timeout) as r:
+                if r.status_code == 416 and part_size:
+                    pass                                   # nothing left to send: it is complete
+                elif r.status_code >= 400:
+                    err = UpdateError(f"download failed: HTTP {r.status_code}")
+                    err.retryable = bool(r.status_code >= 500 or r.status_code in (408, 429))
+                    raise err
+                else:
+                    resume = (r.status_code == 206 and part_size > 0)
+                    mode = "ab" if resume else "wb"
+                    done = part_size if resume else 0
+                    total = done + int(r.headers.get("Content-Length") or 0)
+                    with open(part, mode) as f:
+                        for chunk in r.iter_content(1 << 16):
+                            if not chunk:
+                                continue
+                            f.write(chunk)
+                            done += len(chunk)
+                            if progress:
+                                progress(done, total)
+        except UpdateError as e:
+            if not getattr(e, "retryable", False):
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                raise
+            last_err = e
+        except Exception as e:  # noqa: BLE001 - dropped connection, timeout, DNS...
+            last_err = UpdateError(f"download interrupted: {e}")
+        else:
+            got = sha256_file(part).lower()
+            if sha256 and got != sha256.strip().lower():
+                try:
+                    part.unlink()
+                except OSError:
+                    pass
+                last_err = UpdateError(f"sha256 mismatch: expected {sha256[:12]}, got {got[:12]}")
+            else:
+                os.replace(part, dest)
+                return str(dest)
+        if attempt < tries:
+            log(f"[update] download attempt {attempt}/{tries} failed ({last_err}) - retrying")
+            time.sleep(retry_pause)
+    raise last_err or UpdateError("download failed")
 
 
 # --------------------------------------------------------------------------- paths
@@ -357,6 +384,13 @@ def write_state(data: dict, path=None) -> None:
         p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
     except Exception:  # noqa: BLE001
         pass
+
+
+def staging_candidates(install_dir) -> list[Path]:
+    """Where a staged update may live: next to the install dir first, %TEMP% as the fallback
+    (both are used by staging_dir()).  Nothing is created here."""
+    install = Path(install_dir)
+    return [install.parent / STAGING_NAME, Path(tempfile.gettempdir()) / "ChessVLM-update"]
 
 
 def staging_dir(install_dir) -> Path:
@@ -421,7 +455,7 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME,
         'tasklist /FI "PID eq %WAITPID%" /FI "IMAGENAME eq %EXE%" /NH 2>nul | find /I "%WAITPID%" >nul',
         "if errorlevel 1 goto wait",
         "set /a WAITN+=1",
-        "if %WAITN% GEQ 3600 goto wait",
+        "if %WAITN% GEQ 86400 goto wait",
         "ping -n 2 127.0.0.1 >nul",
         "goto waitpid",
         "",
@@ -459,7 +493,7 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME,
 
 
 def stage_update(zip_path, install_dir, exe_name: str = EXE_NAME, log=None,
-                 wait_pid: int | None = None) -> Path:
+                 wait_pid: int | None = None, version: str | None = None) -> Path:
     """Unpack `zip_path` into the staging folder and write apply_update.bat there.
 
     Returns the staging folder (it contains `new/` with the new version and the .bat).
@@ -493,7 +527,7 @@ def stage_update(zip_path, install_dir, exe_name: str = EXE_NAME, log=None,
     try:
         (stage / "pending.json").write_text(json.dumps({
             "new_root": str(new_root), "install": str(install), "exe": exe_name,
-            "wait_pid": wait_pid,
+            "wait_pid": wait_pid, "version": version, "attempts": 0,
         }, ensure_ascii=False), encoding="utf-8")
     except OSError:
         pass
@@ -528,16 +562,125 @@ def launch_apply(stage, wait_pid: int | None = None, restart: bool = False) -> b
         return False
 
 
+def pending_staged(install_dir=None, max_attempts: int = 3, current: str | None = None) -> dict | None:
+    """A staged update an earlier run left in `.chessvlm-update` (v3.7.1).
+
+    The swap can only happen while the app is NOT running, so an update that was unpacked but
+    never applied (the app was killed in Task Manager, the machine went off, the .bat died)
+    is picked up on the next start: the app runs the .bat with its own PID as the "wait for"
+    argument and exits at once, so the swap follows a second later and the new exe starts.
+
+    Each call bumps `attempts`; after `max_attempts` the staging is ignored (a fresh download
+    will replace it) - that is the guard against a start/exit loop that never opens the app.
+    """
+    install = Path(install_dir) if install_dir else default_install_dir()
+    if install is None:
+        return None
+    # look, do NOT create: pending_staged() runs on every start, and an empty
+    # .chessvlm-update folder next to the exe would be a leftover on every launch
+    for stage in staging_candidates(install):
+        p = stage / "pending.json"
+        if p.is_file():
+            break
+    else:
+        return None
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001
+        return None
+    if not isinstance(data, dict):
+        return None
+    exe_name = str(data.get("exe") or EXE_NAME)
+    new_root = Path(str(data.get("new_root") or ""))
+    target = str(data.get("install") or "")
+    try:
+        if not new_root.is_dir() or not (new_root / exe_name).is_file():
+            return None
+        if target and Path(target).resolve() != install.resolve():
+            return None              # this staging belongs to another installation
+    except OSError:
+        return None
+    staged_version = data.get("version")
+    if current is not None and staged_version:
+        try:
+            if not is_newer(staged_version, current):
+                discard_staged(install_dir)   # older than what runs now: forget it
+                return None
+        except ValueError:
+            pass
+    if not (stage / "apply_update.bat").is_file():
+        return None
+    try:
+        attempts = int(data.get("attempts") or 0)
+    except (TypeError, ValueError):
+        attempts = 0
+    if attempts >= max_attempts:
+        return None
+    data["attempts"] = attempts + 1
+    data["stage"] = str(stage)
+    data["new_root"] = str(new_root)
+    try:
+        p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    except OSError:
+        pass
+    return data
+
+
+def apply_staged(pending: dict, wait_pid: int | None = None, restart: bool = False,
+                 launch: Callable[..., bool] | None = None) -> bool:
+    """Start the .bat of a staged update for THIS process (see pending_staged)."""
+    stage = (pending or {}).get("stage")
+    if not stage:
+        return False
+    launcher = launch or launch_apply
+    return bool(launcher(stage, wait_pid=wait_pid, restart=restart))
+
+
+def discard_staged(install_dir=None) -> bool:
+    """Throw the staged update away (a stale staging older than the newest release)."""
+    install = Path(install_dir) if install_dir else default_install_dir()
+    if install is None:
+        return False
+    gone = False
+    for stage in staging_candidates(install):
+        if stage.is_dir():
+            try:
+                shutil.rmtree(stage)
+                gone = True
+            except OSError:
+                pass
+    return gone
+
+
+def apply_pending(current: str, install_dir=None, wait_pid=None, restart: bool = True,
+                  launch: Callable[..., bool] | None = None) -> dict | None:
+    """Install a staged update that is newer than `current`.
+
+    Returns the pending record when the .bat was started (the caller must exit at once: the
+    .bat waits for its PID), else None.
+    """
+    pend = pending_staged(install_dir=install_dir, current=current)
+    if not pend:
+        return None
+    if apply_staged(pend, wait_pid=wait_pid, restart=restart, launch=launch):
+        return pend
+    return None
+
+
 # --------------------------------------------------------------------------- orchestration
 def auto_update(current: str, *, repo: str | None = None, install_dir=None,
                 api_url: str | None = None, state_path=None, cooldown_s: float = COOLDOWN_S,
                 force: bool = False, restart: bool = False, pid: int | None = None,
                 timeout: float = 6.0, log: Callable[[str], None] | None = print,
-                launch: Callable[..., bool] | None = None) -> dict:
+                launch: Callable[..., bool] | None = None, apply_now: bool = True) -> dict:
     """Check GitHub, download the new zip, stage it and schedule the swap on exit.
 
     Returns {"status": ..., ...} with status one of:
         up_to_date | scheduled | staged | cooldown | not_frozen | no_repo | no_asset | error
+
+    `apply_now=False` (live mode, v3.7.1) unpacks the new version but leaves the .bat launch to
+    the caller: the app starts the swap itself on the way out (`apply_staged`), so nothing sits
+    in the background for hours waiting for a PID that never exits.
     """
     log = log or (lambda *_: None)
     res: dict = {"status": "unknown", "current": current}
@@ -581,7 +724,7 @@ def auto_update(current: str, *, repo: str | None = None, install_dir=None,
         sha = rel.sha256 or (fetch_sha256(rel.sha_url) if rel.sha_url else None)
         tmp_zip = Path(tempfile.gettempdir()) / f"chessvlm-{rel.version}.zip"
         download_asset(rel.asset_url, tmp_zip, sha256=sha, timeout=max(timeout, 30.0))
-        stage = stage_update(tmp_zip, install, log=log, wait_pid=wait_pid)
+        stage = stage_update(tmp_zip, install, log=log, wait_pid=wait_pid, version=rel.version)
         try:
             tmp_zip.unlink()          # the unpacked copy lives in the staging folder now
         except OSError:
@@ -593,7 +736,10 @@ def auto_update(current: str, *, repo: str | None = None, install_dir=None,
         return res
     write_state({**state, "last_check": now, "last_attempt": now, "attempted": rel.version}, sp)
     res.update(status="staged", version=rel.version, stage=str(stage), notes=rel.notes,
-               page=rel.page_url)
+               page=rel.page_url, wait_pid=wait_pid)
+    if not apply_now:
+        log(f"[update] version {rel.version} is unpacked and will be installed when the app exits")
+        return res
     launcher = launch or launch_apply
     if launcher(stage, wait_pid=wait_pid, restart=restart):
         res["status"] = "scheduled"
@@ -635,11 +781,13 @@ class UpdateThread(threading.Thread):
             self.log(f"[update] the next start will be version {r.get('version')}")
         elif st == "staged":
             self.log(f"[update] the new version {r.get('version')} is in {r.get('stage')}")
+        else:
+            self.log(f"[update] nothing to apply (status: {st or 'no result yet'})")
         return self.result
 
 
 def start_update_thread(current: str, *, repo: str | None = None, restart: bool = False,
-                        log=print) -> UpdateThread:
-    t = UpdateThread(current, repo=repo, restart=restart, log=log)
+                        log=print, **kw) -> UpdateThread:
+    t = UpdateThread(current, repo=repo, restart=restart, log=log, **kw)
     t.start()
     return t

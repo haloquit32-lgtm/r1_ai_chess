@@ -1,9 +1,22 @@
-CHESS-VLM 3.7.0 — what is in the archive
+CHESS-VLM 3.7.1 — what is in the archive
 
 Unpack the archive (for example into C:\Users\<you>\Desktop\chess-vlm) and open PowerShell
 in that folder, or just double-click chessvlm-live.exe in the release zip.
 
-WHAT IS NEW IN 3.7.0 (reference arrows in blue, castling fixed, 3x eval bar)
+WHAT IS NEW IN 3.7.1 (tray icon, a working update, a deeper blue icon)
+  * The overlay is frameless and click-through, so Esc can never reach it - the only way out
+    was Task Manager.  Now: a notification-area icon (click it -> Exit / Check for updates /
+    Open the log file / Open the program folder) and the global key Ctrl+Alt+Q
+    (--exit-hotkey '' turns it off, --tray off hides the icon).
+  * The auto-update actually lands: the .bat waits for the app a day instead of an hour, a
+    version that was unpacked but never applied is installed on the next start (the app
+    relaunches the .bat with its own PID and quits), a dropped 157 MB download resumes with
+    Range: bytes=N- and retries 3 times, the cooldown is 30 minutes instead of 6 hours, and
+    the tray tells you when the new version is ready to install on exit.
+  * New icon: the same rook on a deep-blue gradient (#3f8cf8 -> #1f5cd0), embedded in the
+    exe (Explorer, taskbar, desktop shortcut) and shipped as ChessVLM.ico next to the exe.
+
+WHAT WAS NEW IN 3.7.0 (reference arrows in blue, castling fixed, 3x eval bar)
   * The arrows are the reference overlay arrows (measured on the screenshot and copied 1:1:
     0.21-square shaft, 0.63 x 0.47 triangular head, round tail cap, sharp 90-degree knight
     corner, flat 80 % fill) -- in blue (#2f7df6, opponent #46a6dd) instead of orange.
@@ -38,6 +51,7 @@ FILES
     hotkeys.py            global hotkey parsing (Windows)
     human_engine.py       human-policy network (--bot human)
     autoplay.py           mouse drag for --play / --bind-play
+    tray.py               notification-area icon: Exit, Check for updates, log, folder
     think.py              the thought stream (English)
     scene.py              "what is on the screen, in words"
     synth.py              synthetic board renderer (training data, tests)

@@ -26,9 +26,10 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+import threading
 import time
 
-from boardvlm import cv_board, live, think, updater
+from boardvlm import cv_board, live, think, tray as tray_mod, updater
 from boardvlm.hotkeys import GlobalHotkey
 from boardvlm.cnn_vision import CnnVision
 from boardvlm.vision import MockVision, OllamaVision, OpenAIVision
@@ -43,6 +44,21 @@ except ImportError:  # pragma: no cover
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cli import engine_help, find_engine  # noqa: E402  (reuse engine discovery)
+
+
+def finish_process(code: int = 0) -> None:
+    """Flush the log and leave NOW.
+
+    Daemon threads (screen capture, Stockfish, the Tk loop, the tray) must not keep the
+    process alive: the self-update swap only happens after chessvlm-live.exe is gone, and a
+    window that never dies was the reason the update stayed on disk (v3.7.1).
+    """
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.flush()
+        except Exception:  # noqa: BLE001
+            pass
+    os._exit(code)
 
 
 def dpi_aware() -> None:
@@ -228,6 +244,11 @@ def main() -> int:
                    help="after the swap on exit, start the new version again (default: no restart)")
     p.add_argument("--update-now", action="store_true",
                    help="check, download and stage an update right now, then exit (no live loop)")
+    # --- v3.7.1: a way out of the overlay (it has no window frame, Esc can never reach it) ---
+    p.add_argument("--tray", choices=["on", "off"], default="on",
+                   help="on (default) = notification-area icon: click it -> Exit closes the program")
+    p.add_argument("--exit-hotkey", default="ctrl+alt+q",
+                   help="global key that closes the program (Windows, '' = off)")
     a = p.parse_args()
     think.set_lang(getattr(a, "lang", "en"))
 
@@ -237,9 +258,22 @@ def main() -> int:
         st = res.get("status")
         print(f"[update] {st}" + (f" -> {res.get('version')}" if res.get("version") else ""))
         return 0 if st in ("up_to_date", "scheduled", "staged") else 1
+    # --- v3.7.1: the previous run unpacked an update but could not swap it in (the app was
+    # killed in Task Manager, the .bat died...): do it now - the .bat waits for THIS pid,
+    # the app exits at once, the folders are swapped and the new version starts ------------
+    if a.update_check == "on" and not a.once and not a.diagnose and a.backend != "mock":
+        pend = updater.apply_pending(VERSION, wait_pid=os.getpid(), restart=True)
+        if pend:
+            print(f"[update] staged version {pend.get('version') or '?'} found - installing it now",
+                  flush=True)
+            finish_process(0)
+
     update_thread = None
     if a.update_check == "on" and not a.once and not a.diagnose and a.backend != "mock":
-        update_thread = updater.start_update_thread(VERSION, repo=a.repo, restart=a.update_restart, log=print)
+        # apply_now=False: the new version is unpacked in the background, the swap is started
+        # by this process on the way out (see the finally block below)
+        update_thread = updater.start_update_thread(VERSION, repo=a.repo, restart=a.update_restart,
+                                                    log=print, apply_now=False)
 
     engine = find_engine(a.engine)
     if engine is None:
@@ -390,6 +424,61 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             print(f"[bind] {e}", flush=True)
 
+    # --- v3.7.1: getting OUT of the app ------------------------------------------------
+    # The overlay is frameless and click-through, so it never gets keyboard focus and Esc
+    # cannot reach it: the only way out used to be Task Manager.  Now: the tray icon (click ->
+    # Exit) and a global key (Ctrl+Alt+Q).
+    tray = None
+    exit_hotkey = None
+    if not a.once and not a.diagnose:
+
+        def request_quit(*_a) -> None:
+            """Works from any thread: the Tk loop notices the flag on its next tick."""
+            if isinstance(overlay, live.TkOverlay):
+                overlay.request_quit()
+            else:
+                session.done = True
+
+        def check_updates_now() -> None:
+            """'Check for updates' in the tray menu: ask GitHub right now, in the background."""
+            def work() -> None:
+                res = updater.auto_update(VERSION, repo=a.repo, force=True,
+                                          restart=a.update_restart, log=print, apply_now=False)
+                st = res.get("status")
+                if st == "up_to_date":
+                    msg = f"You are on the latest version ({VERSION})"
+                elif st in ("staged", "scheduled"):
+                    msg = (f"Version {res.get('version')} is downloaded - it installs when you "
+                           f"exit the app (tray icon -> Exit)")
+                else:
+                    msg = f"Update check failed: {res.get('error') or st}"
+                print(f"[update] {msg}", flush=True)
+                if tray is not None:
+                    tray.notify(msg)
+            if update_thread is not None and update_thread.is_alive():
+                print("[update] a check is already running", flush=True)
+                return
+            threading.Thread(target=work, daemon=True, name="chessvlm-update-now").start()
+
+        if a.tray == "on":
+            log_path = updater.state_dir() / "chessvlm.log"
+            folder = updater.default_install_dir() or os.path.dirname(os.path.abspath(live.__file__))
+            tray = tray_mod.TrayIcon(
+                VERSION, on_exit=request_quit, on_check_update=check_updates_now,
+                on_open_log=lambda: tray_mod.open_path(log_path, log=print),
+                on_open_folder=lambda: tray_mod.open_path(folder, log=print),
+                log=print)
+            tray.start()
+
+        if a.exit_hotkey:
+            try:
+                exit_hotkey = GlobalHotkey(a.exit_hotkey, request_quit, log=print)
+                if not exit_hotkey.start():
+                    exit_hotkey = None
+            except Exception as e:  # noqa: BLE001
+                print(f"[bind] exit hotkey: {e}", flush=True)
+                exit_hotkey = None
+
     if a.once:
         st = session.run_once(timeout_s=a.timeout)
         print("\n=== position ===")
@@ -425,9 +514,31 @@ def main() -> int:
         print("  AUTO-PLAY: " + ("dry-run (the mouse is not moved)" if a.play_dry_run else
                                  "the mouse will drag the best move on your turn") +
               f"  (depth {a.play_depth}, delay {a.play_delay} ms)")
+    print("  quit: tray icon (click it -> Exit)" +
+          (f" or the global key {a.exit_hotkey}" if exit_hotkey is not None else ""))
     print(f"  backend={a.backend} model={a.model if a.backend != 'cnn' else 'cnn'} tiles={a.tiles} movetime={a.movetime or 'infinite'} "
           f"num_ctx={a.num_ctx} keep_alive={a.keep_alive} img_size={a.img_size} "
           f"local_moves={a.local_moves} overlay={type(overlay).__name__}")
+
+    # the background update thread reports here: as soon as the new version is unpacked the
+    # tray tells the user that closing the app will install it
+    notified = [False]
+
+    def _poll_update() -> None:
+        if notified[0] or update_thread is None:
+            return
+        r = update_thread.result
+        if not r or r.get("status") not in ("staged", "scheduled"):
+            return
+        notified[0] = True
+        msg = (f"Version {r.get('version')} is downloaded - it installs when you exit the app "
+               f"(tray icon -> Exit)")
+        print(f"[update] {msg}", flush=True)
+        if tray is not None:
+            tray.notify(msg)
+
+    if isinstance(overlay, live.TkOverlay):
+        overlay.tick_hook = _poll_update
 
     try:
         if isinstance(overlay, live.TkOverlay):
@@ -436,8 +547,28 @@ def main() -> int:
         else:
             session.run()
     finally:
+        # --- shutdown: stop the moving parts, install a pending update, leave for good ----
+        try:
+            session.close()
+        except Exception:  # noqa: BLE001
+            pass
+        for obj in (hotkey, exit_hotkey):
+            if obj is not None:
+                try:
+                    obj.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+        if tray is not None:
+            tray.stop()
         if update_thread is not None:
             update_thread.finish()
+        # unpacked during this run but not applied yet: the .bat waits for our PID and we exit
+        # at once, so the folders are swapped and the new version starts by itself
+        if a.update_check == "on" and not a.once and not a.diagnose:
+            pend = updater.apply_pending(VERSION, wait_pid=os.getpid(), restart=True)
+            if pend:
+                print(f"[update] installing {pend.get('version') or '?'} and restarting", flush=True)
+        finish_process(0)
     return 0
 
 

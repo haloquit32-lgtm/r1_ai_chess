@@ -1145,6 +1145,17 @@ class TkOverlay:
             self.root.attributes("-alpha", 0.35)
         self.root.bind("<Escape>", lambda e: self.close())
         self._closed = False
+        # v3.7.1: the tray icon (or the exit hotkey) closes the overlay from another thread:
+        # a flag is set there and this loop - which owns Tk - does the actual destroy
+        self._quit = False
+        self.tick_hook = None            # called on every tick, e.g. to poll the updater
+        try:                             # window/taskbar icon (the exe carries the same .ico)
+            from . import tray as _tray
+            ico = _tray.icon_file("ico")
+            if ico is not None and sys.platform == "win32":
+                self.root.iconbitmap(default=str(ico))
+        except Exception:                # noqa: BLE001 - a missing icon is not a problem
+            pass
         # what was drawn last time: if the state did not change, the canvas is not touched
         self._sig = None
         self._exclude_from_capture()
@@ -1280,13 +1291,29 @@ class TkOverlay:
     def attach(self, session) -> None:
         self.session = session
 
+    def request_quit(self) -> None:
+        """Ask the loop to close the overlay (safe from any thread: tray menu, hotkey)."""
+        self._quit = True
+
     def _tick(self) -> None:
-        if self._closed or self.session is None:
+        if self._closed:
+            return
+        if self._quit:                    # tray -> Exit / exit hotkey
+            self._quit = False
+            self.close()
+            return
+        if self.session is None:
             return
         try:
             self.session.step()
         except Exception as e:  # pragma: no cover
             self.log(f"[overlay] step error: {e}")
+        hook = self.tick_hook
+        if hook is not None:
+            try:
+                hook()
+            except Exception as e:  # pragma: no cover
+                self.log(f"[overlay] tick hook error: {e}")
         if self.session.done or self._closed:
             self.close()
             return

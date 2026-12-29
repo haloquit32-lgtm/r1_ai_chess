@@ -4,3 +4,4 @@ numpy>=1.26
 requests>=2.31
 opencv-python-headless>=4.9
 mss>=9  # live mode screen capture (Windows/macOS/Linux X11)
+pystray>=0.19  # v3.7.1 tray icon (Windows notification area); optional at runtime

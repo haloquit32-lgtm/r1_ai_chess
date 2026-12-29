@@ -16,14 +16,30 @@ the running app (background thread):
         GET https://api.github.com/repos/<owner>/<repo>/releases/latest
         fallback: https://raw.githubusercontent.com/<owner>/<repo>/main/version.txt
         tag v3.7 > 3.6  ->  download ChessVLM-win64.zip, check SHA-256
-        ->  unpack to <install>/.chessvlm-update/new
-        ->  write apply_update.bat: wait for the app's PID, then swap the folders
-        ->  next start is the new version
+        ->  unpack to <install>/.chessvlm-update/new  (pending.json: version, attempts)
+        ->  tray notification: "Version X is downloaded - it installs when you exit"
+        ->  on exit the app writes apply_update.bat with its own PID and leaves
+        ->  the .bat waits for the PID (tasklist), swaps the folders, starts the new exe
 ```
 
-Nothing is replaced in the middle of a game: the download runs in a background thread, the
+Nothing is replaced in the middle of a game: the download runs in a background thread and the
 swap happens only after the app has exited (the .bat polls `tasklist` for the app's PID).
 If the swap fails, the old folder is restored and `<staging>/failed.txt` is written.
+
+**v3.7.1 — what makes the round-trip reliable:**
+
+* the .bat waits up to a day for the PID (it used to give up after an hour, so a session left
+  open longer than that never updated);
+* an update that was unpacked but not applied (the app was killed in Task Manager, the machine
+  was switched off) is installed on the **next start**: the app launches the .bat with its own
+  PID and exits at once, so the swap follows a second later and the new exe starts by itself.
+  `attempts` in `pending.json` caps that at 3 tries, so a broken swap can never put the app
+  into a start/exit loop;
+* a staging older than the running version is thrown away instead of being "applied";
+* `download_asset()` resumes after a dropped link (`Range: bytes=N-`), retries 3 times and
+  logs each failure; the cooldown is 30 minutes instead of 6 hours;
+* the overlay is closed from the tray icon (click -> Exit) or by the global key Ctrl+Alt+Q —
+  the frameless click-through window cannot receive `Esc`.
 
 ## One-time setup
 

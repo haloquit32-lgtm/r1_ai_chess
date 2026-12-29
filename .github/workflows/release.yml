@@ -66,9 +66,11 @@ jobs:
           Copy-Item $exe.FullName $dst
           Get-Item $dst | Select-Object Name, Length
 
-      - name: Updater tests
+      - name: Updater + tray tests
         shell: pwsh
-        run: python tests/test_v36.py
+        run: |
+          python tests/test_v36.py
+          python tests/test_v371.py
 
       - name: Build exe (PyInstaller)
         shell: pwsh
@@ -85,6 +87,14 @@ jobs:
           $logText = if (Test-Path $log) { Get-Content $log -Raw } else { "" }
           Write-Host "log: $logText"
           if (($out + $logText) -notmatch "chess-vlm $env:APP_VERSION") { throw "exe --version mismatch (stdout: $out / log: $logText)" }
+
+      - name: Put the shortcut icon next to the exe
+        shell: pwsh
+        run: |
+          # the exe carries the icon in its resources already; the .ico next to it is for a
+          # pinned shortcut / another program that wants the picture
+          Copy-Item assets/chessvlm.ico dist/ChessVLM/ChessVLM.ico -Force
+          Get-Item dist/ChessVLM/ChessVLM.ico | Select-Object Name, Length
 
       - name: Pack ChessVLM-win64.zip + sha256
         shell: pwsh
