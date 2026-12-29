@@ -369,6 +369,37 @@ def _pick_answer(answers: list[chess.Move], predicted) -> chess.Move:
     return answers[0]
 
 
+def worst_answers(board: chess.Board, uci: str, side="w", k: int = 3,
+                  evaluate=None) -> list[str]:
+    """His `k` most punishing answers to this premove (the cheap static scan, worst first).
+
+    v3.15: the engine check (`premove_verify`) verifies a candidate on a handful of his
+    answers, not on all 30-40 (each one costs two engine searches).  These are the ones the
+    static scan already calls the worst - the tactical shots the engine has to look at.
+    """
+    ev = evaluate or quick_eval
+    try:
+        mv = chess.Move.from_uci(str(uci))
+    except ValueError:
+        return []
+    prepared = _prepared_answers(board, side, ev)
+    place = board.copy()
+    scored: list[tuple[int, str]] = []
+    for o, quiet in prepared:
+        place.push(o)
+        mm = _same_move(place, mv)
+        if mm is None:
+            sc = quiet
+        else:
+            place.push(mm)
+            sc = _answer_score(place, side, ev)
+            place.pop()
+        place.pop()
+        scored.append((quiet - sc, o.uci()))
+    scored.sort(key=lambda x: (-x[0], x[1]))
+    return [u for _c, u in scored[:max(1, int(k))]]
+
+
 def safe_premove(board: chess.Board, side="w", opponent_moves=None, candidates=None,
                  evaluate=None, min_score: int | None = None,
                  max_loss: int | None = None) -> Decision | None:

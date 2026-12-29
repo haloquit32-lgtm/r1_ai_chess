@@ -22,7 +22,7 @@ import cv2
 import numpy as np
 
 from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
-from . import premove
+from . import premove, premove_verify
 from .autoplay import drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
@@ -1755,6 +1755,7 @@ class LiveSession:
                  premove: bool = False, premove_slack_cp: int = 60,
                  premove_cooldown_ms: int = 1200, auto_budget_ms: int = 120,
                  premove_min_depth: int = 6, play_retry_ms: int = 800,
+                 verify_premoves: bool = False, premove_verify_depth: int = 10,
                  think: bool = True, mouse_down=None,
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
@@ -1846,6 +1847,11 @@ class LiveSession:
         self.premove_cooldown_ms = int(premove_cooldown_ms)
         self.auto_budget_ms = int(auto_budget_ms)
         self.premove_min_depth = int(premove_min_depth)   # his answers are read from here on
+        # v3.15: every premove candidate is confirmed by Stockfish before it is dragged (the
+        # static scan cannot see a fork / a mate net: a premove that scored 0 there lost a +5
+        # game).  A separate small engine: the shared one analyses his position right now.
+        self.premove_verifier = (premove_verify.PremoveVerifier(sf_path, depth=premove_verify_depth)
+                                 if (premove and verify_premoves and sf_path) else None)
         self._premove_key: str | None = None    # the position last decided (do not redo it)
         self._premove_at = 0.0
         self.premove: str | None = None        # uci of the premove that is on the board now
@@ -2166,6 +2172,13 @@ class LiveSession:
             try:
                 sf.quit()
             except Exception:
+                pass
+        pv = self.premove_verifier
+        self.premove_verifier = None
+        if pv is not None:
+            try:
+                pv.close()
+            except Exception:  # noqa: BLE001
                 pass
         try:
             self.grabber.close()
@@ -2975,6 +2988,8 @@ class LiveSession:
                              max_loss=self.premove_slack_cp)
         if dec is None or len(dec.uci) >= 5:       # a promotion needs the site's piece chooser
             return
+        if self.premove_verifier is not None and not self._verify_premove(dec, side, opp):
+            return
         sq = move_squares(dec.uci)
         if sq is None:
             return
@@ -2994,6 +3009,40 @@ class LiveSession:
             if dec.kind == "mate":
                 self.stats["premove_mates"] += 1
             self._set_premove(dec.uci, source=dec.kind, kind=dec.kind)
+
+    def _verify_premove(self, dec, side: str, opp) -> bool:
+        """v3.15: Stockfish's verdict on the candidate before the drag.
+
+        The static scan (`premove.quick_eval`: material + piece-square) is blind to tactics: a
+        premove into a fork, a pin or a mate net costs nothing there.  The worst few answers of
+        his (static scan + his engine lines) are re-scored by a real search, and a premove
+        whose worst cost is over `--premove-slack` is refused.  No engine -> no premove.
+        """
+        answers: list[str] = []
+        if dec.answer:
+            answers.append(str(dec.answer))
+        try:
+            answers += premove.worst_answers(self.board, dec.uci, side, k=3)
+        except Exception:  # noqa: BLE001 - the engine check below still runs on the lines
+            pass
+        answers += [str(u) for u in (opp or [])[:2]]
+        seen: set[str] = set()
+        answers = [u for u in answers if u and not (u in seen or seen.add(u))]
+        res = self.premove_verifier.confirm(self.board, dec.uci, side, answers,
+                                            self.premove_slack_cp)
+        if res is None:
+            self.log(f"[premove] no engine verdict for {dec.uci} - premove skipped")
+            return False
+        ok, loss, worst_o = res
+        if not ok:
+            self.log(f"[premove] refused by the engine: {dec.uci} costs {loss} cp after "
+                     f"{worst_o} (slack {self.premove_slack_cp}; the static scan saw "
+                     f"{dec.loss} cp) - playing after his move instead")
+            return False
+        self.log(f"[premove] engine ok: {dec.uci} costs {loss} cp at worst"
+                 + (f" ({worst_o})" if worst_o else ""))
+        dec.loss = max(int(dec.loss or 0), int(loss))
+        return True
 
     def _wait_settle(self, warp: np.ndarray, now: float) -> bool:
         """True while a board change has not yet lasted `settle_ms` on screen.

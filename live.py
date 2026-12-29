@@ -218,6 +218,13 @@ def main() -> int:
     p.add_argument("--premove-slack", type=int, default=60,
                    help="how many centipawns a safe premove may cost in the worst line over "
                         "EVERY answer of his (default 60)")
+    p.add_argument("--premove-verify", dest="premove_verify", action="store_true", default=True,
+                   help="confirm every premove with Stockfish before dragging it (default: on; "
+                        "the static scan cannot see a fork, a pin or a mate net)")
+    p.add_argument("--no-premove-verify", dest="premove_verify", action="store_false",
+                   help="premove on the static scan alone (the v3.12 behaviour)")
+    p.add_argument("--premove-verify-depth", type=int, default=10,
+                   help="depth of the premove confirmation search (default 10, ~15 ms a call)")
     p.add_argument("--auto-budget-ms", type=int, default=120,
                    help="auto-play thinks at most this long before it drags the best move it "
                         "has (default 120 ms; no waiting for --play-depth)")
@@ -437,6 +444,7 @@ def main() -> int:
         play=play_mode, play_depth=a.play_depth, play_delay_ms=a.play_delay,
         play_mouse=play_mouse, play_dry_run=a.play_dry_run,
         premove=a.premove, premove_slack_cp=a.premove_slack,
+        verify_premoves=a.premove_verify, premove_verify_depth=a.premove_verify_depth,
         auto_budget_ms=a.auto_budget_ms, play_retry_ms=a.play_retry_ms,
         think=not a.no_think,
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,
@@ -556,8 +564,9 @@ def main() -> int:
               % a.bind_autoplay)
         if play_mouse is not None:
             print("  premoves: %s (a mate at once, else the safest move, checked against "
-                  "every answer of his)"
-                  % ("ON" if a.premove else "off"))
+                  "every answer of his%s)"
+                  % ("ON" if a.premove else "off",
+                     ", confirmed by Stockfish" if (a.premove and a.premove_verify) else ""))
     if play_mode:
         print("  AUTO-PLAY: " + ("dry-run (the mouse is not moved)" if a.play_dry_run else
                                  "the mouse will drag the best move on your turn") +

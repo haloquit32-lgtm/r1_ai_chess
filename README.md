@@ -3,6 +3,30 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.15.0 — every premove is confirmed by Stockfish before it is dragged
+
+The premove check of v3.12 was a static evaluation (material + piece-square) over every answer
+of his. It sees a hung piece, it cannot see a tactic. The user stood at +5, the scan said
+"this premove costs 0 cp", the premove went on the board — and the position was lost: his
+knight was hanging to Qxc3, the premove ignored it, and `...Ne2+` forked the king and the
+queen. The new tests rebuild exactly that position (the static scan still says "free", the
+engine says −6).
+
+* **`boardvlm/premove_verify.py`**: a small Stockfish of its own (1 thread, 16 MB hash, started
+  lazily) re-scores the worst answers of his — the static scan's worst few plus his engine
+  lines. For each: the position after **his move alone** against the position after **his move
+  + our premove**. The difference is what the premove really costs; above `--premove-slack`
+  (60 cp) the premove is refused and the move is played normally after his move.
+* **Fail closed**: no verdict from the engine (it is dead or missing) — no premove.
+* **`premove.worst_answers`** names his most punishing answers to one premove (the cheap static
+  scan), so the engine only has to look at a handful of positions: ~130–300 ms per decision,
+  once per position while he thinks, and the shared analysis engine is not disturbed.
+* **`--no-premove-verify`** restores the v3.12 static-only behaviour, `--premove-verify-depth`
+  (default 10) sets the confirmation depth.
+* Tests: `tests/test_v315.py` (the fork position refused, a normal premove confirmed, no
+  engine → no premove, the session refuses the fork premove with the check on and drags the
+  same move with it off).
+
 ## v3.14.0 — the right piece is picked up, the board no longer turns over mid-game
 
 Three symptoms, one game: after a castling drag the next move ("Nc6") dragged the **king** to
