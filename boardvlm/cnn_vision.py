@@ -94,6 +94,8 @@ class CnnVision(BaseVision):
         self.last_move = None
         self._orient: bool | None = None     # remembered orientation (None = not known yet)
         self._prev_raw: np.ndarray | None = None
+        # v3.14: set by the live session while a premove is on the board (see _decide_flipped)
+        self.lock_orient = False
         self._new_position = False           # v3.10: the last read was a different position
         self._orient_weak = False            # v3.10: the orientation was a guess (no strong evidence)
         self._fresh = True                   # v3.10: still at the position a puzzle/new game started on
@@ -389,6 +391,16 @@ class CnnVision(BaseVision):
         if not self.flip_detect:
             self._new_position = False
             return False
+        if getattr(self, "lock_orient", False):
+            # v3.14: a premove is on the board.  The picture can then change by TWO plies at
+            # once (his move + our premove executed by the site), which looks like "a new
+            # position" and used to re-decide the orientation from the highlight - the board
+            # turned 180 inside the app while the screen did not: arrows pointed the other
+            # way and the mouse dragged to mirrored squares (the king on g1 instead of the
+            # knight on b8).  While a premove is pending the orientation is not re-decided.
+            self._prev_raw = raw.copy()
+            self._new_position = False
+            return bool(self._orient)
         s = self._orient_score(raw)
         strong = abs(s) >= self.ORIENT_STRONG
         prev = self._prev_raw

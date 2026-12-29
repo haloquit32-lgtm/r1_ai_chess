@@ -27,6 +27,14 @@ class MouseBase:
     def button_up(self):  # pragma: no cover - interface
         raise NotImplementedError
 
+    def cursor_pos(self):  # pragma: no cover - interface
+        """Where the cursor really is now, or None when the backend cannot tell (v3.14)."""
+        return None
+
+    def nudge(self, x=None, y=None):  # pragma: no cover - interface
+        """A 1-px wiggle at the current spot: real move events on the square we stand on."""
+        return None
+
 
 class NullMouse(MouseBase):
     """Records what would be done instead of moving the real cursor (tests, --play-dry-run)."""
@@ -97,23 +105,56 @@ class WinMouse(MouseBase):
                 int(u.GetSystemMetrics(self.SM_CXVIRTUALSCREEN)),
                 int(u.GetSystemMetrics(self.SM_CYVIRTUALSCREEN)))
 
+    def cursor_pos(self):
+        """(x, y) of the real cursor in screen pixels, or None when the call failed."""
+        pt = self._POINT()
+        if not self._u.GetCursorPos(self._ct.byref(pt)):
+            return None
+        return int(pt.x), int(pt.y)
+
+    def nudge(self, x=None, y=None):
+        """A 1-px relative move there and back (v3.14).
+
+        The page tracks the square under the cursor from mouse-move messages.  After a
+        SetCursorPos teleport (or a frame that coalesced the moves) it may still believe the
+        cursor is on the PREVIOUS square - the button then goes down on the wrong piece (after
+        castling the cursor sits on the king: "the king flies to c6 instead of the knight").
+        Two relative moves give the page fresh move events on the square we are really on.
+        """
+        self._u.mouse_event(self.MOUSEEVENTF_MOVE, 1, 0, 0, 0)
+        self._u.mouse_event(self.MOUSEEVENTF_MOVE, -1, 0, 0, 0)
+
     def move_to(self, x, y):
         px, py = int(round(float(x))), int(round(float(y)))
-        nx, ny = win_normalize(px, py, *self.desk_rect())
+        vx, vy, vw, vh = self.desk_rect()
+        nx, ny = win_normalize(px, py, vx, vy, vw, vh)
         self._u.mouse_event(self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE
                             | self.MOUSEEVENTF_VIRTUALDESK, nx, ny, 0, 0)
-        # input injection is blocked when the target window runs elevated (UIPI) - then the
-        # cursor did not move at all.  SetCursorPos is never blocked, so the cursor still
-        # follows the path instead of freezing in one spot.
-        pt = self._POINT()
-        if (not self._u.GetCursorPos(self._ct.byref(pt))
-                or abs(pt.x - px) > 3 or abs(pt.y - py) > 3):
+        # v3.14: the normalisation can be off (an unusual desktop layout, DPI scaling).  Measure
+        # the error, correct the absolute coordinates and send a REAL move event again: a
+        # SetCursorPos teleport leaves the page with the previous square under the cursor, and
+        # then the button goes down on whatever piece stands there (after a castling drag the
+        # cursor rests on the king - "the king flies to c6 instead of the knight").
+        for _ in range(3):
+            got = self.cursor_pos()
+            if got is None or (abs(got[0] - px) <= 2 and abs(got[1] - py) <= 2):
+                return
+            nx = max(0, min(65535, nx + int(round((px - got[0]) * 65535.0 / max(1, vw - 1)))))
+            ny = max(0, min(65535, ny + int(round((py - got[1]) * 65535.0 / max(1, vh - 1)))))
+            self._u.mouse_event(self.MOUSEEVENTF_MOVE | self.MOUSEEVENTF_ABSOLUTE
+                                | self.MOUSEEVENTF_VIRTUALDESK, nx, ny, 0, 0)
+        got = self.cursor_pos()
+        if got is not None and (abs(got[0] - px) > 2 or abs(got[1] - py) > 2):
+            # input injection is blocked when the target window runs elevated (UIPI) - then
+            # the cursor did not move at all.  SetCursorPos is never blocked, so the cursor
+            # still follows the path instead of freezing in one spot; the nudge (see below)
+            # keeps the page informed about where the cursor really is.
             self._u.SetCursorPos(px, py)
             if not getattr(self, "_warned", False):
                 self._warned = True
-                print("[mouse] mouse input is blocked (the game window runs as administrator?) "
-                      "- the cursor moves, but the page may not see the drag. "
-                      "Start this app as administrator too.", flush=True)
+                print("[mouse] mouse input is blocked (the game window runs as "
+                      "administrator?) - the cursor moves, but the page may not see the "
+                      "drag. Start this app as administrator too.", flush=True)
 
     def button_down(self):
         self._u.mouse_event(self.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
@@ -132,6 +173,13 @@ class PyAutoGuiMouse(MouseBase):
 
     def move_to(self, x, y):
         self._pg.moveTo(int(round(float(x))), int(round(float(y))))
+
+    def cursor_pos(self):
+        try:
+            p = self._pg.position()
+            return int(p[0]), int(p[1])
+        except Exception:  # noqa: BLE001
+            return None
 
     def button_down(self):
         self._pg.mouseDown()
@@ -171,6 +219,37 @@ def make_mouse(dry_run: bool = False):
         return None
 
 
+def _wait_cursor(mouse, x: float, y: float, tol: float = 2.0,
+                 timeout_s: float = 0.25) -> bool:
+    """True once the real cursor is at (x, y); True at once when the backend cannot tell (v3.14)."""
+    pos = getattr(mouse, "cursor_pos", None)
+    if not callable(pos):
+        return True
+    deadline = time.time() + max(0.0, float(timeout_s))
+    while True:
+        try:
+            p = pos()
+        except Exception:  # noqa: BLE001
+            return True
+        if p is None:
+            return True
+        if abs(float(p[0]) - x) <= tol and abs(float(p[1]) - y) <= tol:
+            return True
+        if time.time() >= deadline:
+            return False
+        time.sleep(0.004)
+
+
+def _nudge(mouse, x: float, y: float) -> None:
+    """A tiny real move at (x, y) so the page knows which square the cursor is on (v3.14)."""
+    n = getattr(mouse, "nudge", None)
+    if callable(n):
+        try:
+            n(x, y)
+        except Exception:  # noqa: BLE001 - a nicety, never a reason to fail a drag
+            pass
+
+
 def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 6.5,
               hold_ms: float = 45.0, pre_ms: float = 60.0, grab_px: float = 4.0) -> bool:
     """Press the button on `p_from`, drag to `p_to`, release. True when the events were sent.
@@ -184,6 +263,11 @@ def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 6.5,
     v3.13: the whole gesture takes 254 ms instead of 390 ms (1.5x faster): the same 16 steps
     (the browser needs a real path of move events), the pauses cut from 90/70 ms to 60/45 ms
     and the step from 10 ms to 6.5 ms.
+
+    v3.14: the button is pressed only after the cursor is PROVEN to be on the source square
+    (`_wait_cursor` + a 1-px `nudge`, both real move events).  Without that the page could
+    still hold the previous square under the cursor - after a castling drag the cursor rests
+    on the king, and the next drag picked the king up instead of the knight.
     """
     if mouse is None:
         return False
@@ -194,7 +278,16 @@ def drag_move(mouse, p_from, p_to, steps: int = 16, step_ms: float = 6.5,
     pressed = False
     try:
         mouse.move_to(x0, y0)
+        if not _wait_cursor(mouse, x0, y0):
+            mouse.move_to(x0, y0)                 # the first move was lost: one more
+            _wait_cursor(mouse, x0, y0, timeout_s=0.15)
+        _nudge(mouse, x0, y0)                     # a real move event on the source square
         time.sleep(max(0.0, pre_ms / 1000.0))
+        if not _wait_cursor(mouse, x0, y0, timeout_s=0.0):
+            mouse.move_to(x0, y0)                 # the cursor drifted during the pause
+            _nudge(mouse, x0, y0)
+            time.sleep(0.02)
+            _wait_cursor(mouse, x0, y0, timeout_s=0.15)
         mouse.button_down()
         pressed = True
         time.sleep(max(0.0, hold_ms / 1000.0))

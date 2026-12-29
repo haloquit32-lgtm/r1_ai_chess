@@ -3,6 +3,32 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.14.0 — the right piece is picked up, the board no longer turns over mid-game
+
+Three symptoms, one game: after a castling drag the next move ("Nc6") dragged the **king** to
+c6; the arrows pointed the other way; and the app tried to play the opponent's move again.
+
+* **The button goes down only when the cursor is proven to be on the source square.**
+  After a drag the cursor rests on the piece that was just moved (after castling — the king).
+  `WinMouse.move_to` used to teleport with `SetCursorPos` when the absolute mapping was a few
+  pixels off; a teleport gives the page no mouse-move event, so the site still had the old
+  square under the cursor and picked that piece up. Now the error is measured, the absolute
+  coordinates are corrected and a **real move event** is sent again (up to 3 attempts);
+  `SetCursorPos` stays the last resort for a blocked injection (an elevated window).
+  `drag_move` waits for the cursor (`cursor_pos`, ≤ 250 ms), then *nudges* it — two relative
+  1-px moves there and back, real move events on the source square — and only then presses.
+* **The orientation is not re-decided while a premove is on the board.** The site executes a
+  premove the instant his move lands, so one frame shows two plies at once. That looked like
+  "a new position" and `_decide_flipped` re-decided the orientation from the last-move
+  highlight ("the side to move is at the bottom") — true for a puzzle, wrong in a game where
+  the opponent is to move. The board turned 180° inside the app while the screen did not:
+  every arrow pointed the other way and the mouse dragged to mirrored squares (the mirror of
+  b8 is g1 — the king after castling). `CnnVision.lock_orient` (set by the live session while
+  `self.premove` is set) skips the orientation decision on those frames.
+* **A move that was just applied is never dragged again.** An engine line computed before that
+  move still names it; `_is_last_played` (the tracked board's last move) refuses it in both
+  `_play_move` and the premove lines.
+
 ## v3.13.0 — auto-play never gives up after two drags, and the drag is 1.5x faster
 
 * **Retry budget: 5 attempts instead of 2.** Auto-play used to drag a move twice and then stop

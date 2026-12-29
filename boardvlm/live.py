@@ -2419,6 +2419,22 @@ class LiveSession:
             self._arrows_pending = None
 
     # -- state -> overlay ------------------------------------------------------
+    def _is_last_played(self, uci: str) -> bool:
+        """Is `uci` the move that was applied to the tracked board last? (v3.14)
+
+        An engine line computed before that move still names it; such a line is stale by
+        definition and must never be dragged or premoved.
+        """
+        b = self.board
+        if b is None:
+            return False
+        try:
+            if getattr(b, "move_stack", None):
+                return str(b.peek().uci()) == str(uci)
+        except Exception:  # noqa: BLE001 - a board without a stack is simply "no"
+            return False
+        return False
+
     def _my_side(self) -> str:
         """The side the user plays: explicit --side, else black when the board is flipped."""
         if self.my_side in ("w", "b"):
@@ -2647,6 +2663,12 @@ class LiveSession:
         if self.tracker.board is None or not hasattr(vision, "read_labels"):
             return False, False
         try:
+            # v3.14: while a premove is on the board the picture may jump two plies at once
+            # (his move + our premove): the orientation must not be re-decided on that frame
+            vision.lock_orient = bool(self.premove)
+        except Exception:  # noqa: BLE001 - a reader without the flag is fine
+            pass
+        try:
             labels, conf = vision.read_labels(warp, recover_kings=True)
         except TypeError:        # legacy reader without king recovery
             labels, conf = vision.read_labels(warp)
@@ -2816,6 +2838,12 @@ class LiveSession:
             return
         if mv not in self.board.legal_moves:
             return
+        if self._is_last_played(uci):
+            # v3.14: the engine line is still the one for the position BEFORE the move that
+            # was just applied (it suggests the move that has just been played, "it repeats
+            # the opponent's move").  A line of the current position cannot name a move that
+            # is not legal any more - wait for the restarted search instead of dragging it.
+            return
         key = self.board.fen()
         tries, last = self._play_tries.get(key, (0, 0.0))
         if self._manual_pending:
@@ -2935,6 +2963,8 @@ class LiveSession:
                 return
         self._premove_key, self._premove_at = key, now
         opp, replies = premove.likely_lines(infos)
+        opp = [u for u in opp if not self._is_last_played(u)]
+        replies = [u for u in replies if not self._is_last_played(u)]
         if not opp:
             return
         side = self._my_side()
