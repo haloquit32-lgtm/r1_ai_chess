@@ -85,13 +85,8 @@ def test_review_toast_launcher_removed():
     import importlib.util
     for mod in ("boardvlm.review", "boardvlm.toast", "boardvlm.launcher_core"):
         assert importlib.util.find_spec(mod) is None, f"{mod} must be gone in v3.3"
-    assert not os.path.isfile(os.path.join(ROOT, "start_launcher.bat")), "the old bat is gone"
-    # v3.8 brought a NEW launcher window (boardvlm/launcher_ui.py); the v3.2 one stays gone
-    lp = os.path.join(ROOT, "launcher.py")
-    if os.path.isfile(lp):
-        txt = open(lp, encoding="utf-8").read()
-        assert "AI R1CHESS Launcher" in txt, "launcher.py must be the v3.8 launcher"
-        assert "launcher_core" not in txt, "the v3.2 launcher must not come back"
+    for f in ("launcher.py", "start_launcher.bat"):
+        assert not os.path.isfile(os.path.join(ROOT, f)), f"{f} must be gone in v3.3"
     assert os.path.isfile(os.path.join(ROOT, "boardvlm", "hotkeys.py"))
 
     # LiveSession no longer takes notify/review/ctl and has no review machinery

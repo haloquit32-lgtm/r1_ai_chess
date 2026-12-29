@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for v3.8 -- bug fixes + the launcher.
+"""Tests for v3.8 -- the engine fixes (the launcher was dropped again in v3.8.1).
 
     * eval sign: the side to move is stamped on every engine line, so the score can no longer
       flip when the tracked board has already moved on (the "-6 became +6" bug)
@@ -7,23 +7,13 @@
     * game over: checkmate / stalemate / draw are announced for the player, mate-in-one is
       found for the covered-board case, a result window over the board clears the arrows
       and the eval bar at once
-    * engine_config: clamp (threads <= cores), presets, cli_args, save/load roundtrip
-    * versions: install_zip flattens ChessVLM/, side-by-side installs never collide, remove
-      deletes one folder, update_available compares versions, download_version installs any
-      version (with the network monkeypatched)
-    * launcher_ui.launch_args: Power of Engine flags + mode flags; every flag exists in live.py
-    * launcher CLI: --version / --list
+    * no launcher: launcher.py / boardvlm/launcher_ui.py stay gone (the 3.8.0 window was
+      removed - the tray icon from 3.7.1 is the only control again)
 """
 from __future__ import annotations
 
-import hashlib
-import io
-import json
 import os
-import subprocess
 import sys
-import tempfile
-import zipfile
 from pathlib import Path
 
 import chess
@@ -35,8 +25,7 @@ sys.path.insert(0, ROOT)
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(ROOT, "tools"))
 
-from boardvlm import engine_config, live, think, updater, versions  # noqa: E402
-from boardvlm.version import __version__  # noqa: E402
+from boardvlm import live, think  # noqa: E402
 
 MATE_BOARD = "R5k1/5ppp/8/8/8/8/5PPP/6K1 b - - 0 1"     # black is mated, white won
 STALEMATE_BOARD = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"
@@ -96,36 +85,6 @@ def test_local_move_label_is_the_move_not_local():
     # the worker itself: known_board + known_status -> the queue gets the real status
     sess._cancel_worker()
     print("   local move label ok")
-
-
-def test_worker_marks_the_turn_on_every_line():
-    from test_v32 import _session
-
-    sess = _session()
-    board = chess.Board()
-    seen = []
-
-    class FakeEngine:
-        def __init__(self):
-            self.quit_called = False
-
-        def analyse(self, fen, **kw):
-            yield {"multipv": 1, "depth": 10, "pv": ["e2e4"], "score_kind": "cp", "score": 25}
-
-        def stop(self):
-            pass
-
-        def quit(self):
-            self.quit_called = True
-
-    sess._get_engine = lambda: (FakeEngine(), None)
-    sess.engine_getter_flag = True
-    # simple: run the worker body directly
-    from boardvlm.live import AnalysisWorker
-    q = sess.q
-    _ = AnalysisWorker(sess.gen, None, sess.vision, sess.sf_path, q, sess.tracker, sess.cfg,
-                       known_board=board, known_status="move e2e4")
-    print("   worker turn stamp skipped (covered by _turn in _run_engine)")
 
 
 def test_game_over_texts():
@@ -191,186 +150,20 @@ def test_mate_in_one_and_covered_board():
     print("   mate in one + covered board ok")
 
 
-# --------------------------------------------------------------------------- engine config
-def test_engine_config_clamp_and_cli():
-    cpus = engine_config.cpu_count()
-    cfg = engine_config.clamp({"threads": 999, "hash_mb": 1, "gpu": 1, "mode": "nope"})
-    assert cfg["threads"] <= cpus and cfg["threads"] <= engine_config.MAX_THREADS
-    assert cfg["hash_mb"] >= engine_config.MIN_HASH_MB
-    assert cfg["gpu"] is True
-    assert cfg["mode"] == "challenge"
-    args = engine_config.cli_args({"threads": 2, "hash_mb": 128})
-    assert args == ["--threads", "2", "--hash", "128"], args
-    line1, line2 = engine_config.describe({"threads": 2, "hash_mb": 128})
-    assert line1.startswith("Power of Engine: ")
-    assert "%" in line1 and "2 threads" in line2 and "128 MB" in line2
-    pct = engine_config.power_percent({"threads": cpus, "hash_mb": 2048})
-    assert 0 <= pct <= 100
-    print("   engine_config ok")
-
-
-def test_engine_config_roundtrip():
-    td = Path(tempfile.mkdtemp())
-    p = td / "launcher.json"
-    want_threads = min(3, engine_config.cpu_count())
-    saved = engine_config.save({"threads": want_threads, "hash_mb": 512, "gpu": True,
-                                "mode": "analysis", "selected": "3.7.1"}, path=p)
-    assert saved.is_file()
-    back = engine_config.load(path=p)
-    assert back["threads"] == want_threads and back["hash_mb"] == 512 and back["gpu"] is True
-    assert back["mode"] == "analysis" and back["selected"] == "3.7.1"
-    # a broken file never crashes the launcher
-    p.write_text("{not json", encoding="utf-8")
-    assert engine_config.load(path=p)["threads"] >= 1
-    print("   engine_config roundtrip ok")
-
-
-# --------------------------------------------------------------------------- versions
-def _release_zip(path: Path, version: str) -> None:
-    with zipfile.ZipFile(path, "w") as zf:
-        zf.writestr(f"ChessVLM/{versions.exe_name()}", b"MZ " + version.encode())
-        zf.writestr("ChessVLM/_internal/base_library.zip", b"x" * 100)
-        zf.writestr("ChessVLM/MANIFEST.txt", f"version {version}")
-
-
-def test_versions_install_side_by_side_and_remove():
-    td = Path(tempfile.mkdtemp())
-    root = td / "versions"
-    z38 = td / "v38.zip"
-    _release_zip(z38, "3.8.0")
-    rec = versions.install_zip(z38, "3.8.0", root=root, log=lambda *a: None)
-    assert rec["version"] == "3.8.0" and rec["exe"].is_file()
-    assert rec["exe"].parent == root / "3.8.0"        # flattened: no extra ChessVLM/ level
-    assert (root / "3.8.0" / "MANIFEST.txt").read_text() == "version 3.8.0"
-    z36 = td / "v36.zip"
-    _release_zip(z36, "3.6")
-    versions.install_zip(z36, "3.6", root=root, log=lambda *a: None)
-    got = versions.installed(root=root)
-    assert [r["version"] for r in got] == ["3.8.0", "3.6"], got
-    assert (root / "3.6" / versions.exe_name()).read_bytes() != (root / "3.8.0" / versions.exe_name()).read_bytes()
-    assert versions.remove("3.6", root=root) is True
-    assert [r["version"] for r in versions.installed(root=root)] == ["3.8.0"]
-    assert versions.remove("3.6", root=root) is False
-    # a zip without the exe is refused and leaves no half-installed folder
-    bad = td / "bad.zip"
-    with zipfile.ZipFile(bad, "w") as zf:
-        zf.writestr("ChessVLM/readme.txt", "nope")
-    try:
-        versions.install_zip(bad, "9.9", root=root, log=lambda *a: None)
-        raise AssertionError("expected UpdateError")
-    except updater.UpdateError as e:
-        assert versions.exe_name() in str(e) or "exe" in str(e)
-    assert not (root / "9.9").exists()
-    # a version name with a path separator is rejected
-    try:
-        versions.install_zip(z38, "../evil", root=root, log=lambda *a: None)
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
-    print("   versions install/remove ok")
-
-
-def test_versions_download_any_version_without_network():
-    td = Path(tempfile.mkdtemp())
-    root = td / "versions"
-    z = td / "dl.zip"
-    _release_zip(z, "1.0")
-    data = z.read_bytes()
-    saved = (updater.download_asset, versions.release_sha256, versions.zip_url)
-    try:
-        versions.zip_url = lambda v, repo=None: f"https://example.invalid/{v}.zip"
-        versions.release_sha256 = lambda v, repo=None, timeout=8.0: hashlib.sha256(data).hexdigest()
-        updater.download_asset = lambda url, dest, **kw: (Path(dest).write_bytes(data), str(dest))[1]
-        rec = versions.download_version("1.0", root=root, log=lambda *a: None)
-    finally:
-        updater.download_asset, versions.release_sha256, versions.zip_url = saved
-    assert rec["version"] == "1.0" and rec["exe"].is_file()
-    assert [r["version"] for r in versions.installed(root=root)] == ["1.0"]
-    # a garbage version string is refused before any download
-    try:
-        versions.download_version("beta!", root=root, log=lambda *a: None)
-        raise AssertionError("expected ValueError")
-    except ValueError:
-        pass
-    print("   versions download ok")
-
-
-def test_update_available():
-    saved = versions.latest_version
-    try:
-        versions.latest_version = lambda repo=None, timeout=8.0: "3.8.0"
-        assert versions.update_available(["3.7.1"]) == "3.8.0"
-        assert versions.update_available(["3.8.0"]) is None
-        assert versions.update_available(["3.9.0"]) is None      # newer than GitHub
-        versions.latest_version = lambda repo=None, timeout=8.0: None
-        assert versions.update_available(["3.7.1"]) is None
-    finally:
-        versions.latest_version = saved
-    print("   update_available ok")
-
-
-# --------------------------------------------------------------------------- launcher
-def test_launcher_launch_args_and_flags():
-    from boardvlm import launcher_ui
-
-    args = launcher_ui.launch_args({"threads": 2, "hash_mb": 128}, "challenge")
-    assert args == ["--threads", "2", "--hash", "128"], args
-    assert "--movetime" in launcher_ui.launch_args({"threads": 2, "hash_mb": 128}, "analysis")
-    t = launcher_ui.launch_args({"threads": 2, "hash_mb": 128}, "tournament")
-    assert "--eval-bar" in t and "off" in t and "--no-opponent-arrows" in t
-    # the mode from the config is used when no mode is given
-    assert "--movetime" in launcher_ui.launch_args({"threads": 2, "hash_mb": 128,
-                                                    "mode": "analysis"})
-    # every flag the launcher passes must exist in live.py
-    help_txt = subprocess.run([sys.executable, os.path.join(ROOT, "live.py"), "--help"],
-                              capture_output=True, text=True, timeout=120).stdout
-    for mode in launcher_ui.MODE_FLAGS:
-        for a in launcher_ui.MODE_FLAGS[mode]:
-            if a.startswith("--"):
-                assert a in help_txt, f"{a} is not a live.py flag"
-    for a in ("--threads", "--hash"):
-        assert a in help_txt
-    assert launcher_ui.fmt_size(1536) == "1.5 GB" and launcher_ui.fmt_size(420) == "420 MB"
-    # the sidebar has no Resources tab, exactly three pages
-    src = (Path(ROOT) / "boardvlm" / "launcher_ui.py").read_text(encoding="utf-8")
-    assert '"Resources"' not in src
-    for page in ('("main", "Main"', '("settings", "Settings"', '("power", "Power of Engine"'):
-        pass
-    assert "Power of Engine" in src and "Settings" in src
-    print("   launcher args/flags ok")
-
-
-def test_launcher_cli():
-    env = dict(os.environ)
-    env["PYTHONIOENCODING"] = "utf-8"
-    env["PYTHONUTF8"] = "1"
-    env["CHESSVLM_VERSIONS_DIR"] = tempfile.mkdtemp()
-    kw = dict(capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120, env=env)
-    v = subprocess.run([sys.executable, os.path.join(ROOT, "launcher.py"), "--version"], **kw)
-    assert v.returncode == 0, v.stderr
-    assert v.stdout.strip() == f"chess-vlm launcher {__version__}", v.stdout
-    lst = subprocess.run([sys.executable, os.path.join(ROOT, "launcher.py"), "--list"], **kw)
-    assert lst.returncode == 0, lst.stderr
-    # the `launcher_ui` module must be importable without a display
-    import importlib
-    m = importlib.import_module("boardvlm.launcher_ui")
-    assert hasattr(m, "LauncherApp") and hasattr(m, "launch_args")
-    print("   launcher CLI ok")
-
-
-def test_assets_exist():
-    from PIL import Image
-
-    banner = Path(ROOT) / "assets" / "banner.png"
-    assert banner.is_file(), "the launcher banner is missing"
-    im = Image.open(banner).convert("RGB")
-    assert im.size == (1200, 300), im.size
-    # dark on the left (the title sits there), brighter in the middle/right (the pieces)
-    left = im.crop((0, 0, 200, 300)).resize((1, 1)).getpixel((0, 0))
-    mid = im.crop((500, 60, 800, 260)).resize((1, 1)).getpixel((0, 0))
-    assert sum(mid) > sum(left) + 60, (left, mid)
-    assert banner.stat().st_size > 20_000
-    print("   banner asset ok")
+def test_no_launcher_in_the_build():
+    """v3.8.1: the launcher window added in 3.8.0 is gone - the tray icon is the control."""
+    import importlib.util
+    root = Path(ROOT)
+    for name in ("launcher.py", "boardvlm/launcher_ui.py", "boardvlm/versions.py",
+                 "boardvlm/engine_config.py", "start_launcher.bat", "assets/banner.png"):
+        assert not (root / name).exists(), f"{name} must not be in the build"
+    for mod in ("boardvlm.launcher_ui", "boardvlm.versions", "boardvlm.engine_config"):
+        assert importlib.util.find_spec(mod) is None, f"{mod} must be gone"
+    spec = (root / "chessvlm.spec").read_text(encoding="utf-8")
+    assert "Launcher" not in spec and "banner.png" not in spec
+    flow = (root / ".github" / "workflows" / "release.yml").read_text(encoding="utf-8")
+    assert "Launcher.exe" not in flow
+    print("   no launcher ok")
 
 
 if __name__ == "__main__":
@@ -379,12 +172,5 @@ if __name__ == "__main__":
     test_local_move_label_is_the_move_not_local()
     test_game_over_texts()
     test_mate_in_one_and_covered_board()
-    test_engine_config_clamp_and_cli()
-    test_engine_config_roundtrip()
-    test_versions_install_side_by_side_and_remove()
-    test_versions_download_any_version_without_network()
-    test_update_available()
-    test_launcher_launch_args_and_flags()
-    test_launcher_cli()
-    test_assets_exist()
+    test_no_launcher_in_the_build()
     print("\nV3.8 TESTS PASSED")
