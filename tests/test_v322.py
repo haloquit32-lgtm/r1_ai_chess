@@ -216,14 +216,15 @@ class _Fake:
     def fetch(self):
         return self.release
 
-    def download(self, url, dest, *, sha256=None, on_progress=None, cancel=None, timeout=30.0):
+    def download(self, url, dest, *, sha256=None, on_progress=None, cancel=None, timeout=30.0,
+                 total_hint=None):
+        self.downloads.append({"url": url, "sha256": sha256, "total_hint": total_hint})
         total = 4096
         for i in (1024, 2048, 3072, 4096):
             if on_progress:
                 on_progress({"downloaded": i, "total": total, "percent": i / total * 100.0,
                              "speed": 2048.0, "eta": (total - i) / 2048.0, "elapsed": 0.5})
         Path(dest).write_bytes(b"z" * total)
-        self.downloads.append({"url": url, "sha256": sha256})
         return sha256 or "c" * 64
 
     def stage(self, zip_path, install_dir, exe_name, *, version=None, args=None, log=None):
@@ -301,9 +302,11 @@ def test_manager_up_to_date_errors_and_disabled():
 
     # auto-download off: the update is found, nothing is fetched, the menu offers "Download"
     fake = _Fake(tmp / "stage")
+    # v3.25: auto_restart=False - otherwise staging now starts the restart waiter right away
+    # (that is the v3.25 fix: a staged update does not wait for the next check any more)
     man = UL.UpdateManager(TAG, install_dir=str(install), fetcher=fake.fetch,
                            downloader=fake.download, stager=fake.stage, launcher=fake.launch,
-                           auto_download=False, log=_silent)
+                           auto_download=False, auto_restart=False, log=_silent)
     man._cycle()
     assert man.state == "available" and not fake.downloads
     ids = [it["id"] for it in TL.menu_items(man.snapshot())]

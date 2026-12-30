@@ -193,7 +193,7 @@ def fetch_sha256(url: str, timeout: float = 10.0) -> str | None:
 def download_file(url: str, dest, *, sha256: str | None = None,
                   on_progress: Callable[[dict], None] | None = None,
                   cancel: threading.Event | None = None, timeout: float = 30.0,
-                  chunk: int = CHUNK) -> str:
+                  chunk: int = CHUNK, total_hint: int | None = None) -> str:
     """Stream `url` to `dest`; sha256 is checked when given.  Returns the sha256.
 
     `on_progress` gets a dict every chunk:
@@ -208,6 +208,10 @@ def download_file(url: str, dest, *, sha256: str | None = None,
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             total = int(r.headers.get("Content-Length") or 0)
+            if total <= 0 and total_hint:
+                # v3.25: some mirrors answer without Content-Length - the release asset size
+                # from the GitHub API is the same number, so the bar still moves
+                total = int(total_hint)
             with open(dest, "wb") as f:
                 while True:
                     if cancel is not None and cancel.is_set():
@@ -310,6 +314,11 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME,
         f'set "INSTALL={install_dir}"',
         f'set "OLD={old_dir}"',
         f'set "EXE={exe_name}"',
+        # v3.25: the swap script is started by the app, so its current folder may BE the
+        # install folder - Windows refuses to rename a folder that is some process's current
+        # directory ("being used by another process"), the swap failed 20 times and the app
+        # never came back.  Leave first, then swap.
+        'cd /d "%TEMP%"',
         'set "ARGS="',
         f'if exist "%~dp0{args_file}" for /f "usebackq delims=" %%A in ("%~dp0{args_file}") do set "ARGS=%%A"',
         'set "TRIES=0"',
@@ -341,7 +350,7 @@ def apply_bat_text(new_dir, install_dir, exe_name: str = EXE_NAME,
         'move "%NEW%" "%INSTALL%" >nul 2>nul',
         "if errorlevel 1 goto restore",
         'if not exist "%INSTALL%\\%EXE%" goto restore',
-        'if "%RESTART%"=="1" start "" "%INSTALL%\\%EXE%" %ARGS%',
+        'if "%RESTART%"=="1" start "" /D "%INSTALL%" "%INSTALL%\\%EXE%" %ARGS%',
         'rmdir /s /q "%OLD%" >nul 2>nul',
         'cd /d "%TEMP%"',
         'rmdir /s /q "%~dp0" >nul 2>nul',
@@ -417,7 +426,8 @@ def launch_apply(stage, wait_pid: int | None = None, restart: bool = True) -> bo
     try:
         subprocess.Popen(["cmd", "/c", str(bat), "1" if restart else "0",
                           str(wait_pid if wait_pid is not None else "")],
-                         creationflags=_NO_WINDOW, close_fds=True)
+                         creationflags=_NO_WINDOW, close_fds=True,
+                         cwd=tempfile.gettempdir())     # v3.25: never inside %INSTALL%
         return True
     except Exception:  # noqa: BLE001
         return False
@@ -653,7 +663,7 @@ class UpdateManager:
 
         try:
             self._downloader(rel.asset_url, tmp, sha256=sha, on_progress=on_progress,
-                             cancel=self._cancel)
+                             cancel=self._cancel, total_hint=(rel.size or None))
             self.progress = {"downloaded": rel.size or tmp.stat().st_size,
                              "total": rel.size or tmp.stat().st_size, "percent": 100.0,
                              "speed": 0.0, "eta": 0.0, "elapsed": 0.0}
@@ -670,6 +680,11 @@ class UpdateManager:
                 pass
             self.error = None
             self._set_state("staged", f"[update] {rel.version} is ready - restarting when idle")
+            # v3.25: the download may have been started by the launcher button (`download_now`)
+            # in its own thread - the worker loop has to see "staged" right away, otherwise the
+            # auto-restart only happened on the next check (hours later)
+            self._wake.set()
+            self._spawn_restart_wait()
         except Exception as e:  # noqa: BLE001
             with self._lock:
                 self.error = str(e)

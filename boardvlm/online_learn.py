@@ -40,10 +40,35 @@ def user_weights_path(home=None) -> Path:
     return Path(home) / USER_WEIGHTS if home else user_home() / USER_WEIGHTS
 
 
+def shared_weights_path(home=None) -> Path | None:
+    """v3.25: the weights published on GitHub (engine_sync), when this PC has them."""
+    try:
+        from .engine_sync import shared_path
+        p = shared_path(home)
+        if not p.is_file():
+            return None
+        d = np.load(p, allow_pickle=False)
+        try:
+            ok = "W1" in d.files
+        finally:
+            d.close()
+        return p if ok else None
+    except Exception:  # noqa: BLE001 - a broken/absent shared file is simply "no shared"
+        return None
+
+
 def resolve_weights(explicit: str | None = None, home=None) -> str:
-    """--weights > the locally adapted network > the bundled one."""
+    """--weights > the published shared model > the locally adapted one > the bundled one.
+
+    v3.25: the shared weights (engine_sync.check_and_fetch writes them to user_home) come
+    before the local fine-tune: a newly published model reaches every PC without an app
+    update, and it was trained on everything that was collected.
+    """
     if explicit:
         return str(explicit)
+    shared = shared_weights_path(home)
+    if shared is not None:
+        return str(shared)
     up = user_weights_path(home)
     if up.is_file():
         try:

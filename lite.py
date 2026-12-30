@@ -27,6 +27,10 @@ v3.24: the launcher also trains the engine - "Train engine" pulls the games of t
 pool this device has not had yet (the same pool for everybody, never a repeat per device)
 and fine-tunes our play network on them.  v3.24.1: the tray icon opens that same launcher
 window instead of the old glass menu, and the training is always available.
+v3.25: the "Train engine" button is gone - the model is trained offline and published; the app
+downloads the newest published weights itself (`--engine-sync on`) and swaps the brain while
+it runs.  The update progress block sits inside the slot and the launcher is dragged by the
+screen coordinates (no more crooked drag); a staged update really restarts.
 v3.23: the launcher window (Play / Update + the update progress) opens first;
 v3.22: the tray glass menu (`--no-tray` turns it off), the self-update from the GitHub
 `v*-lite` releases (`--auto-update`, `--auto-restart`, `--update-check`), and the games seen
@@ -190,6 +194,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--contrib", choices=["on", "off"], default="on",
                    help="collect the games you play into the shared training dataset "
                         "(default: on; the games stay on this PC unless --contrib-url is set)")
+    # ---- v3.25: the published engine weights (trained offline, delivered to every PC)
+    p.add_argument("--engine-sync", choices=["on", "off"], default="on",
+                   help="download the newest published engine weights from GitHub at startup "
+                        "and every 30 min (default: on)")
     p.add_argument("--contrib-url", default=None,
                    help="collector URL for the shared dataset (default: $CHESSVLM_CONTRIB_URL; "
                         "a folder path like file:C:/contrib also works; empty = local only)")
@@ -323,6 +331,18 @@ def main(argv: list[str] | None = None) -> int:
     if a.once:
         return run_once(a)
 
+    # ---- v3.25: the published weights - one small GET, then the brain picks the newest model
+    if a.engine_sync == "on":
+        try:
+            from boardvlm import engine_sync as ES
+            res = ES.check_and_fetch(a.repo, timeout=3.0, log=print)
+            if res.get("state") == "updated":
+                print(f"[lite] engine weights: new model {res.get('version')} downloaded")
+            elif res.get("state") == "error":
+                print(f"[lite] engine weights: not checked ({res.get('error')})")
+        except Exception as e:  # noqa: BLE001 - weights sync is optional, never fatal
+            print(f"[lite] engine weights: sync off ({e})")
+
     brain = LiteBrain(a.weights)
     print(f"chess-vlm lite {LITE_VERSION}")
     print(f"[lite] brain: {brain.path}  ({brain.net.meta.get('val_top1', '?')} top-1, "
@@ -363,39 +383,18 @@ def main(argv: list[str] | None = None) -> int:
         args=(sys.argv[1:] if getattr(sys, "frozen", False) else []))
     manager.start()                       # look for a new version right away
 
-    # ---- v3.24: the engine training job (the launcher's "Train engine" button)
-    trainer = None
-    if a.contrib == "on":
-        try:
-            from boardvlm.train_lite import EngineTrainer
-            trainer = EngineTrainer(
-                url=a.contrib_url or os.environ.get("CHESSVLM_CONTRIB_URL") or "",
-                app=LITE_VERSION, log=print,
-                store=(contribution.store if contribution is not None else None))
-            print(f"[lite] engine training: {trainer.snapshot()['state']}")
-        except Exception as e:  # noqa: BLE001 - training is optional, never fatal
-            print(f"[lite] engine training off ({e})")
-            trainer = None
-
+    # ---- v3.25: the "Train engine" button is gone (the model is trained offline); the window
+    # is just Play + Update now
     if not a.no_launcher:
         from boardvlm import launcher as LN
-        if LN.LauncherWindow(LITE_VERSION, manager=manager, trainer=trainer,
-                             log=print).show() != "play":
+        if LN.LauncherWindow(LITE_VERSION, manager=manager, log=print).show() != "play":
             manager.stop()
-            for obj in (contribution, trainer):
-                if obj is not None:
-                    try:
-                        obj.stop()
-                    except Exception:  # noqa: BLE001
-                        pass
+            if contribution is not None:
+                try:
+                    contribution.stop()
+                except Exception:  # noqa: BLE001
+                    pass
             return 0
-        # v3.24: the engine was trained in the launcher - play with the new weights at once
-        if trainer is not None and str(trainer.snapshot().get("state") or "") == "done":
-            try:
-                brain = LiteBrain(a.weights)
-                print(f"[lite] brain: {brain.path}  (trained on this PC's pool games)")
-            except Exception as e:  # noqa: BLE001
-                print(f"[lite] could not reload the trained weights ({e})")
     # after Play the command line decides: the usual background auto-update
     manager.set_auto(download=(a.auto_update == "on"),
                      restart=(a.auto_restart == "on") and (a.auto_update == "on"))
@@ -415,6 +414,25 @@ def main(argv: list[str] | None = None) -> int:
         play=a.play, play_mouse=play_mouse, play_time=a.play_time, play_seed=seed,
         collector=collector)
     overlay.attach(session)
+
+    # ---- v3.25: new published weights while the app runs (swapped in place, no restart)
+    engine_sync = None
+    if a.engine_sync == "on":
+        try:
+            from boardvlm import engine_sync as ES
+            engine_sync = ES.EngineSync(a.repo, log=print)
+
+            def _apply_weights(_path) -> None:
+                new_brain = LiteBrain(a.weights, log=print)
+                session.brain = new_brain
+                session.engine = new_brain
+                print(f"[lite] engine weights updated -> {new_brain.path}")
+
+            engine_sync.set_apply(_apply_weights)
+            engine_sync.start()
+        except Exception as e:  # noqa: BLE001 - the sync is optional, never fatal
+            print(f"[lite] engine sync off ({e})")
+            engine_sync = None
 
     # ---- v3.22: self-update + the tray glass menu (the manager is the launcher's one)
     tray = None
@@ -472,7 +490,7 @@ def main(argv: list[str] | None = None) -> int:
 
     def _open_launcher() -> None:
         from boardvlm import launcher as LN
-        LN.LauncherWindow(LITE_VERSION, manager=manager, trainer=trainer,
+        LN.LauncherWindow(LITE_VERSION, manager=manager,
                           master=overlay_root, log=print).show()
 
     if not a.no_tray and sys.platform == "win32":
@@ -495,7 +513,7 @@ def main(argv: list[str] | None = None) -> int:
                 collector.finish("*")     # the unfinished game is not trained on
             except Exception:  # noqa: BLE001
                 pass
-        for obj in (tray, manager, contribution, trainer):
+        for obj in (tray, manager, contribution, engine_sync):
             if obj is not None:
                 try:
                     obj.stop()

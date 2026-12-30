@@ -13,12 +13,11 @@ What is checked here:
     trained signatures are remembered (never trained twice), the pool + the local games
     are one training set, "empty" when there is nothing new, training works WITHOUT a
     collector too (v3.24.1), a dead pool falls back to the local games;
-  * the launcher: the Train button (always there), its progress block (title + percent +
-    bar), the caption line, a click on the button starts the trainer, and the window can
-    live inside the overlay's Tk root (the tray opens it, v3.24.1);
+  * the launcher: the window lives inside the overlay's Tk root (the tray opens it,
+    v3.24.1).  v3.25: the "Train engine" button is GONE - the model is trained offline;
   * the tray (boardvlm.tray_lite): with `on_open` a click opens the launcher window
     instead of the old glass menu;
-  * lite.py hands the trainer to the launcher and reloads the brain after a training pass;
+  * lite.py no longer builds a trainer (the engine comes from engine_sync, v3.25);
   * the import graph stays clean (no requests / pystray in the lite modules).
 """
 from __future__ import annotations
@@ -268,101 +267,20 @@ def test_trainer_always_available_and_fallbacks():
 
 
 # --------------------------------------------------------------------------- 3. the launcher
-def test_launcher_state_has_the_training_slot():
-    print("\n[v3.24] the launcher model: Train button, progress block, caption")
-    # no trainer at all (v3.23 behaviour): no training slot
-    s = LN.launcher_state({**BASE})
-    assert s["train"] is None and s["train_progress"] is None and s["pool_line"] == ""
-
-    # idle: the button + the caption
-    s = LN.launcher_state({**BASE}, {"state": "idle", "left": 120, "learned": 56})
-    assert s["train"] == "Train engine" and s["train_progress"] is None, s
-    assert "120 new games for you in the pool" in s["pool_line"], s["pool_line"]
-    assert "you learned 56" in s["pool_line"], s["pool_line"]
-
-    # no collector configured (v3.24.1): the button is STILL there, the caption says why
-    s = LN.launcher_state({**BASE}, {"state": "idle", "pool": False})
-    assert s["train"] == "Train engine", s
-    assert "no shared pool" in s["pool_line"], s["pool_line"]
-
-    # pulling / training: the progress block replaces the button
-    s = LN.launcher_state({**BASE}, {"state": "training", "frac": 0.55,
-                                     "title": "Training the engine on 12 games",
-                                     "line": "140 positions"})
-    p = s["train_progress"]
-    assert s["train"] is None and p is not None, s
-    assert p["percent"] == 55 and p["title"].startswith("Training"), p
-    assert p["line"] == "140 positions"
-
-    # done: the button is back and the caption reports the pass
-    s = LN.launcher_state({**BASE}, {"state": "done", "games": 12, "positions": 140,
-                                     "val_before": 1.234, "val_after": 1.111})
-    assert s["train"] == "Train engine", s
-    assert "Trained on 12 games" in s["pool_line"] and "1.234" in s["pool_line"], s["pool_line"]
-
-    # empty / error: the button stays, the caption explains
-    s = LN.launcher_state({**BASE}, {"state": "empty"})
-    assert s["train"] == "Train engine" and "No new games" in s["pool_line"], s["pool_line"]
-    s = LN.launcher_state({**BASE}, {"state": "error", "error": "timed out"})
-    assert s["train"] == "Train engine" and "timed out" in s["pool_line"]
-    print("   idle / unavailable / training / done / empty / error")
-
-
-class _FakeTrainer:
-    def __init__(self, snap: dict):
-        self.snap = dict(snap)
-        self.calls: list[str] = []
-
-    def snapshot(self) -> dict:
-        return dict(self.snap)
-
-    def start(self) -> bool:
-        self.calls.append("start")
-        self.snap = {**self.snap, "state": "pulling", "frac": 0.08,
-                     "title": "Asking the shared pool", "line": "downloading games"}
-        return True
-
-    def stop(self) -> None:
-        self.calls.append("stop")
-
-
-def test_launcher_train_button_starts_the_trainer():
-    print("\n[v3.24] the launcher: a click on Train engine starts the job")
-    man = _FakeManager({**BASE})
-    trainer = _FakeTrainer({"state": "idle", "left": 40, "learned": 0})
-    win = LN.LauncherWindow(TAG, manager=man, trainer=trainer, log=_silent)
-    tx = (LN.TRAIN_RECT[0] + LN.TRAIN_RECT[2]) / 2.0
-    ty = (LN.TRAIN_RECT[1] + LN.TRAIN_RECT[3]) / 2.0
-
-    def _play_user():
-        win._tick()
-        assert "train" in win._hit, win._hit
-        win._on_press(_Ev(tx, ty))
-        win._on_release(_Ev(tx, ty))
-        win._tick()                       # the bar follows the job
-        win._click_play()                 # the user presses Play next
-
-    fake = _FakeTkModule(on_mainloop=_play_user)
-    with _PatchedTk(fake):
-        res = win.show()
-    assert res == "play", res
-    assert trainer.calls == ["start"], trainer.calls
-    assert win._view["train_progress"] is not None, win._view
-    assert win._view["train_progress"]["percent"] == 8, win._view
-    assert "train" not in win._hit, "the button must be replaced by the progress block"
-    print("   Train engine -> trainer.start() -> the progress block is drawn")
-
-
-def test_launcher_without_trainer_has_no_training_slot():
-    print("\n[v3.24] the launcher: no trainer -> no Train button, v3.23 layout intact")
-    man = _FakeManager({**BASE, "state": "available", "latest": "3.24.1"})
+def test_launcher_has_no_train_button():
+    print("\n[v3.25] the launcher: no Train engine button any more (the model is trained offline)")
+    s_ = LN.launcher_state({**BASE})
+    assert "train" not in s_ and "train_progress" not in s_ and "pool_line" not in s_, s_
+    assert not hasattr(LN, "TRAIN_RECT") and not hasattr(LN, "_train_caption")
+    man = _FakeManager({**BASE, "state": "available", "latest": "3.25.0"})
     win = LN.LauncherWindow(TAG, manager=man, log=_silent)
     fake = _FakeTkModule(on_mainloop=lambda: win._tick())
     with _PatchedTk(fake):
         win.show()
     assert "train" not in win._hit, win._hit
-    assert "update" in win._hit, "the Update button must still be there"
-    print("   update slot untouched, no Train button without a pool")
+    assert "play" in win._hit and "update" in win._hit, win._hit
+    assert not hasattr(win, "trainer")
+    print("   Play + Update only; launcher_state has no train slot, the window has no trainer")
 
 
 class _FakeRoot:
@@ -379,9 +297,8 @@ class _FakeRoot:
 def test_launcher_can_live_inside_the_overlay_root():
     print("\n[v3.24.1] the launcher as a Toplevel of the overlay root (the tray path)")
     man = _FakeManager({**BASE})
-    trainer = _FakeTrainer({"state": "idle", "pool": True, "left": 10, "learned": 3})
     master = object()
-    win = LN.LauncherWindow(TAG, manager=man, trainer=trainer, master=master, log=_silent)
+    win = LN.LauncherWindow(TAG, manager=man, master=master, log=_silent)
     fake = _FakeTkModule()
     with _PatchedTk(fake):
         res = win.show()
@@ -390,7 +307,7 @@ def test_launcher_can_live_inside_the_overlay_root():
     assert fake.created[0][1] is master
     assert not any("mainloop" in c for c in (win.root.calls if win.root else [])), "no own loop"
     win._tick()                                   # the overlay's loop drives the window
-    assert "play" in win._hit and "train" in win._hit, win._hit
+    assert "play" in win._hit and "train" not in win._hit, win._hit
     # Play in the tray window only closes the window: the overlay keeps running
     win._click_play()
     assert "destroy" in win.root.calls if win.root is not None else True
@@ -418,19 +335,17 @@ def test_tray_click_opens_the_launcher_window():
 
 
 # --------------------------------------------------------------------------- 4. wiring
-def test_lite_passes_the_trainer_to_the_launcher():
-    print("\n[v3.24] lite.py: EngineTrainer -> LauncherWindow, brain reloaded after a pass")
+def test_lite_has_no_trainer_and_syncs_weights():
+    print("\n[v3.25] lite.py: no EngineTrainer; the published weights come from engine_sync")
     with open(os.path.join(ROOT, "lite.py"), encoding="utf-8") as fh:
         src = fh.read()
-    assert "from boardvlm.train_lite import EngineTrainer" in src
-    assert "trainer=trainer" in src, "the launcher must get the training job"
-    assert 'if LN.LauncherWindow(' in src, "v3.23's launcher call shape must stay"
-    assert 'trainer.snapshot().get("state")' in src, "the brain is reloaded after training"
-    assert "brain = LiteBrain(a.weights)" in src
-    # v3.24.1: the tray opens the same launcher window on the overlay's Tk root
+    assert "EngineTrainer" not in src and "train_lite" not in src, "the trainer left the app"
+    assert "trainer=" not in src and "trainer" not in src, "no trainer object is wired anywhere"
+    # the tray still opens the launcher window on the overlay's Tk root
     assert "on_open=" in src and "_open_launcher" in src
     assert "master=overlay_root" in src
-    print("   lite.py: trainer -> launcher -> Play -> LiteBrain reloaded; tray -> launcher")
+    assert "engine_sync" in src and 'a.engine_sync == "on"' in src
+    print("   no trainer in lite.py; tray -> launcher; engine_sync is wired")
 
 
 def test_train_lite_import_graph_stays_clean():
@@ -454,12 +369,10 @@ def _main() -> int:
         test_pool_http_endpoint_and_client,
         test_trainer_pulls_trains_and_remembers,
         test_trainer_always_available_and_fallbacks,
-        test_launcher_state_has_the_training_slot,
-        test_launcher_train_button_starts_the_trainer,
-        test_launcher_without_trainer_has_no_training_slot,
+        test_launcher_has_no_train_button,
         test_launcher_can_live_inside_the_overlay_root,
         test_tray_click_opens_the_launcher_window,
-        test_lite_passes_the_trainer_to_the_launcher,
+        test_lite_has_no_trainer_and_syncs_weights,
         test_train_lite_import_graph_stays_clean,
     ]
     for t in tests:

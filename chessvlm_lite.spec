@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for chess-vlm lite 3.24.1 -- Windows build (the bar + the arrow only).
+"""PyInstaller spec for chess-vlm lite 3.25.0 -- Windows build (the bar + the arrow only).
 
     pip install -r requirements.txt pyinstaller
     pyinstaller --noconfirm chessvlm_lite.spec
@@ -57,8 +57,8 @@ a_lite = Analysis(  # noqa: F821
                    "boardvlm.contrib", "boardvlm.online_learn",
                    # v3.23: the launcher window (Play / Update + the update progress)
                    "boardvlm.launcher",
-                   # v3.24: the "Train engine" job of the launcher
-                   "boardvlm.train_lite"],
+                   # v3.25: the published engine weights (trained offline, fetched at runtime)
+                   "boardvlm.engine_sync"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["matplotlib", "pandas", "scipy", "PyQt5", "PySide2", "PySide6", "tkinter.test",
