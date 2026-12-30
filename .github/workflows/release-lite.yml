@@ -2,7 +2,7 @@ name: release-lite
 
 # Builds the Windows exe of chess-vlm lite (the evaluation bar + the best-move arrow, nothing
 # else) and publishes a GitHub Release.
-# Trigger: push a tag like v3.22.1-lite  (git tag v3.22.1-lite && git push origin v3.22.1-lite)
+# Trigger: push a tag like v3.23.0-lite  (git tag v3.23.0-lite && git push origin v3.23.0-lite)
 # v3.20.2: the tag is v<LITE_VERSION from boardvlm/lite.py> - the lite build has its own
 # version line, so a lite fix is published without bumping the main build's version.
 on:
@@ -65,6 +65,7 @@ jobs:
           python tests/test_v321.py
           python tests/test_v322.py
           python tests/test_v3221.py
+          python tests/test_v323.py
 
       - name: Build lite exe (PyInstaller)
         shell: pwsh

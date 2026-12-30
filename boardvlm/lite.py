@@ -1,4 +1,4 @@
-"""v3.22.1-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
+"""v3.23.0-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
 
 What is kept (the stable part, the same code/geometry as the main build):
   * board detection  - `cv_board.find_board` (contour + mask passes, pattern fallback);
@@ -55,8 +55,8 @@ START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 # v3.20.2: the lite build has its OWN version line - a lite fix is published without touching
 # boardvlm/version.py (the main build's version) or version.txt (the main app's updater).
 LITE_SUFFIX = "-lite"
-LITE_BASE = "3.22.1"
-LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.22.1-lite", tag v3.22.1-lite
+LITE_BASE = "3.23.0"
+LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.23.0-lite", tag v3.23.0-lite
 
 # The arrow colours of the main build (v3.7): your move is vivid blue, the opponent's lighter
 ARROW_HEX = "#2f7df6"
@@ -599,6 +599,13 @@ class LiteSession:
 
     BOARD_CROP_PAD = 12      # px kept around the board quad when grabbing only the board
     BAR_CROP_PAD = 72        # px kept to the LEFT of the board: the eval bar lives there
+    # v3.23: the board capture no longer jumps back and forth.  A board covered for a moment
+    # (a dragged piece, a tooltip, the site's chooser) is kept for BOARD_GRACE_MS; a new quad
+    # replaces a good old one only when it is clearly better (QUAD_IMPROVE) or the same
+    # (QUAD_SNAP_PX); a warp that is not the board is never read.
+    BOARD_GRACE_MS = 700
+    QUAD_SNAP_PX = 3.0
+    QUAD_IMPROVE = 0.02
 
     def __init__(self, grabber, vision, *, overlay=None,
                  region: tuple[int, int, int, int] | None = None,
@@ -661,6 +668,7 @@ class LiteSession:
         self._m = None                               # cached homography of the local quad
         self._m_key = None
         self._detect_at = 0.0
+        self._lost_at = 0.0          # v3.23: when the board was first seen covered
         self._posted_fen: str | None = None
         self._over_text = ""
         self._bar_memo: tuple = (None, None)
@@ -743,13 +751,39 @@ class LiteSession:
             return
         self._crop_rect = rect
 
+    @staticmethod
+    def _quad_score(frame, quad) -> float:
+        """Checkerboard score of a quad on this frame (0..1).  Never raises."""
+        try:
+            return float(cv_board.checkerboard_score(
+                cv_board.warp_board(frame, np.asarray(quad, dtype=np.float32))))
+        except Exception:  # noqa: BLE001
+            return 0.0
+
+    def _keep_quad(self, frame) -> bool:
+        """Keep the quad we already have (the frame becomes the current one)."""
+        self._lost_at = 0.0
+        self.frame = frame
+        self._frame_off = (0, 0)
+        self._frame_prev = frame
+        self.status = "reading the board…"
+        return True
+
     def _detect(self, now: float, force: bool = False) -> bool:
         """Look for the board on a full frame. `detect_ms` between two searches.
+
+        v3.23: the search has hysteresis.  The quad we already have wins unless the new one
+        is clearly better (`QUAD_IMPROVE`), and a board covered for a moment is not dropped at
+        once (`BOARD_GRACE_MS`).  Without it every highlight, dragged piece or tooltip
+        replaced the quad with a slightly different one - the crop, the arrow and the bar
+        jumped back and forth between two positions.
 
         Returns True when a board is known afterwards.
         """
         if not force and self._detect_at and (now - self._detect_at) * 1000.0 < self.detect_ms:
             return self.quad is not None
+        if self.quad is not None and not force and self._mouse_held():
+            return True            # a piece is in the air: the picture is not the position
         frame = self.grabber.grab()
         if frame is None:
             return self.quad is not None
@@ -758,17 +792,37 @@ class LiteSession:
         self.stats["detections"] += 1
         det = cv_board.find_board(frame)
         score = float(det.get("score", 0.0))
+        new_quad = np.asarray(det["quad"], dtype=np.float32)
+
+        # v3.23: hysteresis - a good quad is not replaced by an "almost the same" one
+        if self.quad is not None:
+            old = np.asarray(self.quad, dtype=np.float32)
+            old_score = self._quad_score(frame, old)
+            if old_score >= BOARD_MIN_SCORE:
+                near = float(np.abs(old - new_quad).max()) <= self.QUAD_SNAP_PX
+                if near or score <= old_score + self.QUAD_IMPROVE:
+                    return self._keep_quad(frame)
+
         if score < BOARD_MIN_SCORE:
             if self.quad is not None:
+                # v3.23: grace - a covered board is not a lost board
+                if not self._lost_at:
+                    self._lost_at = now
+                    self.log(f"[lite] board is covered (score {score:.2f}) - keeping it")
+                    return True
+                if (now - self._lost_at) * 1000.0 < self.BOARD_GRACE_MS:
+                    return True
                 self.stats["board_lost"] += 1
                 self.log(f"[lite] board lost (score {score:.2f})")
+            self._lost_at = 0.0
             self.quad = None
             self._crop_rect = None
             self._warp = None
             self._m_key = None
             self.status = f"board not found (score {score:.2f})"
             return False
-        self.quad = np.asarray(det["quad"], dtype=np.float32)
+        self._lost_at = 0.0
+        self.quad = new_quad
         self._m_key = None
         self._warp = None
         self.frame = frame
@@ -869,6 +923,11 @@ class LiteSession:
             frame, off = self.frame, self._frame_off
             local = self._local_quad(self.quad, off)
             warp = cv_board.warp_board(frame, local, m=self._matrix(local))
+            if cv_board.checkerboard_score(warp) < BOARD_MIN_SCORE:
+                # v3.23: still not the board (covered, mid-drag): never read a garbage picture
+                # - a misread frame is what made the arrow jump to a wrong square and back
+                self.overlay.update(self.state())
+                return
 
         # v3.20.2: a change counts only once the picture has settled (a dragged piece, an
         # animation) - otherwise the engine is restarted on a position that is not on the board

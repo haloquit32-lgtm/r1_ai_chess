@@ -23,6 +23,7 @@
 Keys: Esc closes the overlay window; Ctrl+C in the console stops the loop.
 v3.21: no Stockfish at all - the move, the evaluation and the thinking time come from our own
 `boardvlm.play_net` network.  No premoves, no puzzle mode, no site widgets, no hotkeys.
+v3.23: the launcher window (Play / Update + the update progress) opens first;
 v3.22: the tray glass menu (`--no-tray` turns it off), the self-update from the GitHub
 `v*-lite` releases (`--auto-update`, `--auto-restart`, `--update-check`), and the games seen
 on screen go to the shared training dataset (`--contrib`, `--contrib-url`).
@@ -178,6 +179,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--repo", default=None, help="GitHub repo of the updates: owner/name")
     p.add_argument("--no-tray", action="store_true",
                    help="no tray icon / glass menu (the app still updates in the background)")
+    p.add_argument("--no-launcher", action="store_true",
+                   help="skip the launcher window (Play / Update) and start the overlay at once")
     p.add_argument("--update-check", action="store_true",
                    help="ask GitHub for the newest lite version, print it and exit")
     p.add_argument("--contrib", choices=["on", "off"], default="on",
@@ -346,6 +349,30 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[lite] shared training off ({e})")
             contribution, collector = None, None
 
+    # ---- v3.23: the launcher window (Play, and Update when a new version is out)
+    from boardvlm import updater_lite as UL
+    from boardvlm import tray_lite as TL
+
+    manager = UL.UpdateManager(
+        LITE_BASE, repo=a.repo,
+        auto_download=False, auto_restart=False, log=print,
+        args=(sys.argv[1:] if getattr(sys, "frozen", False) else []))
+    manager.start()                       # look for a new version right away
+
+    if not a.no_launcher:
+        from boardvlm import launcher as LN
+        if LN.LauncherWindow(LITE_VERSION, manager=manager, log=print).show() != "play":
+            manager.stop()
+            if contribution is not None:
+                try:
+                    contribution.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+            return 0
+    # after Play the command line decides: the usual background auto-update
+    manager.set_auto(download=(a.auto_update == "on"),
+                     restart=(a.auto_restart == "on") and (a.auto_update == "on"))
+
     grabber = LiteGrabber(a.region)
     vision = CnnVision()
     overlay = make_lite_overlay(a.overlay)
@@ -362,23 +389,15 @@ def main(argv: list[str] | None = None) -> int:
         collector=collector)
     overlay.attach(session)
 
-    # ---- v3.22: self-update + the tray glass menu
-    from boardvlm import tray_lite as TL
-    from boardvlm import updater_lite as UL
-
+    # ---- v3.22: self-update + the tray glass menu (the manager is the launcher's one)
     tray = None
-    manager = None
     notified = {"staged": False, "error": False}
 
     def _quit() -> None:
         _quit_all(session, overlay, tray, manager)
 
-    manager = UL.UpdateManager(
-        LITE_BASE, repo=a.repo,
-        auto_download=(a.auto_update == "on"),
-        auto_restart=(a.auto_restart == "on") and (a.auto_update == "on"),
-        busy=session.is_busy, exit_cb=_quit, log=print,
-        args=(sys.argv[1:] if getattr(sys, "frozen", False) else []))
+    manager.busy = session.is_busy
+    manager.exit_cb = _quit
 
     def _model() -> list[dict]:
         return TL.menu_items(manager.snapshot(),
