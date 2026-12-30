@@ -30,6 +30,9 @@ from . import play_net as PN
 from .contrib import user_home
 
 PARAM_NAMES = ("W1", "b1", "W2", "b2", "W3", "b3", "Wv", "bv", "Wt0", "bt0", "Wt1", "bt1")
+# v3.26: контроль времени (bullet/blitz/rapid) — отдельные массивы, форма старых не меняется
+TC_PARAM_NAMES = ("Wg", "Wc")
+ALL_PARAM_NAMES = PARAM_NAMES + TC_PARAM_NAMES      # v3.26: веса + контроль времени
 USER_WEIGHTS = "play_net_user.npz"
 MIN_POSITIONS = 24               # fewer than this is not a dataset, it is noise
 
@@ -96,7 +99,20 @@ def _meta_from(npz) -> dict:
 
 def load_params(path) -> dict:
     d = np.load(path, allow_pickle=False)
-    return {k: d[k].astype(np.float32) for k in PARAM_NAMES}
+    params = {k: d[k].astype(np.float32) for k in PARAM_NAMES}
+    names = set(d.files)
+    # v3.26: старые веса (без Wg/Wc) -> нули: контроль не влияет, поведение как раньше
+    for k in TC_PARAM_NAMES:
+        params[k] = (d[k].astype(np.float32) if k in names
+                     else np.zeros(tc_shape(k), np.float32))
+    return params
+
+
+def tc_shape(name: str) -> tuple[int, ...]:
+    """Форма массива контроля времени (v3.26): Wg -> (TC_DIM, bottleneck), Wc -> (TC_DIM, 4096)."""
+    if name == "Wg":
+        return (PN.TC_DIM, PN.TIME_BOTTLENECK)
+    return (PN.TC_DIM, PN.OUTPUT_DIM)
 
 
 def load_meta(path) -> dict:
@@ -110,7 +126,7 @@ def load_meta(path) -> dict:
 def save_params(params: dict, path, meta: dict | None = None) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    payload = {k: params[k] for k in PARAM_NAMES}
+    payload = {k: params[k] for k in ALL_PARAM_NAMES if k in params}
     for k, v in (meta or {}).items():
         payload[f"meta_{k}"] = np.array(json.dumps(v, ensure_ascii=False))
     tmp = p.with_suffix(".tmp.npz")
@@ -169,13 +185,36 @@ def records_to_samples(records, *, max_positions: int = 4000,
 
 
 # --------------------------------------------------------------------------- forward / loss
-def forward(params: dict, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def _tc_mat(tc, n: int) -> np.ndarray:
+    """(N, TC_DIM) контроль времени; None = неизвестен (нули, как у старых весов)."""
+    if tc is None:
+        return np.zeros((n, PN.TC_DIM), np.float32)
+    tc = np.asarray(tc, np.float32)
+    if tc.ndim == 1:
+        tc = tc[None, :]
+    return tc
+
+
+def _tc_weights(p: dict) -> tuple[np.ndarray, np.ndarray]:
+    """Wg / Wc с нулями по умолчанию (для словарей без контроля, v3.26)."""
+    wg = p.get("Wg")
+    if wg is None:
+        wg = np.zeros((PN.TC_DIM, PN.TIME_BOTTLENECK), np.float32)
+    wc = p.get("Wc")
+    if wc is None:
+        wc = np.zeros((PN.TC_DIM, PN.OUTPUT_DIM), np.float32)
+    return wg, wc
+
+
+def forward(params: dict, x: np.ndarray, tc=None) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     h1 = np.maximum(x @ params["W1"] + params["b1"], 0.0)
     h2 = np.maximum(h1 @ params["W2"] + params["b2"], 0.0)
     logits = h2 @ params["W3"] + params["b3"]
     value = np.tanh((h2 @ params["Wv"] + params["bv"]).reshape(-1))
-    th = np.maximum(h2 @ params["Wt0"] + params["bt0"], 0.0)
-    tlog = th @ params["Wt1"] + params["bt1"]
+    tcm = _tc_mat(tc, x.shape[0])
+    wg, wc = _tc_weights(params)
+    th = np.maximum(h2 @ params["Wt0"] + params["bt0"] + tcm @ wg, 0.0)
+    tlog = th @ params["Wt1"] + params["bt1"] + tcm @ wc
     return logits, value, tlog
 
 
@@ -193,7 +232,7 @@ def cross_entropy(params: dict, x: np.ndarray, y: np.ndarray) -> float:
 
 
 def loss_and_grads(params: dict, x: np.ndarray, y: np.ndarray, v_tgt: np.ndarray,
-                   t_tgt: np.ndarray, lam_v: float = 0.5, lam_t: float = 0.15):
+                   t_tgt: np.ndarray, lam_v: float = 0.5, lam_t: float = 0.15, tc=None):
     """The same loss the full trainer uses: CE (policy) + MSE (value) + MSE (time)."""
     B = x.shape[0]
     p = params
@@ -202,9 +241,11 @@ def loss_and_grads(params: dict, x: np.ndarray, y: np.ndarray, v_tgt: np.ndarray
     logits = h2 @ p["W3"] + p["b3"]
     vpre = (h2 @ p["Wv"] + p["bv"]).reshape(-1)
     value = np.tanh(vpre)
-    tpre = h2 @ p["Wt0"] + p["bt0"]
+    tcm = _tc_mat(tc, B)
+    wg, wc = _tc_weights(p)
+    tpre = h2 @ p["Wt0"] + p["bt0"] + tcm @ wg
     th = np.maximum(tpre, 0.0)
-    tlog = th @ p["Wt1"] + p["bt1"]
+    tlog = th @ p["Wt1"] + p["bt1"] + tcm @ wc
 
     # ---- policy
     sm = _softmax_rows(logits)
@@ -242,6 +283,8 @@ def loss_and_grads(params: dict, x: np.ndarray, y: np.ndarray, v_tgt: np.ndarray
     dpre = dth * (tpre > 0)
     g["Wt0"] = h2.T @ dpre
     g["bt0"] = dpre.sum(0)
+    g["Wg"] = tcm.T @ dpre                # v3.26: контроль -> сдвиг узкого слоя
+    g["Wc"] = tcm.T @ dtlog               # v3.26: контроль -> сдвиг log1p(секунд)
     dh2 = dh2 + dpre @ p["Wt0"].T
 
     g["Wv"] = h2.T @ dvpre[:, None]
@@ -260,9 +303,13 @@ def loss_and_grads(params: dict, x: np.ndarray, y: np.ndarray, v_tgt: np.ndarray
 
 def _adam_step(params: dict, grads: dict, state: dict, lr: float, step: int,
                b1: float = 0.9, b2: float = 0.999, eps: float = 1e-8) -> None:
-    for name in PARAM_NAMES:
+    for name in ALL_PARAM_NAMES:
+        if name not in grads or name not in params:
+            continue
         p = params[name]
         g = grads[name]
+        if name not in state:
+            state[name] = (np.zeros_like(p), np.zeros_like(p))
         m, v = state[name]
         m *= b1
         m += (1 - b1) * g

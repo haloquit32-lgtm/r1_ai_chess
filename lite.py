@@ -27,6 +27,10 @@ v3.24: the launcher also trains the engine - "Train engine" pulls the games of t
 pool this device has not had yet (the same pool for everybody, never a repeat per device)
 and fine-tunes our play network on them.  v3.24.1: the tray icon opens that same launcher
 window instead of the old glass menu, and the training is always available.
+v3.26: the predicted thinking time depends on the time control you play (`--tc bullet|blitz|
+rapid`, default blitz; `--tc-base 180` for an exact base): the same position is "thought"
+about 1.7 s in bullet, 4.7 s in blitz and 9.5 s in rapid, while the move and the evaluation
+stay exactly the same.  The network was retrained on 100 000 human games of ~1800 Elo.
 v3.25: the "Train engine" button is gone - the model is trained offline and published; the app
 downloads the newest published weights itself (`--engine-sync on`) and swaps the brain while
 it runs.  The update progress block sits inside the slot and the launcher is dragged by the
@@ -155,6 +159,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--play", action="store_true",
                    help="auto-play: make MY moves with the mouse - after the thinking time the "
                         "network predicts, along a human-like cursor path")
+    p.add_argument("--tc", choices=["bullet", "blitz", "rapid"], default="blitz",
+                   help="v3.26: контроль времени, в который ты играешь - от него зависит "
+                        "предсказанное время хода (bullet/blitz/rapid; default blitz)")
+    p.add_argument("--tc-base", type=float, default=0.0,
+                   help="v3.26: база контроля в секундах, напр. 180 для 3+0 (0 = по классу)")
     p.add_argument("--play-time", type=float, default=1.0,
                    help="scale of the predicted thinking time (1.0 = as the network says)")
     p.add_argument("--play-seed", type=int, default=None,
@@ -242,7 +251,7 @@ def run_once(a) -> int:
         print("[lite] game over - no move to suggest")
         return 0
     net = PlayNet(a.weights)
-    res = net.analyse(board, k=3)
+    res = net.analyse(board, k=3, tc=a.tc, tc_base=a.tc_base)   # v3.26: время от контроля
     best = res.get("uci")
     if not best:
         print("[lite] the network returned no move")
@@ -412,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
         detect_ms=a.detect_ms,
         poll_ms=a.poll_ms, idle_poll_ms=a.idle_poll_ms, side=a.side, settle_ms=a.settle_ms,
         play=a.play, play_mouse=play_mouse, play_time=a.play_time, play_seed=seed,
-        collector=collector)
+        collector=collector, tc=a.tc, tc_base=a.tc_base)
     overlay.attach(session)
 
     # ---- v3.25: new published weights while the app runs (swapped in place, no restart)

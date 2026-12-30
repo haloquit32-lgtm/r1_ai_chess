@@ -58,10 +58,14 @@ _last_req = [0.0]
 _seen: set[str] = set()          # game ids already saved (a game appears in both archives)
 
 
-def _throttle(min_gap: float = 0.25) -> None:
-    """Global request pacing (~4 req/s): chess.com is public, stay polite."""
+_MIN_GAP = [0.25]            # v3.26: настраиваемая пауза между запросами (--min-gap)
+
+
+def _throttle(min_gap: float | None = None) -> None:
+    """Global request pacing: chess.com is public, stay polite."""
+    gap = _MIN_GAP[0] if min_gap is None else min_gap
     with _lock:
-        wait = _last_req[0] + min_gap - time.time()
+        wait = _last_req[0] + gap - time.time()
         if wait > 0:
             time.sleep(wait)
         _last_req[0] = time.time()
@@ -129,13 +133,15 @@ def opening_tag(sans: list[str] | None) -> str | None:
 
 
 # --------------------------------------------------------------------------- games
-def game_row(g: dict, elo_lo: int, elo_hi: int) -> dict | None:
+def game_row(g: dict, elo_lo: int, elo_hi: int,
+             time_classes: tuple[str, ...] = ("blitz", "rapid"),
+             any_opening: bool = False) -> dict | None:
     """One saved game record, or None when the game does not pass the filters."""
     if not isinstance(g, dict):
         return None
     if not g.get("rated", True) or (g.get("rules") or "chess") != "chess":
         return None
-    if g.get("time_class") not in ("blitz", "rapid"):
+    if g.get("time_class") not in time_classes:
         return None
     pgn = g.get("pgn") or ""
     if "%clk" not in pgn:                       # no clocks -> no thinking-time labels
@@ -149,16 +155,20 @@ def game_row(g: dict, elo_lo: int, elo_hi: int) -> dict | None:
         return None
     tag = opening_tag(_first_sans(pgn))
     if tag is None:
-        return None
+        if not any_opening:
+            return None
+        tag = "any"                     # v3.26: любые дебюты (для головы времени)
     return {"pgn": pgn, "white_elo": w_elo, "black_elo": b_elo,
             "time_class": g.get("time_class"), "opening": tag,
             "uuid": g.get("uuid") or g.get("url") or ""}
 
 
-def player_rating(stats: dict) -> int | None:
-    """The rating closest to our band: blitz first, then rapid."""
+def player_rating(stats: dict, time_classes: tuple[str, ...] = ("blitz", "rapid")) -> int | None:
+    """The rating closest to our band: blitz first, then rapid (bullet if asked)."""
     best = None
-    for key in ("chess_blitz", "chess_rapid"):
+    keys = [k for k, name in (("chess_blitz", "blitz"), ("chess_rapid", "rapid"),
+                              ("chess_bullet", "bullet")) if name in time_classes]
+    for key in keys:
         r = ((stats.get(key) or {}).get("last") or {}).get("rating")
         if r:
             best = int(r) if best is None else best
@@ -184,12 +194,13 @@ def archives_of(username: str, months: int) -> list[str]:
 
 
 def worker(username: str, months: int, elo_lo: int, elo_hi: int,
-           per_user: int = 60) -> list[dict]:
+           per_user: int = 60, time_classes: tuple[str, ...] = ("blitz", "rapid"),
+           any_opening: bool = False) -> list[dict]:
     """All filtered games of one player (cheap rating check first)."""
     stats = get_json(f"{API}/player/{username.lower()}/stats")
     if not isinstance(stats, dict):
         return []
-    rating = player_rating(stats)
+    rating = player_rating(stats, time_classes)
     if rating is None or not (elo_lo - 150 <= rating <= elo_hi + 150):
         return []                     # far from the band: skip the archives entirely
     rows: list[dict] = []
@@ -198,7 +209,7 @@ def worker(username: str, months: int, elo_lo: int, elo_hi: int,
         if not isinstance(d, dict):
             continue
         for g in d.get("games") or []:
-            row = game_row(g, elo_lo, elo_hi)
+            row = game_row(g, elo_lo, elo_hi, time_classes, any_opening)
             if row is None:
                 continue
             key = row.get("uuid") or ""
@@ -224,10 +235,19 @@ def main() -> int:
     ap.add_argument("--elo-lo", type=int, default=1650)
     ap.add_argument("--elo-hi", type=int, default=1950)
     ap.add_argument("--workers", type=int, default=4)
+    ap.add_argument("--min-gap", type=float, default=0.25,
+                    help="пауза между запросами к API, с (0.25 ~ 4 запроса/с; меньше = быстрее, "
+                         "но риск 429)")
+    ap.add_argument("--any-opening", action="store_true",
+                    help="v3.26: брать любые дебюты (по умолчанию только репертуар)")
+    ap.add_argument("--time-classes", default="blitz,rapid",
+                    help="какие контроли брать: blitz,rapid,bullet (v3.26: пуля тоже)")
     ap.add_argument("--per-user", type=int, default=60,
                     help="max games taken from one player (default 60)")
     ap.add_argument("--max-users", type=int, default=0, help="0 = until the target is reached")
     a = ap.parse_args()
+    _MIN_GAP[0] = max(0.02, float(a.min_gap))
+    tc = tuple(x.strip() for x in a.time_classes.split(",") if x.strip())
 
     os.makedirs(os.path.dirname(a.out) or ".", exist_ok=True)
     state_path = a.out + ".state.json"
@@ -267,7 +287,7 @@ def main() -> int:
                     if u.lower() in done:
                         continue
                     done.add(u.lower())
-                    return u, ex.submit(worker, u, a.months, a.elo_lo, a.elo_hi, a.per_user)
+                    return u, ex.submit(worker, u, a.months, a.elo_lo, a.elo_hi, a.per_user, tc, a.any_opening)
                 return None
             for _ in range(max(1, a.workers) * 2):
                 r = submit_next()

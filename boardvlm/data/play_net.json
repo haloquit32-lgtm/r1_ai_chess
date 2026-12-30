@@ -1,9 +1,9 @@
 {
-  "version": "play-net-1",
-  "sha256": "4da65f40db03650fb08860eac1266602fe7e92de327e48a17d6a79a4e4a3c4e8",
-  "size": 2821468,
-  "updated": "2026-12-30T04:44:25Z",
-  "games": 3029,
-  "val_top1": 0.2223,
-  "val_top3": 0.423
+  "version": "play-net-2",
+  "sha256": "f413b5a696fc243d3eb1b43f0a108c55c3bea8bc3f7dfcf21509ad8567dc73bf",
+  "size": 5546238,
+  "updated": "2026-12-30T20:56:41Z",
+  "games": 125325,
+  "val_top1": 0.2059,
+  "val_top3": 0.3825
 }

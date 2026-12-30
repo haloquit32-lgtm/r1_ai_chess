@@ -42,6 +42,17 @@ OUTPUT_DIM = 4096                 # from_square * 64 + to_square
 HIDDEN = 256
 TIME_BOTTLENECK = 32
 WEIGHTS_NAME = "play_net.npz"
+# v3.26: the thinking time depends on the time control (bullet / blitz / rapid).
+# The control enters the time head through two ADDITIONAL arrays, so the shape of the
+# original 12 arrays never changes and an older app simply ignores them:
+#   Wg (TC_DIM, TIME_BOTTLENECK)  bias of the time bottleneck -> position-dependent shift
+#   Wc (TC_DIM, OUTPUT_DIM)       direct shift of log1p(seconds) -> class-wide shift
+# With no such arrays in the npz (or an unknown control) the time head behaves exactly
+# as it did before v3.26.
+TC_DIM = 4
+TIME_CLASSES = ("bullet", "blitz", "rapid")
+TC_EXTRA_KEYS = ("Wg", "Wc")       # optional arrays, v3.26+
+TC_BASE_REF = 900.0                # seconds: log1p(base) is scaled to 0..1 by this
 
 # the Lichess win-probability curve the eval bar uses (the same K as lite.EVAL_BAR_K)
 WIN_K = 0.00368208
@@ -131,6 +142,20 @@ def pack_board(board: chess.Board) -> tuple[np.ndarray, np.ndarray]:
     return pieces, flags
 
 
+def encode_tc(time_class: str | None = None, base_s: float = 0.0) -> np.ndarray:
+    """v3.26: time-control features for the time head -> float32[TC_DIM].
+
+    [is_bullet, is_blitz, is_rapid, log1p(base_seconds) / log1p(TC_BASE_REF)].
+    Unknown control -> all zeros (the head then predicts as the old model did).
+    """
+    v = np.zeros(TC_DIM, np.float32)
+    tc = (time_class or "").strip().lower()
+    if tc in TIME_CLASSES:
+        v[TIME_CLASSES.index(tc)] = 1.0
+        v[3] = float(math.log1p(max(0.0, float(base_s or 0.0))) / math.log1p(TC_BASE_REF))
+    return v
+
+
 def encode_board(board: chess.Board) -> np.ndarray:
     """float32 vector (INPUT_DIM,) for one position."""
     pieces, flags = pack_board(board)
@@ -202,6 +227,13 @@ class PlayNet:
         self.bt0 = d["bt0"].astype(np.float32)
         self.Wt1 = d["Wt1"].astype(np.float32)
         self.bt1 = d["bt1"].astype(np.float32)
+        # v3.26: контроль времени.  Нет массивов в файле -> нули (старое поведение).
+        self.Wg = (d["Wg"].astype(np.float32) if "Wg" in d.files
+                   else np.zeros((TC_DIM, TIME_BOTTLENECK), np.float32))
+        self.Wc = (d["Wc"].astype(np.float32) if "Wc" in d.files
+                   else np.zeros((TC_DIM, OUTPUT_DIM), np.float32))
+        # знает ли модель контроль вообще (v3.25-веса: Wg/Wc = 0 -> не знает)
+        self.knows_tc = bool(np.abs(self.Wg).max() > 0.0 or np.abs(self.Wc).max() > 0.0)
         self.meta: dict = {}
         for k in d.files:
             if k.startswith("meta_"):
@@ -211,6 +243,15 @@ class PlayNet:
                     self.meta[k[5:]] = str(d[k])
         if int(self.W1.shape[0]) != INPUT_DIM:
             raise ValueError(f"weights expect {self.W1.shape[0]} features, the code has {INPUT_DIM}")
+        # v3.26: необязательный калибровочный множитель времени по классу (meta.time_scale)
+        self.time_scale: dict[str, float] = {}
+        ts = self.meta.get("time_scale")
+        if isinstance(ts, dict):
+            for k, v in ts.items():
+                try:
+                    self.time_scale[str(k)] = float(v)
+                except (TypeError, ValueError):
+                    pass
 
     @staticmethod
     def default_path() -> str:
@@ -223,20 +264,37 @@ class PlayNet:
         return os.path.join(here, "data", WEIGHTS_NAME)
 
     # ------------------------------------------------------------------ forward
-    def forward(self, x: np.ndarray) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    def forward(self, x: np.ndarray, tc: np.ndarray | None = None
+                ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """x: (N, INPUT_DIM) -> (policy logits (N, 4096), white value (N,) in [-1, 1],
-        time logits (N, 4096) = log1p(seconds))."""
+        time logits (N, 4096) = log1p(seconds)).
+
+        tc: (N, TC_DIM) time-control features (v3.26); None = неизвестно (нули).
+        Контроль времени влияет ТОЛЬКО на голову времени, ход и оценка от него не зависят.
+        """
         h1 = np.maximum(x @ self.W1 + self.b1, 0.0)
         h2 = np.maximum(h1 @ self.W2 + self.b2, 0.0)
         logits = h2 @ self.W3 + self.b3
         value = np.tanh((h2 @ self.Wv + self.bv).reshape(-1))
-        th = np.maximum(h2 @ self.Wt0 + self.bt0, 0.0)
-        tlog = th @ self.Wt1 + self.bt1
+        if tc is None:
+            tc = np.zeros((x.shape[0], TC_DIM), np.float32)
+        elif tc.ndim == 1:
+            tc = tc[None, :]
+        tc = tc.astype(np.float32, copy=False)
+        th = np.maximum(h2 @ self.Wt0 + self.bt0 + tc @ self.Wg, 0.0)
+        tlog = th @ self.Wt1 + self.bt1 + tc @ self.Wc
         return logits, value, tlog
+
+    def tc_scale(self, tc: str | None) -> float:
+        """v3.26: калибровочный множитель времени для класса контроля (1.0 по умолчанию)."""
+        if not isinstance(tc, str) or not self.knows_tc:
+            return 1.0
+        return float(self.time_scale.get(tc, 1.0))
 
     # ------------------------------------------------------------------ inference
     def analyse(self, board: chess.Board, k: int = 3, temperature: float = 1.0,
-                rng: np.random.Generator | None = None, repertoire: bool = True) -> dict:
+                rng: np.random.Generator | None = None, repertoire: bool = True,
+                tc: np.ndarray | str | None = None, tc_base: float = 0.0) -> dict:
         """Pick the human-like move for `board`.
 
         Returns {"uci", "san", "prob", "win_share", "cp", "time_s", "top": [...], "legal_count"}
@@ -258,7 +316,11 @@ class PlayNet:
                 if picked:                       # an empty pick would mean a bad repertoire entry
                     legal = picked
         x = encode_board(board)[None, :]
-        logits, value, tlog = self.forward(x)
+        if isinstance(tc, str) or tc is None:
+            tc_vec = encode_tc(tc, tc_base)[None, :]
+        else:
+            tc_vec = np.asarray(tc, np.float32).reshape(1, -1)
+        logits, value, tlog = self.forward(x, tc_vec)
         logits = logits[0]
         value = float(value[0])
 
@@ -303,7 +365,9 @@ class PlayNet:
 
         share = float(min(1.0, max(0.0, (value + 1.0) / 2.0)))    # white win probability
         tv = float(tlog[0, int(idxs[pick_pos])])
-        time_s = float(math.expm1(tv) if tv > 0 else 0.0)
+        # v3.26: среднее время по классу контроля (time_scale из meta; для старых весов 1.0)
+        time_s = float(math.expm1(tv) if tv > 0 else 0.0) * self.tc_scale(
+            tc if isinstance(tc, str) else None)
         return {
             "uci": chosen["uci"], "san": chosen["san"], "prob": float(chosen["prob"]),
             "win_share": share, "cp": float(share_to_cp(share)),
@@ -311,16 +375,19 @@ class PlayNet:
             "top": top, "legal_count": len(legal),
         }
 
-    def think_time(self, board: chess.Board, uci: str | None = None) -> float:
+    def think_time(self, board: chess.Board, uci: str | None = None,
+                   tc: np.ndarray | str | None = None, tc_base: float = 0.0) -> float:
         """Predicted seconds a person spends before `uci` (default: the network's own move)."""
         if uci is None:
-            res = self.analyse(board, k=1)
+            res = self.analyse(board, k=1, tc=tc, tc_base=tc_base)
             return float(res["time_s"])
         try:
             mv = chess.Move.from_uci(uci)
         except ValueError:
             return 0.0
         x = encode_board(board)[None, :]
-        _, _, tlog = self.forward(x)
+        tc_vec = encode_tc(tc if isinstance(tc, str) or tc is None else None, tc_base)
+        _, _, tlog = self.forward(x, tc_vec[None, :])
         v = float(tlog[0, move_index(mv)])
-        return float(max(0.0, min(60.0, math.expm1(v) if v > 0 else 0.0)))
+        scale = self.tc_scale(tc if isinstance(tc, str) else None)
+        return float(max(0.0, min(60.0, (math.expm1(v) * scale) if v > 0 else 0.0)))

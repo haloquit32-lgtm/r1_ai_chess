@@ -18,6 +18,10 @@ data/human/*.state.json
 data/human/cache/
 data/human/*.log
 
+# v3.26: кэш позиций (tools/prepare_tc_dataset.py) и локальные результаты обучения
+data/tc_cache.npz
+out/
+
 # Test output
 tests/out/
 

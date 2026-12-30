@@ -55,8 +55,8 @@ START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 # v3.20.2: the lite build has its OWN version line - a lite fix is published without touching
 # boardvlm/version.py (the main build's version) or version.txt (the main app's updater).
 LITE_SUFFIX = "-lite"
-LITE_BASE = "3.25.0"
-LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.25.0-lite", tag v3.25.0-lite
+LITE_BASE = "3.26.0"
+LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.26.0-lite", tag v3.26.0-lite
 
 # The arrow colours of the main build (v3.7): your move is vivid blue, the opponent's lighter
 ARROW_HEX = "#2f7df6"
@@ -542,7 +542,8 @@ class LiteBrain:
          "win_share": 0..1, "think_s": seconds, "top": [...]}
     """
 
-    def __init__(self, weights: str | None = None, log=print, prefer_user: bool = True):
+    def __init__(self, weights: str | None = None, log=print, prefer_user: bool = True,
+                 tc: str | None = None, tc_base: float = 0.0):
         from .play_net import PlayNet          # the lite build's own engine (v3.21)
         # v3.22: the locally adapted weights (online_learn) win over the bundled ones when
         # they exist - that is the "learning from the games this device saw" part
@@ -555,6 +556,10 @@ class LiteBrain:
         self.net = PlayNet(weights)
         self.path = self.net.path
         self.log = log
+        # v3.26: контроль времени, в который играет человек: bullet / blitz / rapid.
+        # От него зависит только предсказанное время хода (не сам ход и не оценка).
+        self.tc = tc
+        self.tc_base = float(tc_base or 0.0)
         self.info: dict | None = None
         self.fen: str | None = None
         self.calls = 0
@@ -565,7 +570,7 @@ class LiteBrain:
         """Analyse a position: the human policy move + the eval + the predicted think time."""
         t0 = time.perf_counter()
         try:
-            res = self.net.analyse(board, k=3)
+            res = self.net.analyse(board, k=3, tc=self.tc, tc_base=self.tc_base)
         except Exception as e:  # noqa: BLE001 - a bad read must never kill the loop
             self.errors += 1
             self.log(f"[lite] brain error: {e}")
@@ -616,7 +621,8 @@ class LiteSession:
                  side: str | None = None, settle_ms: int = SETTLE_MS,
                  mouse_down=None,
                  play: bool = False, play_mouse=None, play_time: float = 1.0,
-                 play_seed: int = 0, play_sleep=None, collector=None, log=print):
+                 play_seed: int = 0, play_sleep=None, collector=None, log=print,
+                 tc: str | None = None, tc_base: float = 0.0):
         self.grabber = grabber
         self.vision = vision
         self.overlay = overlay if overlay is not None else NullOverlay(log=log)
@@ -634,7 +640,8 @@ class LiteSession:
 
         self.tracker = LiteTracker()
         # v3.21: the analyser is our own play network - Stockfish is gone from the lite build
-        self.brain = brain if brain is not None else LiteBrain(weights, log=log)
+        self.brain = brain if brain is not None else LiteBrain(
+            weights, log=log, tc=tc, tc_base=tc_base)
         self.engine = self.brain                # the name the rest of this class uses
         self._engine_own = False
 

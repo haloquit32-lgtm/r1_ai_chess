@@ -3,6 +3,82 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.26.0 lite — the thinking time depends on the time control (bullet / blitz / rapid)
+
+Before this version the time head answered "how long does a person think here" without
+knowing **what** you are playing: the same position got the same time in bullet and in
+rapid. Now the control is an input of the time head (`--tc bullet|blitz|rapid`, default
+`blitz`; `--tc-base 180` if you want to name the exact base in seconds), and the answer is
+a different number for every class — while the **move and the evaluation stay identical**
+(the control never enters the policy or the value head).
+
+Release: tag **`v3.26.0-lite`**; weights **`play-net-2`**, published to
+`boardvlm/data/play_net.npz` and picked up by the running app (`engine_sync`, no new exe).
+
+### The data: 100 000 human games instead of 3 000
+
+| | v3.25 (`play-net-1`) | v3.26 (`play-net-2`) |
+|---|---|---|
+| games | 3 029 (chess.com) | **125 325** (100 000 Lichess dump + 25 325 chess.com) |
+| positions | 222 522 | **320 000** (300 000 train + 20 000 held out) |
+| Elo of both players | 1650–1950 | 1650–1950 (average 1787) |
+| time classes | blitz + rapid | **bullet 30 032 / blitz 54 080 / rapid 15 888** |
+| clocks (`%clk`) | blitz, rapid | **100 % of positions** |
+
+`tools/fetch_lichess_dump.py` streams the open monthly Lichess PGN dump
+(`database.lichess.org`), keeps the games where **both** players are in 1650–1950, the clock
+comments are present and the base is a known class, and stops as soon as 100 000 games are
+collected (30 s, 240 MB). `tools/prepare_tc_dataset.py` turns the PGNs into a compact npz
+cache (300 000 positions, uniform reservoir sample over all games, ~7 MB) so training does
+not re-parse PGN every time.
+
+Human average time per move in that data — the thing the head is asked to reproduce:
+
+| control | average | median |
+|---|---|---|
+| bullet | 1.65 s | 1.00 s |
+| blitz | 4.68 s | 2.20 s |
+| rapid | 9.44 s | 5.00 s |
+
+### What the trained head answers now
+
+| control | v3.25 | v3.26 | after calibration | real average |
+|---|---|---|---|---|
+| bullet | 3.63 s | 1.19 s | **1.68 s** | 1.65 s |
+| blitz | 3.63 s | 2.95 s | **4.69 s** | 4.68 s |
+| rapid | 3.63 s | 5.59 s | **9.50 s** | 9.44 s |
+
+Same position, three controls: the move is the same, the win share is the same to 1e-6, the
+time differs 5x. Held-out games (never seen by either model): CE **4.19 -> 3.56**, top-1
+**18.8 % -> 20.6 %**, top-3 35.4 % -> 38.2 %, median time error 1.86 s -> 1.24 s.
+
+* the head learns MSE in `log1p(seconds)`, so `expm1(prediction)` is closer to the median
+  than to the mean. The trainer measures the ratio **true mean / predicted mean** per class
+  on the held-out games and stores it in `meta.time_scale` (bullet x1.41, blitz x1.59,
+  rapid x1.70); `PlayNet.analyse` applies it, so the **average** the app shows matches the
+  average a 1800 player really spends;
+* **the 12 original arrays keep their shapes** (`Wt0` is still 256x32). The control lives in
+  two additional arrays: `Wg` (4x32, bias of the time bottleneck — the shift depends on the
+  position) and `Wc` (4x4096, direct shift of `log1p(seconds)`). An older build that
+  downloads these weights simply ignores them and keeps working; a new build that loads the
+  old weights zero-fills them and behaves exactly as before (`knows_tc=False` — the
+  calibration is then not applied either);
+* `online_learn` (the on-device fine-tuner) sees the same change: `load_params` zero-fills
+  the missing arrays, `loss_and_grads` returns gradients for `Wg`/`Wc`, `_adam_step`
+  iterates `ALL_PARAM_NAMES` (it used to walk `PARAM_NAMES` only and silently skipped the
+  new weights — the first training run learned nothing because of that).
+
+### Usage
+
+```bash
+python lite.py --tc bullet            # 1+0 / 2+1: the app "thinks" ~1.7 s a move
+python lite.py --tc blitz             # 3+0 .. 5+5 (default): ~4.7 s
+python lite.py --tc rapid --tc-base 600   # 10+0: ~9.5 s
+```
+
+`LiteSession(tc=...)` / `LiteBrain(tc=...)` take the same argument; without it the model
+answers as an "average" player of the whole dataset.
+
 ## v3.21.0 lite — no Stockfish: our own network plays like a 1800 human, and a human mouse
 
 The lite build has **no Stockfish at all** now (no binary, no process, no `go infinite`).
