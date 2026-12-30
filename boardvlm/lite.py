@@ -1,4 +1,4 @@
-"""v3.21.0-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
+"""v3.22.0-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
 
 What is kept (the stable part, the same code/geometry as the main build):
   * board detection  - `cv_board.find_board` (contour + mask passes, pattern fallback);
@@ -17,10 +17,13 @@ What is kept (the stable part, the same code/geometry as the main build):
     the wait is the network's think time, the path is a curve with a changing speed
     (`human_mouse`).
 
-What is left out on purpose: auto-play, premoves, puzzle mode, the site's widgets (promotion
-chooser / Next button), hotkeys, tray, self-update, the arrows reader and the thought stream.
-The import graph is only cv_board + synth + cnn_vision + arrow_style + think + engine - this
-module never imports `boardvlm.live`.
+What is left out on purpose: premoves, puzzle mode, the site's widgets (promotion chooser /
+Next button), hotkeys, the arrows reader and the thought stream.  v3.22 adds two optional
+pieces next to the loop: the tray glass menu (`tray_lite`) and the self-update
+(`updater_lite`); the games seen on screen go to the shared dataset (`contrib` +
+`online_learn`), and this module only calls `collector.observe()/finish()` on them.
+The import graph is only cv_board + synth + cnn_vision + arrow_style + think + play_net +
+human_mouse - this module never imports `boardvlm.live`.
 
 Optimisations:
   * the screen is grabbed as the board crop once the quad is known (`grab_rect`, ~2 MB instead
@@ -52,8 +55,8 @@ START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 # v3.20.2: the lite build has its OWN version line - a lite fix is published without touching
 # boardvlm/version.py (the main build's version) or version.txt (the main app's updater).
 LITE_SUFFIX = "-lite"
-LITE_BASE = "3.21.0"
-LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.21.0-lite", tag v3.21.0-lite
+LITE_BASE = "3.22.0"
+LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.22.0-lite", tag v3.22.0-lite
 
 # The arrow colours of the main build (v3.7): your move is vivid blue, the opponent's lighter
 ARROW_HEX = "#2f7df6"
@@ -159,6 +162,23 @@ def board_problems(board: chess.Board | None) -> list[str]:
     except Exception:  # noqa: BLE001
         flags = ["position check failed"]
     return [_PROBLEM_EN.get(f, f) for f in flags]
+
+
+def board_result(board: chess.Board | None) -> str:
+    """'1-0' / '0-1' / '1/2-1/2' for a finished board, '*' when the game is still on.
+
+    Used for the training record: the result is what teaches the value head (the bar).
+    """
+    if board is None:
+        return "*"
+    try:
+        if board.is_checkmate():
+            return "0-1" if board.turn == chess.WHITE else "1-0"
+        if board.is_stalemate() or board.is_insufficient_material():
+            return "1/2-1/2"
+    except Exception:  # noqa: BLE001
+        pass
+    return "*"
 
 
 def infer_castling_rights(board: chess.Board) -> str:
@@ -522,8 +542,16 @@ class LiteBrain:
          "win_share": 0..1, "think_s": seconds, "top": [...]}
     """
 
-    def __init__(self, weights: str | None = None, log=print):
+    def __init__(self, weights: str | None = None, log=print, prefer_user: bool = True):
         from .play_net import PlayNet          # the lite build's own engine (v3.21)
+        # v3.22: the locally adapted weights (online_learn) win over the bundled ones when
+        # they exist - that is the "learning from the games this device saw" part
+        if weights is None and prefer_user:
+            try:
+                from .online_learn import resolve_weights
+                weights = resolve_weights(None)
+            except Exception:  # noqa: BLE001 - a broken user file never stops the app
+                weights = None
         self.net = PlayNet(weights)
         self.path = self.net.path
         self.log = log
@@ -581,7 +609,7 @@ class LiteSession:
                  side: str | None = None, settle_ms: int = SETTLE_MS,
                  mouse_down=None,
                  play: bool = False, play_mouse=None, play_time: float = 1.0,
-                 play_seed: int = 0, play_sleep=None, log=print):
+                 play_seed: int = 0, play_sleep=None, collector=None, log=print):
         self.grabber = grabber
         self.vision = vision
         self.overlay = overlay if overlay is not None else NullOverlay(log=log)
@@ -604,6 +632,8 @@ class LiteSession:
         self._engine_own = False
 
         self.done = False
+        # v3.22: the games seen on screen go into the shared dataset (`contrib.Collector`)
+        self.collector = collector
         self.stats = {"frames": 0, "detections": 0, "reads": 0, "changes": 0,
                       "analyses": 0, "board_lost": 0, "plays": 0}
         # v3.21: auto-play - my own move, dragged by the mouse the way a person would
@@ -882,6 +912,12 @@ class LiteSession:
             return
         self.stats["changes"] += 1
         self._idle_since = time.time()
+        if self.collector is not None:
+            try:
+                self.collector.observe(board, self.tracker.last_move_san,
+                                       now=time.perf_counter())
+            except Exception as e:  # noqa: BLE001 - collecting must never break the loop
+                self.log(f"[contrib] observe: {e}")
         self._post(board)
 
     def _post(self, board: chess.Board) -> None:
@@ -896,6 +932,11 @@ class LiteSession:
             self._over_text = self._game_result(board)
             self.status = self._over_text
             self.log(f"[lite] {self._over_text}")
+            if self.collector is not None:
+                try:
+                    self.collector.finish(board_result(board))
+                except Exception as e:  # noqa: BLE001
+                    self.log(f"[contrib] finish: {e}")
             return
         self._over_text = ""
         if self.engine is None:
@@ -919,6 +960,14 @@ class LiteSession:
             return think.game_result(board, self.my_side or self._bottom_side())
         except Exception:  # noqa: BLE001
             return "game over"
+
+    def is_busy(self, idle_s: float = 6.0) -> bool:
+        """True while a game looks live (the board changed within `idle_s` seconds).
+
+        The updater asks this before restarting: a restart in the middle of a game would
+        lose the position and the auto-play plan.
+        """
+        return bool(self._idle_since) and (time.time() - float(self._idle_since)) < float(idle_s)
 
     # -- state ------------------------------------------------------------------
     def _bottom_side(self) -> str:
@@ -1097,6 +1146,8 @@ class LiteSession:
             return False
         self.log(f"[play] {uci}: dragged in {res['duration_ms']:.0f} ms "
                  f"({len(res['points'])} points)")
+        if self.collector is not None:
+            self.collector.mark_auto_move()      # the wait was the net's, not a human's
         return True
 
     def state(self) -> dict:

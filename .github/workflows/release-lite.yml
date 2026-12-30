@@ -2,7 +2,7 @@ name: release-lite
 
 # Builds the Windows exe of chess-vlm lite (the evaluation bar + the best-move arrow, nothing
 # else) and publishes a GitHub Release.
-# Trigger: push a tag like v3.21.0-lite  (git tag v3.21.0-lite && git push origin v3.21.0-lite)
+# Trigger: push a tag like v3.22.0-lite  (git tag v3.22.0-lite && git push origin v3.22.0-lite)
 # v3.20.2: the tag is v<LITE_VERSION from boardvlm/lite.py> - the lite build has its own
 # version line, so a lite fix is published without bumping the main build's version.
 on:
@@ -63,6 +63,7 @@ jobs:
         run: |
           python tests/test_lite.py
           python tests/test_v321.py
+          python tests/test_v322.py
 
       - name: Build lite exe (PyInstaller)
         shell: pwsh
@@ -103,7 +104,11 @@ jobs:
           if (-not (Get-ChildItem "dist/ChessVLM-Lite" -Recurse -Filter "play_net.npz" -ErrorAction SilentlyContinue)) {
             throw "play_net.npz (our play network) is missing from the lite bundle"
           }
-          Write-Host "bundle OK: no Stockfish, play_net.npz present"
+          # v3.22: the signature filter of the shared training dataset ships with the exe
+          if (-not (Get-ChildItem "dist/ChessVLM-Lite" -Recurse -Filter "contrib_bloom.bin" -ErrorAction SilentlyContinue)) {
+            throw "contrib_bloom.bin (the shared-dataset filter) is missing from the lite bundle"
+          }
+          Write-Host "bundle OK: no Stockfish, play_net.npz + contrib_bloom.bin present"
 
       - name: Put the shortcut icon next to the exe
         shell: pwsh

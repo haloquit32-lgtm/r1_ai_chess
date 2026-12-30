@@ -23,6 +23,9 @@
 Keys: Esc closes the overlay window; Ctrl+C in the console stops the loop.
 v3.21: no Stockfish at all - the move, the evaluation and the thinking time come from our own
 `boardvlm.play_net` network.  No premoves, no puzzle mode, no site widgets, no hotkeys.
+v3.22: the tray glass menu (`--no-tray` turns it off), the self-update from the GitHub
+`v*-lite` releases (`--auto-update`, `--auto-restart`, `--update-check`), and the games seen
+on screen go to the shared training dataset (`--contrib`, `--contrib-url`).
 """
 from __future__ import annotations
 
@@ -38,10 +41,10 @@ if HERE not in sys.path:
 import chess  # noqa: E402
 import cv2  # noqa: E402
 
-from boardvlm.lite import (ARROW_HEX, ARROW_SCALE, BOARD_MIN_SCORE, LITE_VERSION,  # noqa: E402
-                           SETTLE_MS, LiteBrain, LiteCv2Overlay, LiteGrabber, LiteSession,
-                           LiteTracker, eval_bar_place, eval_share, format_score, hex_to_rgb,
-                           make_lite_overlay, score_to_white)
+from boardvlm.lite import (ARROW_HEX, ARROW_SCALE, BOARD_MIN_SCORE, LITE_BASE,  # noqa: E402
+                           LITE_VERSION, SETTLE_MS, LiteBrain, LiteCv2Overlay, LiteGrabber,
+                           LiteSession, LiteTracker, board_result, eval_bar_place, eval_share,
+                           format_score, hex_to_rgb, make_lite_overlay, score_to_white)
 from boardvlm.cnn_vision import CnnVision  # noqa: E402
 from boardvlm import arrow_style, cv_board, human_mouse, synth  # noqa: E402
 from boardvlm.play_net import PlayNet  # noqa: E402
@@ -77,6 +80,27 @@ class _Tee:
         return "utf-8"
 
 
+def log_path() -> str:
+    """Where the windowed exe writes lite.log (the menu's 'Open log')."""
+    base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
+    folder = os.path.join(base, "ChessVLM") if os.environ.get("LOCALAPPDATA") \
+        else os.path.join(base, ".chessvlm-lite")
+    return os.path.join(folder, "lite.log")
+
+
+def _open_path(path: str) -> bool:
+    """Open a file/folder in the desktop (explorer / xdg-open).  Never raises."""
+    try:
+        if os.name == "nt":
+            os.startfile(str(path))            # noqa: S606 - the app's own folder
+            return True
+        import subprocess
+        subprocess.Popen(["xdg-open", str(path)])
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def setup_streams() -> None:
     """The windowed exe has no console: mirror stdout/stderr into a log file.
 
@@ -88,11 +112,9 @@ def setup_streams() -> None:
         return
     log = None
     try:
-        base = os.environ.get("LOCALAPPDATA") or os.path.join(os.path.expanduser("~"))
-        folder = os.path.join(base, "ChessVLM") if os.environ.get("LOCALAPPDATA") \
-            else os.path.join(base, ".chessvlm-lite")
-        os.makedirs(folder, exist_ok=True)
-        log = open(os.path.join(folder, "lite.log"), "w", encoding="utf-8", buffering=1)
+        path = log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        log = open(path, "w", encoding="utf-8", buffering=1)
     except Exception:  # noqa: BLE001
         log = None
     sys.stdout = _Tee(sys.stdout, log)
@@ -146,6 +168,24 @@ def build_parser() -> argparse.ArgumentParser:
                         "(a dragged piece is ignored; default %(default)s ms, 0 = read at once)")
     p.add_argument("--idle-poll-ms", type=int, default=40,
                    help="polling interval while the board is silent, ms (default 40)")
+    # ---- v3.22: self-update with a menu, and the shared training dataset ----
+    p.add_argument("--auto-update", choices=["on", "off"], default="on",
+                   help="check GitHub for a new lite version, download it in the background "
+                        "and restart when it is ready (default: on)")
+    p.add_argument("--auto-restart", choices=["on", "off"], default="on",
+                   help="restart into the new version by itself as soon as no game is being "
+                        "played (default: on; auto-update must be on)")
+    p.add_argument("--repo", default=None, help="GitHub repo of the updates: owner/name")
+    p.add_argument("--no-tray", action="store_true",
+                   help="no tray icon / glass menu (the app still updates in the background)")
+    p.add_argument("--update-check", action="store_true",
+                   help="ask GitHub for the newest lite version, print it and exit")
+    p.add_argument("--contrib", choices=["on", "off"], default="on",
+                   help="collect the games you play into the shared training dataset "
+                        "(default: on; the games stay on this PC unless --contrib-url is set)")
+    p.add_argument("--contrib-url", default=None,
+                   help="collector URL for the shared dataset (default: $CHESSVLM_CONTRIB_URL; "
+                        "a folder path like file:C:/contrib also works; empty = local only)")
     p.add_argument("--once", action="store_true",
                    help="one frame, no loop: print the position and the best move")
     p.add_argument("--png", default=None,
@@ -227,11 +267,51 @@ def run_once(a) -> int:
 
 
 # --------------------------------------------------------------------------- the loop
+def _quit_all(session, overlay, tray=None, manager=None) -> None:
+    """Stop the loop from the tray menu / the updater (any thread).  Never raises."""
+    try:
+        session.done = True
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(overlay, "request_quit"):
+            overlay.request_quit()
+        else:
+            setattr(overlay, "closed", True)      # the OpenCV window's own flag
+    except Exception:  # noqa: BLE001
+        pass
+    for obj in (tray, manager):
+        if obj is not None:
+            try:
+                obj.stop()
+            except Exception:  # noqa: BLE001
+                pass
+
+    # a watchdog: if the loop does not return by itself, leave anyway
+    import threading
+
+    def _hard_exit() -> None:
+        time.sleep(2.0)
+        os._exit(0)
+
+    threading.Thread(target=_hard_exit, daemon=True).start()
+
+
 def main(argv: list[str] | None = None) -> int:
     setup_streams()
     a = build_parser().parse_args(argv)
     if a.version:
         print(f"chess-vlm lite {LITE_VERSION}")
+        return 0
+    if a.update_check:
+        from boardvlm import updater_lite as UL
+        try:
+            rel = UL.check_for_update(LITE_BASE, repo=a.repo)
+        except Exception as e:  # noqa: BLE001
+            print(f"[lite] update check failed: {e}")
+            return 1
+        print(f"[lite] {LITE_VERSION}: " + (
+            "up to date" if rel is None else f"v{rel.version} is available ({rel.tag})"))
         return 0
     if a.once:
         return run_once(a)
@@ -241,8 +321,30 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[lite] brain: {brain.path}  ({brain.net.meta.get('val_top1', '?')} top-1, "
           f"{brain.net.meta.get('val_top3', '?')} top-3 on held-out human games; "
           f"{brain.net.meta.get('n_games', '?')} games)")
+    local_games = brain.net.meta.get("local_games")
+    if local_games:
+        print(f"[lite] this PC's games taught the network: {local_games} games "
+              f"({brain.net.meta.get('local_positions', 0)} positions)")
     print(f"[lite] overlay: {a.overlay} | eval bar {a.eval_bar} | "
           f"region {a.region or 'whole screen'} | play {'on' if a.play else 'off'}")
+
+    # ---- v3.22: the shared training dataset (games -> queue -> upload / local fine-tune)
+    contribution = None
+    collector = None
+    if a.contrib == "on":
+        try:
+            from boardvlm.contrib import Collector, Contribution
+            url = a.contrib_url or os.environ.get("CHESSVLM_CONTRIB_URL") or ""
+            contribution = Contribution(enabled=True, url=url, app=LITE_VERSION, log=print)
+            contribution.start()
+            collector = Collector(contribution.store, contribution.index, app=LITE_VERSION,
+                                  log=print, enabled=True)
+            st = contribution.status()
+            print(f"[lite] shared training: {st['pending_games']} games queued | "
+                  f"transport: {st['transport']}")
+        except Exception as e:  # noqa: BLE001 - collecting is optional, never fatal
+            print(f"[lite] shared training off ({e})")
+            contribution, collector = None, None
 
     grabber = LiteGrabber(a.region)
     vision = CnnVision()
@@ -256,15 +358,92 @@ def main(argv: list[str] | None = None) -> int:
         eval_bar=a.eval_bar, arrow_scale=a.arrow_scale,
         detect_ms=a.detect_ms,
         poll_ms=a.poll_ms, idle_poll_ms=a.idle_poll_ms, side=a.side, settle_ms=a.settle_ms,
-        play=a.play, play_mouse=play_mouse, play_time=a.play_time, play_seed=seed)
+        play=a.play, play_mouse=play_mouse, play_time=a.play_time, play_seed=seed,
+        collector=collector)
     overlay.attach(session)
+
+    # ---- v3.22: self-update + the tray glass menu
+    from boardvlm import tray_lite as TL
+    from boardvlm import updater_lite as UL
+
+    tray = None
+    manager = None
+    notified = {"staged": False, "error": False}
+
+    def _quit() -> None:
+        _quit_all(session, overlay, tray, manager)
+
+    manager = UL.UpdateManager(
+        LITE_BASE, repo=a.repo,
+        auto_download=(a.auto_update == "on"),
+        auto_restart=(a.auto_restart == "on") and (a.auto_update == "on"),
+        busy=session.is_busy, exit_cb=_quit, log=print,
+        args=(sys.argv[1:] if getattr(sys, "frozen", False) else []))
+
+    def _model() -> list[dict]:
+        return TL.menu_items(manager.snapshot(),
+                             contribution.status() if contribution is not None else None)
+
+    def _toggle_contrib(value: bool) -> None:
+        if contribution is not None:
+            contribution.set_enabled(bool(value))
+
+    actions = {
+        "check": manager.check_now,
+        "download": manager.download_now,
+        "restart": manager.install_and_restart,
+        "auto_download": lambda v: manager.set_auto(download=bool(v)),
+        "auto_restart": lambda v: manager.set_auto(restart=bool(v)),
+        "contrib": _toggle_contrib,
+        "log": lambda: _open_path(log_path()),
+        "folder": lambda: _open_path(manager.install_dir or HERE),
+        "exit": _quit,
+    }
+
+    def _on_change(snap: dict) -> None:
+        if tray is not None:
+            tray.set_tooltip(f"ChessVLM Lite {LITE_VERSION} - "
+                             f"{TL.update_status_row(snap)['title']}")
+        state = str(snap.get("state") or "")
+        if state == "staged" and not notified["staged"]:
+            notified["staged"] = True
+            if tray is not None:
+                tray.notify(f"v{snap.get('latest', '')} is ready - restarting", LITE_VERSION)
+        if state == "error" and not notified["error"]:
+            notified["error"] = True
+            if tray is not None:
+                tray.notify(f"Update failed: {str(snap.get('error') or '')[:80]}", LITE_VERSION)
+
+    manager.on_change = _on_change
+    if a.auto_update == "on" or a.auto_restart == "on":
+        manager.start()
+    # else: the tray's own "Check for updates" still works through actions["check"]
+
+    if not a.no_tray and sys.platform == "win32":
+        tray = TL.TrayLite(LITE_VERSION, model=_model, actions=actions,
+                           tooltip=f"ChessVLM Lite {LITE_VERSION}", log=print)
+        if not tray.start():
+            tray = None
+
+    code = 0
     try:
         overlay.start()                   # the Tk / OpenCV loop: calls session.step()
     except KeyboardInterrupt:
         pass
     finally:
         session.close()
-    return 0
+        if collector is not None:
+            try:
+                collector.finish("*")     # the unfinished game is not trained on
+            except Exception:  # noqa: BLE001
+                pass
+        for obj in (tray, manager, contribution):
+            if obj is not None:
+                try:
+                    obj.stop()
+                except Exception:  # noqa: BLE001
+                    pass
+    return code
 
 
 if __name__ == "__main__":

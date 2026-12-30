@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for chess-vlm lite 3.21.0 -- Windows build (the bar + the arrow only).
+"""PyInstaller spec for chess-vlm lite 3.22.0 -- Windows build (the bar + the arrow only).
 
     pip install -r requirements.txt pyinstaller
     pyinstaller --noconfirm chessvlm_lite.spec
@@ -7,12 +7,15 @@
 Result:  dist/ChessVLM-Lite/
     chessvlm-lite.exe     screen -> CNN -> our play network -> the bar and the move
     _internal/            python runtime, boardvlm.lite + the board reader, cnn.npz,
-                          play_net.npz (our own move/eval/time network)
+                          play_net.npz (our own move/eval/time network), contrib_bloom.bin
+                          (the signature filter of the shared dataset)
 
 v3.21: NO Stockfish.  The move, the evaluation and the thinking time come from
-boardvlm.play_net (numpy only); the auto-play mouse is boardvlm.human_mouse.  Only what the
-lite build imports goes in: boardvlm.lite, cv_board, cnn_vision, synth, arrow_style, think,
-play_net, human_mouse.  No premoves, puzzles, site widgets, hotkeys, tray or updater.
+boardvlm.play_net (numpy only); the auto-play mouse is boardvlm.human_mouse.
+v3.22: + boardvlm.tray_lite (the tray glass menu), boardvlm.updater_lite (self-update from the
+`v*-lite` releases), boardvlm.contrib (the shared dataset: queue + shards + the Bloom index)
+and boardvlm.online_learn (the local fine-tune the app then plays with).  Still no premoves,
+puzzles, site widgets or hotkeys.
 """
 import os
 import sys
@@ -24,8 +27,8 @@ DATA_DIR = os.path.join(ROOT, "boardvlm", "data")
 
 def _datas() -> list[tuple[str, str]]:
     out = []
-    # the CNN weights + the play network (the only data files the lite build reads)
-    for name in ("cnn.npz", "play_net.npz"):
+    # the CNN weights + the play network + the signature filter of the shared dataset
+    for name in ("cnn.npz", "play_net.npz", "contrib_bloom.bin"):
         p = os.path.join(DATA_DIR, name)
         if os.path.isfile(p):
             out.append((p, os.path.join("boardvlm", "data")))
@@ -48,7 +51,10 @@ a_lite = Analysis(  # noqa: F821
                    "boardvlm.play_net", "boardvlm.human_mouse",
                    "boardvlm.cv_board", "boardvlm.arrow_style",
                    "boardvlm.synth", "boardvlm.think", "boardvlm.vision",
-                   "boardvlm.fen_utils", "boardvlm.version"],
+                   "boardvlm.fen_utils", "boardvlm.version",
+                   # v3.22: the tray menu, the self-update and the shared dataset
+                   "boardvlm.tray_lite", "boardvlm.updater_lite",
+                   "boardvlm.contrib", "boardvlm.online_learn"],
     hookspath=[],
     runtime_hooks=[],
     excludes=["matplotlib", "pandas", "scipy", "PyQt5", "PySide2", "PySide6", "tkinter.test",
