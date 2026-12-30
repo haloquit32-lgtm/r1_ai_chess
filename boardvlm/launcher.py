@@ -113,8 +113,6 @@ def _status_line(snap: dict) -> str:
 def _train_caption(t: dict) -> str:
     """The one line under the Train button: what the pool has and what this PC learned."""
     st = str(t.get("state") or "")
-    if st == "unavailable":
-        return "Shared pool is not configured (--contrib-url)"
     if st == "done":
         vb, va = t.get("val_before"), t.get("val_after")
         line = f"Trained on {int(t.get('games') or 0)} games \u00b7 {int(t.get('positions') or 0)} positions"
@@ -122,17 +120,19 @@ def _train_caption(t: dict) -> str:
             line += f" \u00b7 val {float(vb):.3f} \u2192 {float(va):.3f}"
         return line
     if st == "empty":
-        return "No new games in the pool for you right now"
+        return "No new games to train on right now"
     if st == "error":
         return ("Training failed: " + str(t.get("error") or ""))[:64]
     parts: list[str] = []
+    if not bool(t.get("pool", True)):
+        parts.append("no shared pool \u00b7 this PC's games only")
     left = int(t.get("left") or 0)
     learned = int(t.get("learned") or 0)
     if left:
-        parts.append(f"{left} games left in the pool")
+        parts.append(f"{left} new games for you in the pool")
     if learned:
         parts.append(f"you learned {learned}")
-    return " \u00b7 ".join(parts) or "The pool gives you games nobody else got"
+    return " \u00b7 ".join(parts) or "The shared pool - the same games for everyone, never twice"
 
 
 def launcher_state(snap: dict | None, train: dict | None = None) -> dict:
@@ -166,7 +166,7 @@ def launcher_state(snap: dict | None, train: dict | None = None) -> dict:
         "train_progress": None,
         "pool_line": "",
     }
-    # v3.24: the training slot - only when a training job was given to the window
+    # v3.24 / v3.24.1: the training slot - always there when a training job was given
     if train is not None:
         tst = str(train.get("state") or "")
         out["pool_line"] = _train_caption(train)
@@ -175,7 +175,7 @@ def launcher_state(snap: dict | None, train: dict | None = None) -> dict:
             out["train_progress"] = {"frac": frac, "percent": int(round(frac * 100.0)),
                                      "title": str(train.get("title") or ""),
                                      "line": str(train.get("line") or "")}
-        elif tst != "unavailable":
+        else:
             out["train"] = "Train engine"
     if st == "available" and latest:
         out["update"] = f"Update to v{latest}"
@@ -223,12 +223,15 @@ class LauncherWindow:
     `show()` blocks in the Tk main loop and returns "play" or "quit".
     """
 
-    def __init__(self, version: str, *, manager=None, trainer=None,
+    def __init__(self, version: str, *, manager=None, trainer=None, master=None,
                  log: Callable[[str], None] = print):
         self.version = str(version)
         self.manager = manager
         # v3.24: the "Train engine" job (boardvlm.train_lite.EngineTrainer) or None
         self.trainer = trainer
+        # v3.24.1: the overlay's Tk root.  With it the window is a Toplevel of that root
+        # (the tray opens it while the app is already running) - no second Tk, no mainloop.
+        self.master = master
         self.log = log
         self.root = None
         self.cv = None
@@ -245,9 +248,14 @@ class LauncherWindow:
 
     # ------------------------------------------------------------------ lifecycle
     def show(self) -> str:
-        """Open the window and wait for Play / the close button.  Returns "play" or "quit"."""
+        """Open the window and wait for Play / the close button.  Returns "play" or "quit".
+
+        v3.24.1: with `master` set the window is a Toplevel of the overlay's Tk root and
+        `show()` returns at once ("open") - the overlay's main loop drives it.
+        """
         import tkinter as tk
-        root = tk.Tk()
+        standalone = self.master is None
+        root = tk.Tk() if standalone else tk.Toplevel(self.master)
         self.root = root
         root.withdraw()
         root.title(APP_NAME)
@@ -275,10 +283,13 @@ class LauncherWindow:
         root.geometry(f"{WIDTH}x{HEIGHT}+{px}+{py}")
         root.deiconify()
         root.lift()
-        try:
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
+        if standalone:
+            # only the startup window takes the keyboard: the tray window must not make
+            # the game think the player left the page
+            try:
+                root.focus_force()
+            except Exception:  # noqa: BLE001
+                pass
         self._opened_at = time.time()
         cv.bind("<Button-1>", self._on_press)
         cv.bind("<ButtonRelease-1>", self._on_release)
@@ -291,6 +302,8 @@ class LauncherWindow:
         self._round_window()
         self._draw()
         self._schedule()
+        if not standalone:
+            return "open"                    # the overlay's main loop drives the window
         try:
             root.mainloop()
         except Exception as e:  # noqa: BLE001
@@ -311,11 +324,21 @@ class LauncherWindow:
             return
         self._closed = True
         root = self.root
-        if root is not None:
+        if root is None:
+            return
+        if self.master is not None:
+            # a Toplevel of the overlay's root: destroying it must not quit that main loop
             try:
-                root.quit()
+                root.destroy()
             except Exception:  # noqa: BLE001
                 pass
+            self.root = None
+            self.cv = None
+            return
+        try:
+            root.quit()
+        except Exception:  # noqa: BLE001
+            pass
 
     def _close(self, result: str) -> None:
         self._result = result

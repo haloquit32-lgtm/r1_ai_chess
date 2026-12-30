@@ -693,12 +693,17 @@ class TrayLite:
 
     def __init__(self, version: str, *, model: Callable[[], list[dict]],
                  actions: dict[str, Callable], tooltip: str | None = None,
-                 log: Callable[[str], None] = print, root=None):
+                 log: Callable[[str], None] = print, root=None,
+                 on_open: Callable[[], None] | None = None):
         self.version = str(version)
         self.model = model
         self.actions = dict(actions or {})
         self.tooltip = tooltip or f"{APP_NAME} {version}"
         self.log = log
+        # v3.24.1: what a click on the tray icon opens.  With `on_open` set the tray shows
+        # the launcher window (Play / Update / Train engine) instead of the glass menu -
+        # the same window the exe opens at startup.  The glass menu stays as the fallback.
+        self.on_open = on_open
         # v3.22.1: the overlay's Tk root (created and driven by the main thread).  The panel
         # is its Toplevel, so it is built from the main loop instead of a second Tk in a
         # worker thread - that is what made the menu silently dead in v3.22.0.
@@ -710,9 +715,12 @@ class TrayLite:
 
     # ------------------------------------------------------------------ menu
     def show_menu(self) -> bool:
-        """Open the glass panel at the cursor."""
+        """Open the launcher window (v3.24.1) or, without one, the glass panel at the cursor."""
         if os.environ.get("CHESSVLM_NO_MENU"):
             return False
+        if self.on_open is not None:
+            self.show_window()
+            return True
         x, y = cursor_pos()
         if self.root is not None:
             # `after` is the one cross-thread call Tkinter supports while the main loop is
@@ -724,6 +732,38 @@ class TrayLite:
                              daemon=True)
         t.start()
         return True
+
+    # ------------------------------------------------------------------ the launcher window
+    def show_window(self) -> bool:
+        """Ask the main loop to open the launcher window (`on_open`), v3.24.1."""
+        if self.on_open is None:
+            return False
+        if self.root is not None:
+            threading.Thread(target=self._post_window, daemon=True,
+                             name="chessvlm-lite-window-post").start()
+        else:
+            threading.Thread(target=self._open_window, daemon=True,
+                             name="chessvlm-lite-window").start()
+        return True
+
+    def _post_window(self) -> None:
+        """`root.after` is the one cross-thread call Tkinter allows: the callback runs on
+        the main loop thread, where the Toplevel may be built."""
+        root = self.root
+        try:
+            root.after(0, self._open_window)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"[tray] window post: {e}")
+
+    def _open_window(self) -> None:
+        """Build the launcher window on the main thread.  Never raises."""
+        cb = self.on_open
+        if cb is None:
+            return
+        try:
+            cb()
+        except Exception as e:  # noqa: BLE001
+            self.log(f"[tray] window: {e}")
 
     def _post_open(self, x: int, y: int) -> None:
         """Ask the main loop to open the panel (runs on a short-lived thread)."""
@@ -786,7 +826,7 @@ class TrayLite:
                 return False
             try:
                 menu = pystray.Menu(
-                    pystray.MenuItem("Open ChessVLM menu", self._on_open, default=True),
+                    pystray.MenuItem("Open ChessVLM Lite", self._on_open, default=True),
                     pystray.MenuItem("Exit", self._on_exit),
                 )
                 self._icon = pystray.Icon("ChessVLM-Lite", tray_image(64), self.tooltip, menu)

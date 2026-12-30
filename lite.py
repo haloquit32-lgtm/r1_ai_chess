@@ -23,9 +23,10 @@
 Keys: Esc closes the overlay window; Ctrl+C in the console stops the loop.
 v3.21: no Stockfish at all - the move, the evaluation and the thinking time come from our own
 `boardvlm.play_net` network.  No premoves, no puzzle mode, no site widgets, no hotkeys.
-v3.24: the launcher also trains the engine - "Train engine" pulls the games the shared pool
-hands to THIS device (every game goes to exactly one device, so no two people train on the
-same games) and fine-tunes our play network on them.
+v3.24: the launcher also trains the engine - "Train engine" pulls the games of the ONE shared
+pool this device has not had yet (the same pool for everybody, never a repeat per device)
+and fine-tunes our play network on them.  v3.24.1: the tray icon opens that same launcher
+window instead of the old glass menu, and the training is always available.
 v3.23: the launcher window (Play / Update + the update progress) opens first;
 v3.22: the tray glass menu (`--no-tray` turns it off), the self-update from the GitHub
 `v*-lite` releases (`--auto-update`, `--auto-restart`, `--update-check`), and the games seen
@@ -464,12 +465,21 @@ def main(argv: list[str] | None = None) -> int:
         manager.start()
     # else: the tray's own "Check for updates" still works through actions["check"]
 
+    # ---- v3.24.1: a click on the tray icon opens the launcher window (Play / Update /
+    # Train engine) - the same window the exe shows at startup, as a Toplevel of the
+    # overlay's Tk root (built on the main loop thread)
+    overlay_root = getattr(overlay, "root", None)
+
+    def _open_launcher() -> None:
+        from boardvlm import launcher as LN
+        LN.LauncherWindow(LITE_VERSION, manager=manager, trainer=trainer,
+                          master=overlay_root, log=print).show()
+
     if not a.no_tray and sys.platform == "win32":
-        # v3.22.1: the glass panel is a Toplevel of the overlay's Tk root - built on the
-        # thread that owns that root (the main loop) instead of a second Tk in a worker
         tray = TL.TrayLite(LITE_VERSION, model=_model, actions=actions,
                            tooltip=f"ChessVLM Lite {LITE_VERSION}", log=print,
-                           root=getattr(overlay, "root", None))
+                           root=getattr(overlay, "root", None),
+                           on_open=(_open_launcher if overlay_root is not None else None))
         if not tray.start():
             tray = None
 

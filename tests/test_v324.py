@@ -3,16 +3,21 @@
 
 What is checked here:
 
-  * the pool (tools/collector_server.py): every game the collector holds is handed out to
-    exactly ONE device - two people never get the same games; the assignments survive a
-    restart of the collector; the counters say how many games are left;
+  * the pool (tools/collector_server.py) - v3.24.1: ONE shared pool for every device, but
+    a device never gets a game it already had (the same pool, no repeats per device); the
+    assignments survive a restart of the collector; the counters say how many games are
+    left for a device;
   * GET /pool?device=<id>&want=<n> + contrib.PoolClient: a real HTTP round-trip, a shard
-    back, "no games left" is an empty list, not an error;
+    back, "nothing new" is an empty list, not an error;
   * the training job (boardvlm.train_lite.EngineTrainer): pull -> train -> done, the
-    trained signatures are remembered (never trained twice), "empty" when the pool has
-    nothing new, "unavailable" without a collector, "error" when the pool is unreachable;
-  * the launcher: the Train button, its progress block (title + percent + bar), the
-    caption line, and a click on the button starts the trainer;
+    trained signatures are remembered (never trained twice), the pool + the local games
+    are one training set, "empty" when there is nothing new, training works WITHOUT a
+    collector too (v3.24.1), a dead pool falls back to the local games;
+  * the launcher: the Train button (always there), its progress block (title + percent +
+    bar), the caption line, a click on the button starts the trainer, and the window can
+    live inside the overlay's Tk root (the tray opens it, v3.24.1);
+  * the tray (boardvlm.tray_lite): with `on_open` a click opens the launcher window
+    instead of the old glass menu;
   * lite.py hands the trainer to the launcher and reloads the brain after a training pass;
   * the import graph stays clean (no requests / pystray in the lite modules).
 """
@@ -37,7 +42,7 @@ from boardvlm import train_lite as TR  # noqa: E402
 from test_v322 import _free_port_server, _record  # noqa: E402
 from test_v323 import _Ev, _FakeManager, _FakeTkModule, _PatchedTk  # noqa: E402
 
-TAG = "3.24.0-lite"
+TAG = "3.24.1-lite"
 BASE = {"state": "up_to_date", "current": "3.24.0", "latest": None, "progress": None}
 
 
@@ -87,8 +92,8 @@ class _FakeClient:
 
 
 # --------------------------------------------------------------------------- 1. the pool
-def test_pool_gives_every_game_to_one_device_only():
-    print("\n[v3.24] the pool: one game - one device")
+def test_pool_is_shared_and_never_repeats_for_a_device():
+    print("\n[v3.24.1] the pool: one shared pool, no device gets the same game twice")
     import collector_server as CS
 
     tmp = Path(tempfile.mkdtemp())
@@ -103,17 +108,29 @@ def test_pool_gives_every_game_to_one_device_only():
     sa = {r.signature() for r in got_a}
     sb = {r.signature() for r in got_b}
     assert len(got_a) == 3 and len(got_b) == 3, (len(got_a), len(got_b))
-    assert sa.isdisjoint(sb), "two devices were given the same games"
-    assert col.left() == 0, col.left()
-    assert col.take_pool("devC", 3) == [], "the pool handed out games twice"
+    assert sa == sb, "the pool must be the SAME for everyone (v3.24.1)"
+    assert col.left("devA") == 3 and col.left("devB") == 3, (col.left("devA"), col.left("devB"))
+    # the next click of the same device gets the OTHER games - never a repeat
+    got_a2 = col.take_pool("devA", 3)
+    sa2 = {r.signature() for r in got_a2}
+    assert len(got_a2) == 3 and sa2.isdisjoint(sa), "devA got a game twice"
+    assert col.take_pool("devA", 3) == [], "devA got the pool twice"
+    assert col.left("devA") == 0 and col.left("devB") == 3
+    # devB still has the second half waiting (the same one devA just took)
+    got_b2 = col.take_pool("devB", 3)
+    assert {r.signature() for r in got_b2} == sa2
+    assert col.left() == 0, "every game reached at least one device"
     st = col.stats()
-    assert st["pool_games"] == 6 and st["assigned"] == 6 and st["left"] == 0, st
+    assert st["pool_games"] == 6 and st["assigned"] == 12 and st["left"] == 0, st
 
-    # the assignments survive a restart of the collector: nobody gets the same game again
+    # the assignments survive a restart of the collector: no device gets a repeat
     col2 = CS.Collector(tmp / "store", log=_silent)
-    assert col2.take_pool("devD", 6) == [], "assignments were forgotten on restart"
-    assert col2.stats()["assigned"] == 6
-    print("   6 games -> devA 3, devB 3, nothing repeated, remembered across a restart")
+    assert col2.take_pool("devA", 6) == [], "assignments were forgotten on restart"
+    assert col2.left("devB") == 0 and col2.stats()["assigned"] == 12
+    # a brand-new device starts from the first game of the shared pool
+    got_c = col2.take_pool("devC", 6)
+    assert len(got_c) == 6 and {r.signature() for r in got_c} == sa | sa2
+    print("   6 games: devA and devB get the SAME pool, each without repeats; remembered on restart")
 
 
 def test_pool_http_endpoint_and_client():
@@ -133,13 +150,19 @@ def test_pool_http_endpoint_and_client():
         b = C.PoolClient(url, device="devB")
         ra, ma = a.fetch(4)
         rb, mb = b.fetch(4)
-        assert len(ra) == 4 and len(rb) == 2, (len(ra), len(rb))
-        assert {r.signature() for r in ra}.isdisjoint({r.signature() for r in rb})
+        # v3.24.1: the same pool for both devices, no repeats for one device
+        assert len(ra) == 4 and len(rb) == 4, (len(ra), len(rb))
+        assert {r.signature() for r in ra} == {r.signature() for r in rb}
         assert ma["games"] == 4 and ma["left"] == 2, ma
-        assert mb["left"] == 0, mb
-        # the pool is empty now: an empty list, not an error
+        assert mb["games"] == 4 and mb["left"] == 2, mb
+        # the second fetch of the same device gets the games it has not had yet
+        ra2, ma2 = a.fetch(4)
+        assert len(ra2) == 2 and ma2["left"] == 0, (len(ra2), ma2)
+        assert {r.signature() for r in ra2}.isdisjoint({r.signature() for r in ra})
+        # nothing new for devA any more: an empty list, not an error
         rc, mc = a.fetch(4)
         assert rc == [] and mc["games"] == 0, (rc, mc)
+        assert len(ra + rb + ra2) == 10
         # the games that came back are real, valid games
         assert all(r.valid() for r in ra + rb)
         # a dead collector is a PoolError (the launcher shows it, the app keeps running)
@@ -149,7 +172,7 @@ def test_pool_http_endpoint_and_client():
             raise AssertionError("a dead pool must raise PoolError")
         except C.PoolError:
             pass
-        print("   devA 4 games, devB the other 2, then 'no games left'; dead pool -> PoolError")
+        print("   devA 4 + 2 new, devB the same 4, then 'nothing new'; dead pool -> PoolError")
     finally:
         srv.shutdown()
 
@@ -186,18 +209,45 @@ def test_trainer_pulls_trains_and_remembers():
     print("   5 games / 50 positions -> done; the same pool again -> empty, no retraining")
 
 
-def test_trainer_unavailable_and_errors():
-    print("\n[v3.24] the training job: no collector, a dead collector, a model that did not improve")
+def test_trainer_always_available_and_fallbacks():
+    print("\n[v3.24.1] the training job: always available, pool offline -> local games, no games -> empty")
     tmp = Path(tempfile.mkdtemp())
 
-    # no --contrib-url: the launcher shows no Train button at all
+    # no --contrib-url: training still works, on the games this PC has seen
     tr = TR.EngineTrainer(url="", home=tmp, log=_silent)
-    assert tr.snapshot()["state"] == "unavailable", tr.snapshot()
-    assert tr.start() is False
+    assert tr.snapshot()["state"] == "idle", tr.snapshot()
+    assert tr.snapshot()["pool"] is False
+    assert tr.start() is True
+    assert _wait(lambda: tr.snapshot()["state"] == "empty")
+    assert tr.snapshot()["state"] == "empty"
 
-    # a dead pool -> "error" with a readable line, never an exception
-    store = C.Store(tmp / "c1", log=_silent)
-    tr = TR.EngineTrainer(home=tmp, store=store, log=_silent,
+    # the local games train without any collector
+    store = C.Store(tmp / "c0", log=_silent)
+    local = [_record(seed=i, plies=10) for i in range(4)]
+    for r in local:
+        assert store.add(r) is True
+    learner = _FakeLearner()
+    tr = TR.EngineTrainer(url="", home=tmp, store=store, learner=learner, log=_silent)
+    assert tr.start() is True
+    assert _wait(lambda: tr.snapshot()["state"] == "done"), tr.snapshot()
+    assert tr.snapshot()["games"] == 4 and len(learner.calls) == 1, tr.snapshot()
+    assert store._trained_sigs() == {r.signature() for r in local}
+
+    # a dead pool with local games: it trains on the local ones (pool offline)
+    store2 = C.Store(tmp / "c1", log=_silent)
+    for r in local:
+        assert store2.add(r) is True
+    tr = TR.EngineTrainer(home=tmp, store=store2, log=_silent,
+                          client=_FakeClient(error=C.PoolError("connection refused")),
+                          learner=_FakeLearner())
+    assert tr.start() is True
+    assert _wait(lambda: tr.snapshot()["state"] in ("done", "error")), tr.snapshot()
+    assert tr.snapshot()["state"] == "done", tr.snapshot()
+    assert "pool offline" in tr.snapshot()["line"], tr.snapshot()
+
+    # a dead pool and nothing local: "error" with a readable line, never an exception
+    store3 = C.Store(tmp / "c3", log=_silent)
+    tr = TR.EngineTrainer(home=tmp, store=store3, log=_silent,
                           client=_FakeClient(error=C.PoolError("connection refused")),
                           learner=_FakeLearner())
     assert tr.start() is True
@@ -214,7 +264,7 @@ def test_trainer_unavailable_and_errors():
     assert _wait(lambda: tr.snapshot()["state"] == "error")
     assert tr.snapshot()["error"] == "no improvement", tr.snapshot()
     assert store2._trained_sigs() == set(), "a failed pass must not mark the games trained"
-    print("   unavailable / unreachable pool / no improvement - all reported, nothing raised")
+    print("   no pool / local only / pool offline -> local / unreachable + empty -> error")
 
 
 # --------------------------------------------------------------------------- 3. the launcher
@@ -227,11 +277,13 @@ def test_launcher_state_has_the_training_slot():
     # idle: the button + the caption
     s = LN.launcher_state({**BASE}, {"state": "idle", "left": 120, "learned": 56})
     assert s["train"] == "Train engine" and s["train_progress"] is None, s
-    assert "120 games left in the pool" in s["pool_line"] and "you learned 56" in s["pool_line"]
+    assert "120 new games for you in the pool" in s["pool_line"], s["pool_line"]
+    assert "you learned 56" in s["pool_line"], s["pool_line"]
 
-    # unavailable: no button, the caption says why
-    s = LN.launcher_state({**BASE}, {"state": "unavailable"})
-    assert s["train"] is None and "not configured" in s["pool_line"], s
+    # no collector configured (v3.24.1): the button is STILL there, the caption says why
+    s = LN.launcher_state({**BASE}, {"state": "idle", "pool": False})
+    assert s["train"] == "Train engine", s
+    assert "no shared pool" in s["pool_line"], s["pool_line"]
 
     # pulling / training: the progress block replaces the button
     s = LN.launcher_state({**BASE}, {"state": "training", "frac": 0.55,
@@ -250,7 +302,7 @@ def test_launcher_state_has_the_training_slot():
 
     # empty / error: the button stays, the caption explains
     s = LN.launcher_state({**BASE}, {"state": "empty"})
-    assert s["train"] == "Train engine" and "No new games" in s["pool_line"]
+    assert s["train"] == "Train engine" and "No new games" in s["pool_line"], s["pool_line"]
     s = LN.launcher_state({**BASE}, {"state": "error", "error": "timed out"})
     assert s["train"] == "Train engine" and "timed out" in s["pool_line"]
     print("   idle / unavailable / training / done / empty / error")
@@ -313,6 +365,58 @@ def test_launcher_without_trainer_has_no_training_slot():
     print("   update slot untouched, no Train button without a pool")
 
 
+class _FakeRoot:
+    """A stand-in for the overlay's Tk root: records the `after` callbacks."""
+
+    def __init__(self):
+        self.afters: list = []
+
+    def after(self, delay: int, fn=None):
+        self.afters.append(fn)
+        return "after#1"
+
+
+def test_launcher_can_live_inside_the_overlay_root():
+    print("\n[v3.24.1] the launcher as a Toplevel of the overlay root (the tray path)")
+    man = _FakeManager({**BASE})
+    trainer = _FakeTrainer({"state": "idle", "pool": True, "left": 10, "learned": 3})
+    master = object()
+    win = LN.LauncherWindow(TAG, manager=man, trainer=trainer, master=master, log=_silent)
+    fake = _FakeTkModule()
+    with _PatchedTk(fake):
+        res = win.show()
+    assert res == "open", res                      # it returns at once: the overlay runs the loop
+    assert fake.created and fake.created[0][0] == "Toplevel", fake.created
+    assert fake.created[0][1] is master
+    assert not any("mainloop" in c for c in (win.root.calls if win.root else [])), "no own loop"
+    win._tick()                                   # the overlay's loop drives the window
+    assert "play" in win._hit and "train" in win._hit, win._hit
+    # Play in the tray window only closes the window: the overlay keeps running
+    win._click_play()
+    assert "destroy" in win.root.calls if win.root is not None else True
+    assert "quit" not in fake.last.calls, "a Toplevel must never quit the overlay's main loop"
+    print("   Toplevel of the overlay root, show() -> 'open', Play closes only the window")
+
+
+def test_tray_click_opens_the_launcher_window():
+    print("\n[v3.24.1] the tray: a click opens the launcher window, not the old glass menu")
+    from boardvlm import tray_lite as TL
+
+    root = _FakeRoot()
+    called: list[str] = []
+    tray = TL.TrayLite(TAG, model=lambda: [], actions={}, log=_silent, root=root,
+                       on_open=lambda: called.append("window"))
+    assert tray.show_menu() is True
+    assert _wait(lambda: bool(root.afters)), "the click was not posted to the main loop"
+    assert called == [], "the window is built on the main thread, not in the worker"
+    root.afters.pop(0)()                          # the main loop runs the posted callback
+    assert called == ["window"], called
+    # without on_open the old glass menu path is untouched
+    tray2 = TL.TrayLite(TAG, model=lambda: [], actions={}, log=_silent, root=None)
+    assert tray2.on_open is None
+    print("   click -> root.after -> on_open() on the main thread; no on_open -> glass menu")
+
+
 # --------------------------------------------------------------------------- 4. wiring
 def test_lite_passes_the_trainer_to_the_launcher():
     print("\n[v3.24] lite.py: EngineTrainer -> LauncherWindow, brain reloaded after a pass")
@@ -323,7 +427,10 @@ def test_lite_passes_the_trainer_to_the_launcher():
     assert 'if LN.LauncherWindow(' in src, "v3.23's launcher call shape must stay"
     assert 'trainer.snapshot().get("state")' in src, "the brain is reloaded after training"
     assert "brain = LiteBrain(a.weights)" in src
-    print("   lite.py: trainer -> launcher -> Play -> LiteBrain reloaded")
+    # v3.24.1: the tray opens the same launcher window on the overlay's Tk root
+    assert "on_open=" in src and "_open_launcher" in src
+    assert "master=overlay_root" in src
+    print("   lite.py: trainer -> launcher -> Play -> LiteBrain reloaded; tray -> launcher")
 
 
 def test_train_lite_import_graph_stays_clean():
@@ -343,13 +450,15 @@ def test_train_lite_import_graph_stays_clean():
 
 def _main() -> int:
     tests = [
-        test_pool_gives_every_game_to_one_device_only,
+        test_pool_is_shared_and_never_repeats_for_a_device,
         test_pool_http_endpoint_and_client,
         test_trainer_pulls_trains_and_remembers,
-        test_trainer_unavailable_and_errors,
+        test_trainer_always_available_and_fallbacks,
         test_launcher_state_has_the_training_slot,
         test_launcher_train_button_starts_the_trainer,
         test_launcher_without_trainer_has_no_training_slot,
+        test_launcher_can_live_inside_the_overlay_root,
+        test_tray_click_opens_the_launcher_window,
         test_lite_passes_the_trainer_to_the_launcher,
         test_train_lite_import_graph_stays_clean,
     ]
