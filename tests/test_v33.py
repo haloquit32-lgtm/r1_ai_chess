@@ -187,8 +187,10 @@ def test_thin_eval_bar_like_rochess():
     ov = object.__new__(live.TkOverlay)
     c = FakeCanvas()
     ov._draw_eval_bar(c, bar, False)
-    assert not any(kind == "poly" for kind, _f, _kw, _a in c.items), c.items
-    assert any(kind == "rect" and f == "#f5f5f5" for kind, f, _kw, _a in c.items)
+    # v3.20.1: the bar is drawn as rounded polygons (soft corners), not hard rectangles
+    assert not any(kind == "rect" for kind, _f, _kw, _a in c.items), c.items
+    assert any(kind == "poly" and f == "#f5f5f5" for kind, f, _kw, _a in c.items)
+    assert any(kind == "poly" and f == "#1c1c1c" for kind, f, _kw, _a in c.items)
     texts = [(f, kw, a) for kind, f, kw, a in c.items if kind == "text"]
     assert len(texts) == 1, texts
     tf, tkw, ta = texts[0]

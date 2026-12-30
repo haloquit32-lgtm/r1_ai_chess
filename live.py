@@ -249,6 +249,9 @@ def main() -> int:
                         "point is clicked (default 2500 ms)")
     p.add_argument("--puzzle-click-ms", type=int, default=1500,
                    help="pause between two clicks on the Next point (default 1500 ms)")
+    p.add_argument("--puzzle-wait-ms", type=int, default=800,
+                   help="in a puzzle: wait this long for the site's own move (its opening "
+                        "move / its reply after ours) before our move is played (default 800 ms)")
     p.add_argument("--no-promo-drag", dest="promo_drag", action="store_false", default=True,
                    help="do not drag a pawn to the last rank to promote: the move is only "
                         "shown by the arrow (v3.17 behaviour)")
@@ -474,7 +477,8 @@ def main() -> int:
         premove=a.premove, premove_slack_cp=a.premove_slack,
         verify_premoves=a.premove_verify, premove_verify_depth=a.premove_verify_depth,
         puzzle_mode=a.puzzle, puzzle_next=a.puzzle_next, puzzle_idle_ms=a.puzzle_idle_ms,
-        puzzle_click_ms=a.puzzle_click_ms, promo_drag=a.promo_drag,
+        puzzle_click_ms=a.puzzle_click_ms, puzzle_wait_ms=a.puzzle_wait_ms,
+        promo_drag=a.promo_drag,
         auto_budget_ms=a.auto_budget_ms, play_retry_ms=a.play_retry_ms,
         think=not a.no_think,
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,

@@ -1195,6 +1195,71 @@ def _rr_points(x0: float, y0: float, x1: float, y1: float, r: float) -> list[flo
             x0, y0 + r, x0, y0 + r, x0, y0, x0 + r, y0]
 
 
+def round_outline(x0: float, y0: float, x1: float, y1: float, r: float,
+                  top: bool = True, bottom: bool = True, steps: int = 6) -> list[float]:
+    """Flat coordinate list of a rectangle whose ends are round (or square) (v3.20.1).
+
+    `top` / `bottom` choose which ends are rounded: the evaluation bar is drawn in two parts
+    (the white and the black half), so only the outer end of each part is round and the split
+    stays a straight line.  Returned as x0, y0, x1, y1, ... for `create_polygon`.
+    """
+    x0, y0, x1, y1 = (float(v) for v in (x0, y0, x1, y1))
+    r = max(0.0, min(float(r), (x1 - x0) / 2.0, (y1 - y0) / 2.0))
+    if x1 <= x0 or y1 <= y0:
+        return []
+    if r <= 0.0 or (not top and not bottom):
+        return [x0, y0, x1, y0, x1, y1, x0, y1]
+    pts: list[tuple[float, float]] = []
+
+    def arc(cx: float, cy: float, a0: float, a1: float) -> None:
+        for i in range(steps + 1):
+            a = math.radians(a0 + (a1 - a0) * i / steps)
+            pts.append((cx + r * math.cos(a), cy + r * math.sin(a)))
+
+    if top:                                        # top-left and top-right corners
+        arc(x0 + r, y0 + r, 180.0, 270.0)
+        arc(x1 - r, y0 + r, 270.0, 360.0)
+    else:
+        pts.extend([(x0, y0), (x1, y0)])
+    if bottom:                                     # bottom-right and bottom-left corners
+        arc(x1 - r, y1 - r, 0.0, 90.0)
+        arc(x0 + r, y1 - r, 90.0, 180.0)
+    else:
+        pts.extend([(x1, y1), (x0, y1)])
+    return [v for p in pts for v in p]
+
+
+def fill_round_rect(img: np.ndarray, x0: float, y0: float, x1: float, y1: float, colour,
+                    r: float, top: bool = True, bottom: bool = True) -> None:
+    """Fill a (partly) rounded rectangle straight onto a BGR frame (v3.20.1, OpenCV bar).
+
+    (x1, y1) is exclusive, like the old `cv2.rectangle((x0, y0), (x1 - 1, y1 - 1))`: the shape
+    never paints a pixel outside its rect (no anti-aliasing bleed onto the board beside it).
+    """
+    pts = round_outline(x0, y0, x1 - 1, y1 - 1, r, top=top, bottom=bottom)
+    if not pts:
+        return
+    poly = np.round(np.asarray(pts, dtype=np.float32).reshape(-1, 2)).astype(np.int32)
+    cv2.fillPoly(img, [poly], colour, cv2.LINE_8)
+
+
+def outline_round_rect(img: np.ndarray, x0: float, y0: float, x1: float, y1: float,
+                       colour, r: float, thickness: int = 1) -> None:
+    """1 px rounded outline on a BGR frame (v3.20.1), kept inside its rect."""
+    pts = round_outline(x0, y0, x1 - 1, y1 - 1, r)
+    if not pts:
+        return
+    poly = np.round(np.asarray(pts, dtype=np.float32).reshape(-1, 2)).astype(np.int32)
+    cv2.polylines(img, [poly], True, colour, thickness, cv2.LINE_8)
+
+
+def eval_bar_radius(rect) -> float:
+    """Corner radius of the evaluation bar (v3.20.1): a soft corner, ~ a third of its width."""
+    x0, y0, x1, y1 = (float(v) for v in rect)
+    w, h = x1 - x0, y1 - y0
+    return max(0.0, min(max(2.0, min(w, h) * 0.35), w / 2.0, h / 2.0))
+
+
 class NullOverlay:
     """Prints the label to the console when it changes."""
 
@@ -1275,15 +1340,21 @@ class Cv2Overlay:
             return
         share = min(1.0, max(0.0, float(bar.get("share", 0.5))))
         h = y1 - y0
+        # v3.20.1: the bar has soft corners: one rounded dark base, the white (leading) part is
+        # laid over it with only its outer end rounded - the split stays a straight line
+        rad = eval_bar_radius((x0, y0, x1, y1))
+        fill_round_rect(img, x0, y0, x1, y1, (28, 28, 28), rad)
         if flipped:                       # the board is flipped: white at the top
             ys = int(round(y0 + share * h))
-            cv2.rectangle(img, (x0, y0), (x1 - 1, ys - 1), (245, 245, 245), -1)
-            cv2.rectangle(img, (x0, ys), (x1 - 1, y1 - 1), (28, 28, 28), -1)
+            if ys > y0:
+                fill_round_rect(img, x0, y0, x1, ys, (245, 245, 245), rad,
+                                top=True, bottom=(ys >= y1))
         else:                             # white at the bottom, like chess.com / RoChess
             ys = int(round(y1 - share * h))
-            cv2.rectangle(img, (x0, ys), (x1 - 1, y1 - 1), (245, 245, 245), -1)
-            cv2.rectangle(img, (x0, y0), (x1 - 1, ys - 1), (28, 28, 28), -1)
-        cv2.rectangle(img, (x0, y0), (x1 - 1, y1 - 1), (60, 60, 60), 1)
+            if ys < y1:
+                fill_round_rect(img, x0, ys, x1, y1, (245, 245, 245), rad,
+                                top=(ys <= y0), bottom=True)
+        outline_round_rect(img, x0, y0, x1, y1, (60, 60, 60), rad, 1)
         Cv2Overlay._draw_bar_text(img, (x0, y0, x1, y1), share, str(bar.get("text") or ""), flipped)
 
     def update(self, state: dict) -> None:
@@ -1459,7 +1530,11 @@ class TkOverlay:
 
     # -- drawing ---------------------------------------------------------
     def _draw_eval_bar(self, c, bar: dict, flipped: bool) -> None:
-        """Vertical evaluation bar (v3.7: wider, with the score written inside it)."""
+        """Vertical evaluation bar (v3.7: wider, with the score inside it).
+
+        v3.20.1: the corners are round - the bar is drawn as two polygons, each with only its
+        outer end rounded, so the white/black split stays a straight line.
+        """
         rect = bar.get("rect")
         if not rect:
             return
@@ -1468,15 +1543,24 @@ class TkOverlay:
         if w < 2 or h < 20:
             return
         share = min(1.0, max(0.0, float(bar.get("share", 0.5))))
+        rad = eval_bar_radius((x0, y0, x1, y1))
         if flipped:                      # the board is flipped (playing black) - white at the top
             ys = y0 + share * h
-            c.create_rectangle(x0, y0, x1, ys, fill="#f5f5f5", outline="")
-            c.create_rectangle(x0, ys, x1, y1, fill="#1c1c1c", outline="")
+            if ys > y0:
+                c.create_polygon(*round_outline(x0, y0, x1, ys, rad, top=True, bottom=(ys >= y1)),
+                                 fill="#f5f5f5", outline="")
+            if ys < y1:
+                c.create_polygon(*round_outline(x0, ys, x1, y1, rad, top=(ys <= y0), bottom=True),
+                                 fill="#1c1c1c", outline="")
         else:                            # white at the bottom
             ys = y1 - share * h
-            c.create_rectangle(x0, ys, x1, y1, fill="#f5f5f5", outline="")
-            c.create_rectangle(x0, y0, x1, ys, fill="#1c1c1c", outline="")
-        c.create_rectangle(x0, y0, x1, y1, outline="#3c3c3c")
+            if ys < y1:
+                c.create_polygon(*round_outline(x0, ys, x1, y1, rad, top=(ys <= y0), bottom=True),
+                                 fill="#f5f5f5", outline="")
+            if ys > y0:
+                c.create_polygon(*round_outline(x0, y0, x1, ys, rad, top=True, bottom=(ys >= y1)),
+                                 fill="#1c1c1c", outline="")
+        c.create_polygon(*round_outline(x0, y0, x1, y1, rad), fill="", outline="#3c3c3c")
         text = str(bar.get("text") or "")
         if text and w >= 5 and h >= 40:
             cy, colour = bar_label_anchor((x0, y0, x1, y1), share, flipped)
@@ -1890,7 +1974,8 @@ class LiveSession:
                  premove_min_depth: int = 6, play_retry_ms: int = 800,
                  verify_premoves: bool = False, premove_verify_depth: int = 10,
                  puzzle_mode: str = "auto", puzzle_next=None, puzzle_idle_ms: int = 2500,
-                 puzzle_click_ms: int = 1500, promo_drag: bool = True,
+                 puzzle_click_ms: int = 1500, puzzle_wait_ms: int = 800,
+                 promo_drag: bool = True,
                  think: bool = True, mouse_down=None,
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
@@ -2003,6 +2088,11 @@ class LiveSession:
         self.puzzle_next = puzzle.parse_point(puzzle_next)   # --puzzle-next x,y (rochess)
         self.puzzle_idle_ms = int(puzzle_idle_ms)    # silent this long -> the puzzle is over
         self.puzzle_click_ms = int(puzzle_click_ms)  # pause between two clicks on Next
+        # v3.20.1: a puzzle page: the site's own move (its opening move / its reply after ours)
+        # is awaited for this long before our move is played - see _puzzle_hold_active()
+        self.puzzle_wait_ms = int(puzzle_wait_ms)
+        self._puzzle_hold_until = 0.0                # our move is held until this time
+        self._puzzle_hold_said = False               # the hold was already logged
         self._board_changed_at = time.time()         # when the position last changed
         self._puzzle_click_at = 0.0
         self._puzzle_tries = 0
@@ -2014,7 +2104,8 @@ class LiveSession:
         # rank and the site opens its piece chooser (`--no-promo-drag` = the old "do nothing")
         self.promo_drag = bool(promo_drag)
         self._promo_wait: dict[str, float] = {}
-        self.stats.update({"puzzle_next_clicks": 0, "promotions": 0, "promo_picks": 0})
+        self.stats.update({"puzzle_next_clicks": 0, "promotions": 0, "promo_picks": 0,
+                           "puzzle_holds": 0})
         self._premove_key: str | None = None    # the position last decided (do not redo it)
         self._premove_at = 0.0
         self.premove: str | None = None        # uci of the premove that is on the board now
@@ -3160,6 +3251,11 @@ class LiveSession:
             if self.play and self.premove_enabled and not self._manual_pending:
                 self._premove_now()
             return                      # opponent's turn: the request waits for our move
+        if self._puzzle_hold_active():
+            # v3.20.1: a puzzle page - the site's own move is awaited before ours (auto-play
+            # and a manual press alike: the board it would be played on is not final yet)
+            self._manual_pending = False
+            return
         info = self.engine.get(1)
         if not info and self.play:
             info = self._eng_fast.get(1)        # v3.11: a move at any depth, not only shown ones
@@ -3245,6 +3341,7 @@ class LiveSession:
                       f"{_PROMO_NAMES.get(want, want)} in the site's chooser.")
             ok = drag_move(self.play_mouse, p_from, p_to)
             if ok:
+                self._puzzle_arm_hold()    # v3.20.1: the puzzle answers our move - wait for it
                 self.stats["promotions"] = self.stats.get("promotions", 0) + 1
                 # v3.20: the chooser is about to open - `_promo_tick` clicks the piece
                 self._promo_need = {"want": want, "at": now, "last": 0.0, "tries": 0,
@@ -3270,6 +3367,8 @@ class LiveSession:
         self._say(f"Playing the move with the mouse: {think.ru_san(san)} "
                   f"({chess.square_name(mv.from_square)} -> {chess.square_name(mv.to_square)}).")
         ok = drag_move(self.play_mouse, p_from, p_to)
+        if ok:
+            self._puzzle_arm_hold()    # v3.20.1: the puzzle answers our move - wait for it
         self.log(f"[play] {'dragged' if ok else 'failed'} (attempt {tries + 1}/{PLAY_MAX_TRIES}): "
                  f"{san}  {p_from} -> {p_to}")
         if len(self._play_tries) > 128:            # a long game: forget the old positions
@@ -3414,6 +3513,46 @@ class LiveSession:
         self._puzzle_tries = 0
         if hasattr(self, "_cnn_iv_ms"):
             self._cnn_iv_ms = float(self.cnn_check_ms)     # v3.19.1: a real change -> fast checks
+        self._puzzle_arm_hold()        # v3.20.1: the site may be about to move on a puzzle page
+
+    def _puzzle_arm_hold(self, now: float | None = None) -> None:
+        """v3.20.1: hold our move for `puzzle_wait_ms` on a puzzle page.
+
+        Called when a position is applied (a new puzzle, the site's reply), when puzzle mode is
+        turned on and right after our own drag.  Only a puzzle is affected: a normal game is
+        never delayed.
+        """
+        if not self.puzzle.on or self.puzzle_wait_ms <= 0:
+            self._puzzle_hold_until = 0.0
+            return
+        now = time.time() if now is None else float(now)
+        self._puzzle_hold_until = max(self._puzzle_hold_until, now + self.puzzle_wait_ms / 1000.0)
+        self._puzzle_hold_said = False
+
+    def _puzzle_hold_active(self, now: float | None = None) -> bool:
+        """v3.20.1: is the site's move still awaited before ours?
+
+        RoChess loads a puzzle with the site's opening move still to come and plays its reply
+        after our move with a short animation.  While that move is on its way the board still
+        reads as "my move is next" (the highlight of the site's move has not appeared yet), so
+        the old code dragged the next solution move at once: the drag was eaten by the
+        animation or landed on the wrong position, and the arrows of the puzzle's own line were
+        drawn from the wrong side (a pawn "going backwards").  In a puzzle the move is held for
+        `puzzle_wait_ms` after every position change: if the site moves in that window the
+        board changes and the next move is decided on the new position; if nothing happens the
+        hold simply expires and the move is played - a puzzle that waits for us is never stalled.
+        """
+        if not self.puzzle.on:
+            return False
+        now = time.time() if now is None else float(now)
+        if now >= float(self._puzzle_hold_until):
+            return False
+        if not self._puzzle_hold_said:
+            self._puzzle_hold_said = True
+            self.stats["puzzle_holds"] = self.stats.get("puzzle_holds", 0) + 1
+            self.log(f"[puzzle] waiting for the site's move before playing "
+                     f"(hold {self.puzzle_wait_ms} ms)")
+        return True
 
     def _puzzle_observe(self, prev_board, board, status: str) -> None:
         """A new position was read: is the board a puzzle now? (v3.18, --puzzle auto)"""
@@ -3424,6 +3563,7 @@ class LiveSession:
         if now_on == was:
             return
         if now_on:
+            self._puzzle_arm_hold()     # v3.20.1: the site may play its own move first
             self.log(f"[puzzle] puzzle mode ON ({status}): the reply of the puzzle is awaited, "
                      f"no premoves, Next is clicked when it stops answering")
             self._say("Puzzle detected: I wait for the puzzle's reply instead of premoving.")

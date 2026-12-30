@@ -94,12 +94,33 @@ def is_puzzle_start(prev_board, board, my_side: str, status: str = "") -> bool:
         return False
 
 
+def is_puzzle_page(prev_board, board, my_side: str, status: str = "") -> bool:
+    """A puzzle PAGE: the board jumped to a new position that is not the initial one (v3.20.1).
+
+    `is_puzzle_start` needs the SOLVER to move.  RoChess loads a puzzle with the site's own
+    first move still to come (the solver is at the bottom, the puzzle plays the first move
+    itself): such a page was not recognised at all, puzzle mode stayed off, premoves stayed
+    on - and the app put its move on the board BEFORE the puzzle made its move.  A jump to a
+    new, non-initial position is a puzzle page whatever the side to move is; the initial
+    position is still a normal game.
+    """
+    if board is None or my_side not in ("w", "b"):
+        return False
+    try:
+        if board.board_fen() == START_PLACEMENT:
+            return False
+    except Exception:  # noqa: BLE001 - a broken board is never a puzzle
+        return False
+    return str(status or "").startswith(_JUMP)
+
+
 class PuzzleMode:
     """Is the board a puzzle right now?  (`--puzzle auto|on|off`)
 
     * off  - never: the session behaves exactly as before v3.18 (premoves everywhere);
     * on   - always: premoves are off and the "Next" point is clicked (a puzzle page);
-    * auto - set by a puzzle start (`is_puzzle_start`), dropped when the initial position is
+    * auto - set by a puzzle start (`is_puzzle_start`) or by a puzzle page (`is_puzzle_page`,
+      v3.20.1: the site's first move is still to come), dropped when the initial position is
       read again (a normal game started).
     """
 
@@ -130,7 +151,8 @@ class PuzzleMode:
                 return self.on
         except Exception:  # noqa: BLE001
             return self.on
-        if self.mode == AUTO and is_puzzle_start(prev_board, board, my_side, status):
+        if self.mode == AUTO and (is_puzzle_start(prev_board, board, my_side, status)
+                                  or is_puzzle_page(prev_board, board, my_side, status)):
             self.active = True
         return self.on
 

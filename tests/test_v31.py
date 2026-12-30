@@ -372,8 +372,9 @@ def test_eval_bar_in_state_and_overlay_draw():
     ov.sw, ov.sh = 1400, 900
     c = FakeCanvas()
     ov._draw_eval_bar(c, bar, False)
-    assert any(k == "rect" and f == "#f5f5f5" for k, f in c.items), c.items
-    assert any(k == "rect" and f == "#1c1c1c" for k, f in c.items)
+    # v3.20.1: rounded polygons instead of rectangles
+    assert any(k == "poly" and f == "#f5f5f5" for k, f in c.items), c.items
+    assert any(k == "poly" and f == "#1c1c1c" for k, f in c.items)
     # v3.7: the score is written inside the bar (rotated 90 degrees)
     assert sum(1 for k, _ in c.items if k == "text") == 1, c.items
     print("   cv2 bar white rows:", white_rows, "| painted columns:", len(painted_cols))

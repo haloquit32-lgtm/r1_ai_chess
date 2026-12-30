@@ -3,6 +3,36 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.20.1 — a puzzle waits for the site's move; the eval bar has soft corners
+
+Two bugs on a RoChess (Roblox) puzzle page and one look:
+
+* **the bot moved before the site did.** RoChess loads a puzzle with its **own** opening move
+  still to come, and plays its reply after your move with a short animation. While that move
+  is on its way the board still reads as "my move is next" (the tint of the site's move has not
+  appeared yet), so the session dragged the next solution move at once: the drag was eaten by
+  the animation or it landed on a position that was about to change. Now a **puzzle page** is
+  recognised whatever side is to move (`puzzle.is_puzzle_page`: a jump to a new, non-initial
+  position - before, only a page with *you* to move counted, so a page where the site moves
+  first stayed a normal game with premoves on), and our move is **held** for
+  `--puzzle-wait-ms` (default **800 ms**) after every position change, when puzzle mode turns
+  on and right after our own drag: if the site moves inside that window the board changes and
+  the next move is decided on the new position; if nothing happens the hold expires and the
+  move is played, so a puzzle that really waits for you is never stalled. A normal game is
+  never delayed (`--puzzle-wait-ms 0` turns the hold off);
+* **pawn arrows pointed backwards** - the same wrong-side line: the move was computed for a
+  position the site was still changing (or the wrong colour to move). With the hold the board
+  is final before anything is drawn, and the pawn push on the real RoChess board goes the way
+  the pawn goes. `state()` reports `puzzle` as before; the log says
+  `[puzzle] waiting for the site's move before playing`;
+* **the evaluation bar is rounded** (v3.20.1): Tk draws it as two polygons whose outer ends
+  are round (the white/black split stays a straight line), the OpenCV overlay fills rounded
+  shapes for the same look, and neither paints a pixel outside the bar's rect.
+
+* Tests: `tests/test_v3201.py` (the puzzle page with the site to move, the hold before a move
+  / its re-arming / its expiry / never on a normal game, `--puzzle-wait-ms`, the pawn arrow on
+  the real RoChess board, the rounded bar in both overlays and its exact rect).
+
 ## v3.20.0 — the site's own widgets: the promotion chooser and the puzzle "Next", and a board that is always found
 
 Three things on a RoChess (Roblox) puzzle page were still done by hand, and one of them broke
@@ -663,6 +693,9 @@ python tests/test_v35.py       # arrow look, knight arrow, arrow reader
 python tests/test_v36.py       # auto-update: version, release parsing, HTTP round-trip, staging, .bat
 python tests/test_v37.py       # reference arrows in blue, castling 2-square arrow, 3x eval bar with the score inside
 python tests/test_v310.py      # puzzle sides alternate: orientation, side to move, my side, worker fork, frame cache
+python tests/test_v319.py      # CPU: max depth, adaptive polling, grabber cache, overlay throttle
+python tests/test_v320.py      # the site's widgets: promotion chooser, puzzle Next, board always found
+python tests/test_v3201.py     # puzzle waits for the site's move; rounded eval bar
 ```
 
 `tests/test_v36.py` runs without the network (a local HTTP server) and checks the update
