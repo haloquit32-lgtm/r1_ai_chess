@@ -1,4 +1,4 @@
-"""v3.22.0-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
+"""v3.22.1-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
 
 What is kept (the stable part, the same code/geometry as the main build):
   * board detection  - `cv_board.find_board` (contour + mask passes, pattern fallback);
@@ -55,8 +55,8 @@ START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 # v3.20.2: the lite build has its OWN version line - a lite fix is published without touching
 # boardvlm/version.py (the main build's version) or version.txt (the main app's updater).
 LITE_SUFFIX = "-lite"
-LITE_BASE = "3.22.0"
-LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.22.0-lite", tag v3.22.0-lite
+LITE_BASE = "3.22.1"
+LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.22.1-lite", tag v3.22.1-lite
 
 # The arrow colours of the main build (v3.7): your move is vivid blue, the opponent's lighter
 ARROW_HEX = "#2f7df6"

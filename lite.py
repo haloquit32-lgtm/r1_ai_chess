@@ -420,8 +420,11 @@ def main(argv: list[str] | None = None) -> int:
     # else: the tray's own "Check for updates" still works through actions["check"]
 
     if not a.no_tray and sys.platform == "win32":
+        # v3.22.1: the glass panel is a Toplevel of the overlay's Tk root - built on the
+        # thread that owns that root (the main loop) instead of a second Tk in a worker
         tray = TL.TrayLite(LITE_VERSION, model=_model, actions=actions,
-                           tooltip=f"ChessVLM Lite {LITE_VERSION}", log=print)
+                           tooltip=f"ChessVLM Lite {LITE_VERSION}", log=print,
+                           root=getattr(overlay, "root", None))
         if not tray.start():
             tray = None
 

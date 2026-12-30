@@ -1,4 +1,5 @@
-"""v3.22.0-lite: the tray icon and its glass menu.
+"""v3.22.1-lite: the tray icon and its glass menu (v3.22.1: the panel is a Toplevel of the
+overlay's Tk root - built on the main loop thread, not in a second Tk of a worker thread).
 
 Why a menu and not "click -> wait":
   the full build's tray only said "Check for updates" and then nothing - the user could not
@@ -261,28 +262,44 @@ class GlassMenu:
 
     WIDTH = 356
     PAD = 14
+    # v3.22.1: the panel may never get the keyboard focus (an override-redirect window of a
+    # background process), so FocusOut alone cannot dismiss it - when the pointer has been
+    # away from the panel for this long the panel closes itself
+    OUT_CLOSE_S = 4.0
 
     def __init__(self, model: Callable[[], list[dict]], actions: dict[str, Callable], *,
-                 log: Callable[[str], None] = print):
+                 log: Callable[[str], None] = print, master=None):
         self.model = model
         self.actions = dict(actions or {})
         self.log = log
+        # v3.22.1: the Tk root of the overlay (main thread).  When it is set the panel is a
+        # Toplevel of that root and must be built from the thread that owns it - a second
+        # `tk.Tk()` in a worker thread is what kept the menu from appearing in the frozen exe.
+        self.master = master
         self.root = None
         self.cv = None
         self._rows: list[tuple[dict, int, int]] = []
         self._hover: str | None = None
         self._closed = False
         self._opened_at = 0.0
+        self._outside_since = 0.0
         self._after_id = None
         self._height = 0
 
     # ------------------------------------------------------------------ show
     def show_at(self, x: int = 100, y: int = 100) -> None:
+        """Show the panel at (x, y).
+
+        With `master` set this runs on the thread that owns that Tk root (the overlay's
+        main loop) and returns at once - the panel is a Toplevel, the main loop drives it.
+        Without `master` the panel creates its own Tk and blocks in `mainloop()`.
+        """
         import tkinter as tk
         items = self._items()
         w, h = self.WIDTH, menu_height(items)
         self._height = h
-        root = tk.Tk()
+        standalone = self.master is None
+        root = tk.Tk() if standalone else tk.Toplevel(self.master)
         self.root = root
         root.withdraw()
         root.overrideredirect(True)
@@ -308,11 +325,15 @@ class GlassMenu:
         root.geometry(f"{w}x{h}+{px}+{py}")
         root.deiconify()
         root.lift()
-        try:
-            root.focus_force()
-        except Exception:  # noqa: BLE001
-            pass
+        if standalone:
+            # only the standalone panel needs the keyboard: the Toplevel path must not take
+            # the focus away from the game (the browser would think the player left)
+            try:
+                root.focus_force()
+            except Exception:  # noqa: BLE001
+                pass
         self._opened_at = time.time()
+        self._outside_since = 0.0
         cv.bind("<Button-1>", self._on_click)
         cv.bind("<Motion>", self._on_move)
         cv.bind("<Leave>", lambda _e: self._set_hover(None))
@@ -321,6 +342,8 @@ class GlassMenu:
         self._draw()
         self._round_window()
         self._schedule()
+        if not standalone:
+            return                     # the overlay's main loop drives the panel (v3.22.1)
         try:
             root.mainloop()
         except Exception as e:  # noqa: BLE001
@@ -343,13 +366,23 @@ class GlassMenu:
                      "dot": THEME["idle"]}]
 
     def close(self) -> None:
+        """Hide the panel.  A Toplevel is destroyed (the main loop keeps running); our own
+        Tk root only leaves `mainloop()` - `show_at` destroys it afterwards."""
+        if self._closed:
+            return
         self._closed = True
         root = self.root
-        if root is not None:
-            try:
+        if root is None:
+            return
+        try:
+            if self.master is not None:
+                root.destroy()
+                self.root = None
+                self.cv = None
+            else:
                 root.quit()
-            except Exception:  # noqa: BLE001
-                pass
+        except Exception:  # noqa: BLE001
+            pass
 
     def _round_window(self) -> None:
         """Windows 11: let DWM round the window corners (soft fallback: nothing happens)."""
@@ -381,7 +414,37 @@ class GlassMenu:
             self._draw()
         except Exception:  # noqa: BLE001
             pass
+        if self._pointer_gone_too_long():
+            self.close()
+            return
         self._schedule()
+
+    def _pointer_inside(self) -> bool:
+        """Is the mouse over the panel?  True when it cannot be told (never closes by itself)."""
+        root = self.root
+        if root is None:
+            return True
+        try:
+            cx, cy = cursor_pos()
+            x0, y0 = root.winfo_rootx(), root.winfo_rooty()
+            return (x0 - 2 <= cx <= x0 + root.winfo_width() + 2
+                    and y0 - 2 <= cy <= y0 + root.winfo_height() + 2)
+        except Exception:  # noqa: BLE001
+            return True
+
+    def _pointer_gone_too_long(self) -> bool:
+        """True once the pointer has stayed outside the panel for `OUT_CLOSE_S` seconds."""
+        try:
+            if self._pointer_inside():
+                self._outside_since = 0.0
+                return False
+            now = time.time()
+            if not self._outside_since:
+                self._outside_since = now
+                return False
+            return (now - self._outside_since) >= self.OUT_CLOSE_S
+        except Exception:  # noqa: BLE001
+            return False
 
     def _draw(self) -> None:
         cv = self.cv
@@ -516,7 +579,11 @@ class GlassMenu:
             iid = None
         self._set_hover(iid)
 
-    def _on_focus_out(self, _ev=None) -> None:
+    def _on_focus_out(self, ev=None) -> None:
+        # Tk bindtags send the events of the canvas to the toplevel binding as well: a
+        # FocusOut that comes from our own child is not the panel losing the focus (v3.22.1)
+        if ev is not None and getattr(ev, "widget", None) not in (None, self.root):
+            return
         # ignore the focus events of the first moments (the window is still settling)
         if time.time() - self._opened_at < 0.35:
             return
@@ -626,12 +693,16 @@ class TrayLite:
 
     def __init__(self, version: str, *, model: Callable[[], list[dict]],
                  actions: dict[str, Callable], tooltip: str | None = None,
-                 log: Callable[[str], None] = print):
+                 log: Callable[[str], None] = print, root=None):
         self.version = str(version)
         self.model = model
         self.actions = dict(actions or {})
         self.tooltip = tooltip or f"{APP_NAME} {version}"
         self.log = log
+        # v3.22.1: the overlay's Tk root (created and driven by the main thread).  The panel
+        # is its Toplevel, so it is built from the main loop instead of a second Tk in a
+        # worker thread - that is what made the menu silently dead in v3.22.0.
+        self.root = root
         self._icon = None
         self.active = False
         self._menu: GlassMenu | None = None
@@ -639,14 +710,45 @@ class TrayLite:
 
     # ------------------------------------------------------------------ menu
     def show_menu(self) -> bool:
-        """Open the glass panel at the cursor (in its own thread)."""
+        """Open the glass panel at the cursor."""
         if os.environ.get("CHESSVLM_NO_MENU"):
             return False
         x, y = cursor_pos()
+        if self.root is not None:
+            # `after` is the one cross-thread call Tkinter supports while the main loop is
+            # running: the callback itself runs on the main thread
+            threading.Thread(target=self._post_open, args=(x, y), daemon=True,
+                             name="chessvlm-lite-menu-post").start()
+            return True
         t = threading.Thread(target=self._menu_thread, args=(x, y), name="chessvlm-lite-menu",
                              daemon=True)
         t.start()
         return True
+
+    def _post_open(self, x: int, y: int) -> None:
+        """Ask the main loop to open the panel (runs on a short-lived thread)."""
+        root = self.root
+        try:
+            root.after(0, lambda: self._open_panel(x, y))
+        except Exception as e:  # noqa: BLE001
+            self.log(f"[tray] menu post: {e}")
+            self._menu_thread(x, y)          # last resort: our own Tk
+
+    def _open_panel(self, x: int, y: int) -> None:
+        """Build the panel on the main thread (scheduled with `root.after`)."""
+        old = self._menu
+        if old is not None:
+            try:
+                old.close()
+            except Exception:  # noqa: BLE001
+                pass
+        menu = GlassMenu(self.model, self._menu_actions(), log=self.log, master=self.root)
+        self._menu = menu
+        try:
+            menu.show_at(x, y)
+        except Exception as e:  # noqa: BLE001
+            self.log(f"[tray] menu: {e}")
+            self._menu = None
 
     def _menu_thread(self, x: int, y: int) -> None:
         try:
