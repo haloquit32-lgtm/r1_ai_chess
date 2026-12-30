@@ -1,8 +1,11 @@
 #!/usr/bin/env python3
 """chess-vlm lite: the evaluation bar and the best-move arrow. Nothing else.
 
-  # default: screen -> CNN -> Stockfish -> the bar and one arrow over the board
+  # default: screen -> CNN -> our own play network -> the bar and one arrow over the board
   python lite.py
+
+  # auto-play: make my moves with the mouse, human-like timing and a human-like cursor
+  python lite.py --play
 
   # only a part of the screen (x0,y0,x1,y1)
   python lite.py --region 0,0,1280,800
@@ -18,13 +21,15 @@
   python lite.py --version
 
 Keys: Esc closes the overlay window; Ctrl+C in the console stops the loop.
-No autoplay, no premoves, no puzzle mode, no site widgets, no hotkeys - by design.
+v3.21: no Stockfish at all - the move, the evaluation and the thinking time come from our own
+`boardvlm.play_net` network.  No premoves, no puzzle mode, no site widgets, no hotkeys.
 """
 from __future__ import annotations
 
 import argparse
 import os
 import sys
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
@@ -34,12 +39,12 @@ import chess  # noqa: E402
 import cv2  # noqa: E402
 
 from boardvlm.lite import (ARROW_HEX, ARROW_SCALE, BOARD_MIN_SCORE, LITE_VERSION,  # noqa: E402
-                           SETTLE_MS, LiteCv2Overlay, LiteGrabber, LiteSession, LiteTracker,
-                           engine_help, eval_bar_place, eval_share, find_engine, hex_to_rgb,
-                           make_lite_overlay)
+                           SETTLE_MS, LiteBrain, LiteCv2Overlay, LiteGrabber, LiteSession,
+                           LiteTracker, eval_bar_place, eval_share, format_score, hex_to_rgb,
+                           make_lite_overlay, score_to_white)
 from boardvlm.cnn_vision import CnnVision  # noqa: E402
-from boardvlm import arrow_style, cv_board, synth  # noqa: E402
-from boardvlm.engine import Stockfish, format_score, score_to_white  # noqa: E402
+from boardvlm import arrow_style, cv_board, human_mouse, synth  # noqa: E402
+from boardvlm.play_net import PlayNet  # noqa: E402
 
 
 class _Tee:
@@ -109,18 +114,22 @@ def parse_box(s: str | None):
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="chess-vlm lite",
-        description="The evaluation bar + the best-move arrow: screen -> CNN -> Stockfish.")
+        description="The evaluation bar + the best-move arrow: screen -> CNN -> our play net.")
     p.add_argument("--region", type=parse_box, default=None,
                    help="only this part of the screen: x0,y0,x1,y1 (default: the whole screen)")
     p.add_argument("--overlay", choices=["auto", "tk", "cv2", "none"], default="auto",
                    help="auto = the transparent overlay on Windows, an OpenCV window elsewhere")
-    p.add_argument("--engine", default=None,
-                   help="path to a Stockfish binary (default: bundled / PATH, see --engine-help)")
-    p.add_argument("--threads", type=int, default=1,
-                   help="Stockfish threads (default 1 - the lite build is meant to be light)")
-    p.add_argument("--hash", type=int, default=64, help="Stockfish hash in MB (default 64)")
-    p.add_argument("--depth", type=int, default=18,
-                   help="stop the search at this depth (0 = no limit), default 18")
+    p.add_argument("--weights", default=None,
+                   help="path to the play network weights (default: boardvlm/data/play_net.npz)")
+    p.add_argument("--play", action="store_true",
+                   help="auto-play: make MY moves with the mouse - after the thinking time the "
+                        "network predicts, along a human-like cursor path")
+    p.add_argument("--play-time", type=float, default=1.0,
+                   help="scale of the predicted thinking time (1.0 = as the network says)")
+    p.add_argument("--play-seed", type=int, default=None,
+                   help="seed of the human mouse/timing jitter (default: random)")
+    p.add_argument("--play-dry-run", action="store_true",
+                   help="with --play: log the drags instead of moving the real mouse")
     p.add_argument("--arrow-scale", type=float, default=ARROW_SCALE,
                    help="arrow size relative to the reference look (default 1.0)")
     p.add_argument("--eval-bar", choices=["auto", "left", "off"], default="auto",
@@ -141,14 +150,13 @@ def build_parser() -> argparse.ArgumentParser:
                    help="one frame, no loop: print the position and the best move")
     p.add_argument("--png", default=None,
                    help="with --once: save the frame with the arrow and the bar to this file")
-    p.add_argument("--engine-help", action="store_true", help="where Stockfish is searched for")
     p.add_argument("--version", action="store_true", help="print the version and exit")
     return p
 
 
 # --------------------------------------------------------------------------- --once
-def run_once(a, engine_path: str | None) -> int:
-    """One frame: detect the board, read it, ask Stockfish, print, maybe draw a PNG."""
+def run_once(a) -> int:
+    """One frame: detect the board, read it, ask our play network, print, maybe draw a PNG."""
     grab = LiteGrabber(a.region)
     frame = grab.grab()
     if frame is None:
@@ -178,29 +186,21 @@ def run_once(a, engine_path: str | None) -> int:
     if board.is_game_over(claim_draw=False):
         print("[lite] game over - no move to suggest")
         return 0
-    if engine_path is None:
-        print("[lite] no Stockfish found - " + engine_help())
-        return 1
-
-    best = None
-    info = None
-    with Stockfish(engine_path, threads=a.threads, hash_mb=a.hash) as sf:
-        res = sf.analyze(board.fen(), depth=a.depth or 18, multipv=1)
-        best = res.get("bestmove")
-        lines = res.get("lines") or []
-        info = lines[0] if lines else None
-    if not best or best == "(none)":
-        print("[lite] the engine returned no move")
+    net = PlayNet(a.weights)
+    res = net.analyse(board, k=3)
+    best = res.get("uci")
+    if not best:
+        print("[lite] the network returned no move")
         return 0
+    info = {"pv": [best], "score_kind": "cp", "score": int(round(res["cp"])), "_turn": "w",
+            "win_share": res["win_share"], "think_s": res["time_s"]}
     try:
         mv = chess.Move.from_uci(best)
         san = board.san(mv)
     except Exception:  # noqa: BLE001
         mv, san = None, best
-    ev = ""
-    if info is not None:
-        kind, val = score_to_white(info, "w" if board.turn else "b")
-        ev = "  " + format_score(kind, val) + f"  (depth {info.get('depth', '?')})"
+    kind, val = score_to_white(info, "w" if board.turn else "b")
+    ev = "  " + format_score(kind, val) + f"  (think {res['time_s']:.1f}s)"
     side = a.side or "w"
     print(f"[lite] best move: {san} ({best}){ev}  [{'your' if (board.turn and side == 'w') or (not board.turn and side == 'b') else 'opponent'} move]")
 
@@ -210,7 +210,7 @@ def run_once(a, engine_path: str | None) -> int:
         img = arrow_style.draw_solid_arrow(img, quad, best, hex_to_rgb(ARROW_HEX),
                                            flipped=bool(vision.last_flipped),
                                            scale=a.arrow_scale)
-        if a.eval_bar != "off" and info is not None:
+        if a.eval_bar != "off":
             pl = eval_bar_place(frame, quad, (0, 0), a.eval_bar)
             if pl is not None:
                 share, label = eval_share(info, bool(board.turn)) or (0.5, "")
@@ -233,29 +233,30 @@ def main(argv: list[str] | None = None) -> int:
     if a.version:
         print(f"chess-vlm lite {LITE_VERSION}")
         return 0
-    if a.engine_help:
-        print(engine_help())
-        return 0
-    engine_path = find_engine(a.engine)
     if a.once:
-        return run_once(a, engine_path)
-    if engine_path is None:
-        print("[lite] no Stockfish found - " + engine_help())
-        return 1
+        return run_once(a)
 
+    brain = LiteBrain(a.weights)
     print(f"chess-vlm lite {LITE_VERSION}")
-    print(f"[lite] engine: {engine_path}")
-    print(f"[lite] overlay: {a.overlay} | depth {a.depth} | threads {a.threads} | "
-          f"eval bar {a.eval_bar} | region {a.region or 'whole screen'}")
+    print(f"[lite] brain: {brain.path}  ({brain.net.meta.get('val_top1', '?')} top-1, "
+          f"{brain.net.meta.get('val_top3', '?')} top-3 on held-out human games; "
+          f"{brain.net.meta.get('n_games', '?')} games)")
+    print(f"[lite] overlay: {a.overlay} | eval bar {a.eval_bar} | "
+          f"region {a.region or 'whole screen'} | play {'on' if a.play else 'off'}")
 
     grabber = LiteGrabber(a.region)
     vision = CnnVision()
     overlay = make_lite_overlay(a.overlay)
+    seed = a.play_seed if a.play_seed is not None else int(time.time() * 1000) % 1000003
+    play_mouse = None
+    if a.play:
+        play_mouse = human_mouse.make_mouse(dry_run=a.play_dry_run)
     session = LiteSession(
-        grabber, vision, engine_path, overlay=overlay, region=a.region,
-        eval_bar=a.eval_bar, arrow_scale=a.arrow_scale, max_depth=a.depth,
-        detect_ms=a.detect_ms, threads=a.threads, hash_mb=a.hash,
-        poll_ms=a.poll_ms, idle_poll_ms=a.idle_poll_ms, side=a.side, settle_ms=a.settle_ms)
+        grabber, vision, overlay=overlay, region=a.region, brain=brain,
+        eval_bar=a.eval_bar, arrow_scale=a.arrow_scale,
+        detect_ms=a.detect_ms,
+        poll_ms=a.poll_ms, idle_poll_ms=a.idle_poll_ms, side=a.side, settle_ms=a.settle_ms,
+        play=a.play, play_mouse=play_mouse, play_time=a.play_time, play_seed=seed)
     overlay.attach(session)
     try:
         overlay.start()                   # the Tk / OpenCV loop: calls session.step()

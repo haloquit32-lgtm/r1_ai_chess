@@ -1,4 +1,4 @@
-"""v3.20.2-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
+"""v3.21.0-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
 
 What is kept (the stable part, the same code/geometry as the main build):
   * board detection  - `cv_board.find_board` (contour + mask passes, pattern fallback);
@@ -8,7 +8,14 @@ What is kept (the stable part, the same code/geometry as the main build):
   * the evaluation bar (same geometry, same round corners, same score curve as v3.20.1);
   * the best-move arrow (`arrow_style`: the same flat blue look; light blue for the
     opponent's move);
-  * Stockfish `go infinite`, streamed, stopped at `max_depth`.
+  * the move and the evaluation - OUR OWN network (`play_net.PlayNet`, v3.21): the policy is
+    how ~1800-Elo people play (behaviour cloning on real human games, no engine moves), the
+    value is the bar's score (Stockfish was the teacher during training only), the time head
+    is how long people think before that move.  Stockfish is NOT part of the lite build any
+    more: no binary, no process, no `go infinite`;
+  * auto-play (`--play`, v3.21) - my own move, dragged by the mouse like a person would:
+    the wait is the network's think time, the path is a curve with a changing speed
+    (`human_mouse`).
 
 What is left out on purpose: auto-play, premoves, puzzle mode, the site's widgets (promotion
 chooser / Next button), hotkeys, tray, self-update, the arrows reader and the thought stream.
@@ -22,26 +29,21 @@ Optimisations:
     warp stays good (`BOARD_MIN_SCORE`), a new search starts only when it drops;
   * the homography is cached for the quad; the warp is compared with the previous one by
     `np.array_equal` - the CNN runs only when the picture really changed;
-  * one long-lived Stockfish process (`new_game=False`, the transposition table is reused
-    between moves) and the search stops at `max_depth` - 0 % CPU while the board waits;
+  * the move is ONE numpy forward (~1 ms): no engine process, no threads, 0 % CPU while the
+    board waits (v3.21);
   * the overlay is redrawn only when something visible changed (same as v3.19).
 """
 from __future__ import annotations
 
 import math
-import os
-import shutil
 import sys
-import threading
 import time
 
 import chess
 import cv2
 import numpy as np
 
-from . import arrow_style, cv_board, fen_utils, synth, think
-from .engine import EngineError, Stockfish, format_score, score_to_white
-from .version import __version__
+from . import arrow_style, cv_board, fen_utils, human_mouse, synth, think
 
 WARP = cv_board.BOARD
 START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
@@ -50,8 +52,8 @@ START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 # v3.20.2: the lite build has its OWN version line - a lite fix is published without touching
 # boardvlm/version.py (the main build's version) or version.txt (the main app's updater).
 LITE_SUFFIX = "-lite"
-LITE_BASE = "3.20.2"
-LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.20.2-lite", tag v3.20.2-lite
+LITE_BASE = "3.21.0"
+LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.21.0-lite", tag v3.21.0-lite
 
 # The arrow colours of the main build (v3.7): your move is vivid blue, the opponent's lighter
 ARROW_HEX = "#2f7df6"
@@ -111,6 +113,19 @@ _PROBLEM_EN = {
 def hex_to_rgb(h: str) -> tuple[int, int, int]:
     h = h.lstrip("#")
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def score_to_white(line: dict, turn: str) -> tuple[str, int]:
+    """Score relative to White: ('cp', 34) or ('mate', -3). (v3.21: own copy, no engine.py)"""
+    sign = 1 if turn == "w" else -1
+    return line["score_kind"], int(sign * line["score"])
+
+
+def format_score(kind: str, val_white: int) -> str:
+    """'+0.34' / '#-3' for the label and the bar."""
+    if kind == "mate":
+        return f"#{val_white}" if val_white > 0 else f"#-{abs(val_white)}"
+    return f"{val_white / 100:+.2f}"
 
 
 def left_button_down() -> bool:
@@ -493,174 +508,57 @@ class LiteTracker:
         return None
 
 
-# --------------------------------------------------------------------------- the engine
-class LiteEngine:
-    """One long-lived Stockfish, streamed: `go infinite` on the position posted last.
+# --------------------------------------------------------------------------- the brain
+class LiteBrain:
+    """v3.21: the lite build's move engine - our own play network, NO Stockfish.
 
-    The thread owns the process.  `post(board)` replaces the position; the newest multipv-1
-    line is kept in `info` together with `_turn` (the side to move of the position it was
-    computed for, so the score is always converted with the colour it belongs to).  The search
-    is stopped at `max_depth`: the bar and the arrow do not need more, and the CPU goes idle
-    while the board waits for a move.
+    `post(board)` answers at once (one numpy forward, a few ms): the policy is the move
+    people of ~1800 Elo play here, the value is the bar's evaluation (its teacher was
+    Stockfish during training only - the binary is not needed any more) and the time head is
+    how long people think before that move.
+
+    `info` keeps the shape the rest of the lite code already speaks:
+        {"pv": [uci], "score_kind": "cp", "score": cp_white, "_turn": "w",
+         "win_share": 0..1, "think_s": seconds, "top": [...]}
     """
 
-    def __init__(self, sf_path: str, threads: int = 1, hash_mb: int = 64, max_depth: int = 18,
-                 log=print):
-        self.sf_path = str(sf_path)
-        self.threads = int(threads)
-        self.hash_mb = int(hash_mb)
-        self.max_depth = int(max_depth)
+    def __init__(self, weights: str | None = None, log=print):
+        from .play_net import PlayNet          # the lite build's own engine (v3.21)
+        self.net = PlayNet(weights)
+        self.path = self.net.path
         self.log = log
-        self.info: dict | None = None      # newest line of the posted position
-        self.fen: str | None = None        # the position `info` belongs to
-        self.gen = 0
-        self.starts = 0
+        self.info: dict | None = None
+        self.fen: str | None = None
+        self.calls = 0
+        self.last_ms = 0.0
         self.errors = 0
-        self._sf: Stockfish | None = None
-        self._pending: chess.Board | None = None
-        self._lock = threading.Lock()
-        self._cv = threading.Condition(self._lock)
-        self._stop = threading.Event()
-        self._searching = False
-        self._retried = -1
-        self._thread = threading.Thread(target=self._run, name="lite-engine", daemon=True)
-        self._thread.start()
 
-    # -- commands -------------------------------------------------------------
-    def post(self, board: chess.Board) -> None:
-        """Analyse `board` now (the search of the previous position is dropped)."""
-        with self._cv:
-            self._pending = board.copy()
-            self.gen += 1
-            self.info = None
-            self.fen = board.fen()
-            self._cv.notify()
-        if self._searching and self._sf is not None:
-            try:
-                self._sf.stop()          # wakes the reader: iter_updates() ends with bestmove
-            except Exception:  # noqa: BLE001
-                pass
+    def post(self, board: chess.Board) -> dict | None:
+        """Analyse a position: the human policy move + the eval + the predicted think time."""
+        t0 = time.perf_counter()
+        try:
+            res = self.net.analyse(board, k=3)
+        except Exception as e:  # noqa: BLE001 - a bad read must never kill the loop
+            self.errors += 1
+            self.log(f"[lite] brain error: {e}")
+            return None
+        self.last_ms = (time.perf_counter() - t0) * 1000.0
+        self.calls += 1
+        uci = res.get("uci")
+        self.info = {
+            "pv": [uci] if uci else [],
+            "score_kind": "cp",
+            "score": int(round(res.get("cp", 0.0))),
+            "_turn": "w",
+            "win_share": float(res.get("win_share", 0.5)),
+            "think_s": float(res.get("time_s", 0.0)),
+            "top": res.get("top") or [],
+        }
+        self.fen = board.fen()
+        return self.info
 
     def close(self) -> None:
-        self._stop.set()
-        with self._cv:
-            self._cv.notify_all()
-        sf = self._sf
-        if sf is not None:
-            try:
-                sf.stop()
-            except Exception:  # noqa: BLE001
-                pass
-        self._thread.join(timeout=1.5)
-        if sf is not None:
-            try:
-                sf.quit()
-            except Exception:  # noqa: BLE001
-                pass
-            self._sf = None
-
-    # -- the thread -----------------------------------------------------------
-    def _open(self) -> Stockfish | None:
-        try:
-            self._sf = Stockfish(self.sf_path, threads=self.threads, hash_mb=self.hash_mb)
-            return self._sf
-        except Exception as e:  # noqa: BLE001
-            self.errors += 1
-            self._sf = None
-            self.log(f"[lite] Stockfish did not start: {e}")
-            return None
-
-    def _run(self) -> None:
-        while not self._stop.is_set():
-            with self._cv:
-                while self._pending is None and not self._stop.is_set():
-                    self._cv.wait(0.1)
-                board = self._pending
-                self._pending = None
-                gen = self.gen
-            if board is None or self._stop.is_set():
-                continue
-            if self._sf is None or not self._sf.alive():
-                if self._open() is None:
-                    self._stop.wait(1.0)
-                    continue
-            self._search(board, gen)
-            # self-healing: the engine can answer `stop` right after the new `go infinite`
-            # (a race between post() and the start of the search) - the search then ends with
-            # no line at all; just run it again once for the same position
-            with self._lock:
-                retry = (self.info is None and self._pending is None and gen == self.gen
-                         and not self._stop.is_set() and self._retried != gen
-                         and self._sf is not None)
-                if retry:
-                    self._retried = gen
-                    self._pending = board
-        if self._sf is not None:
-            try:
-                self._sf.quit()
-            except Exception:  # noqa: BLE001
-                pass
-            self._sf = None
-
-    def _search(self, board: chess.Board, gen: int) -> None:
-        sf = self._sf
-        if sf is None:
-            return
-        turn = "w" if board.turn else "b"
-        with self._lock:
-            # v3.20.2: a move arrived while the engine was still starting up (the first
-            # `go infinite` waits for the process).  Starting that search now would run it
-            # for ever: `post()` saw `_searching` False and sent no `stop`, and the thread
-            # drained an infinite search - the new position was never analysed (the arrow
-            # kept the move of the position before it).
-            if gen != self.gen or self._pending is not None or self._stop.is_set():
-                return
-        self._searching = True
-        self.starts += 1
-        stopped_at = -1
-        asked_stop = False
-        try:
-            sf.start_infinite(board.fen(), multipv=1, new_game=False)
-            for upd in sf.iter_updates():
-                if "bestmove" in upd:
-                    break
-                with self._lock:
-                    superseded = (self._pending is not None or gen != self.gen
-                                  or self._stop.is_set())
-                if superseded:
-                    # v3.20.2: the `stop` can be missed (the position was posted while the
-                    # engine was still starting): ask for it here as well, once, then drain
-                    if not asked_stop:
-                        asked_stop = True
-                        sf.stop()
-                    continue                 # drain to bestmove, then take the new position
-                line = dict(upd)
-                line["_turn"] = turn
-                if int(line.get("multipv", 1) or 1) == 1:
-                    self.info = line
-                    d = int(line.get("depth", 0) or 0)
-                    if self.max_depth and d >= self.max_depth and d != stopped_at:
-                        stopped_at = d
-                        sf.stop()            # enough: idle until the position changes
-        except EngineError as e:
-            self.errors += 1
-            self.log(f"[lite] Stockfish failed ({e}) - restarting it")
-            self._kill()
-        except Exception as e:  # noqa: BLE001
-            self.errors += 1
-            self.log(f"[lite] engine error: {e}")
-            self._kill()
-        finally:
-            self._searching = False
-
-    def _kill(self) -> None:
-        sf = self._sf
-        self._sf = None
-        if sf is not None:
-            try:
-                sf.quit()
-            except Exception:  # noqa: BLE001
-                pass
+        pass
 
 
 # --------------------------------------------------------------------------- the session
@@ -674,23 +572,23 @@ class LiteSession:
     BOARD_CROP_PAD = 12      # px kept around the board quad when grabbing only the board
     BAR_CROP_PAD = 72        # px kept to the LEFT of the board: the eval bar lives there
 
-    def __init__(self, grabber, vision, sf_path: str | None = None, *, overlay=None,
+    def __init__(self, grabber, vision, *, overlay=None,
                  region: tuple[int, int, int, int] | None = None,
-                 engine=None, eval_bar: str = "auto", arrow_scale: float = ARROW_SCALE,
-                 max_depth: int = 18, detect_ms: int = 1200,
-                 threads: int = 1, hash_mb: int = 64,
+                 brain=None, weights: str | None = None,
+                 eval_bar: str = "auto", arrow_scale: float = ARROW_SCALE,
+                 detect_ms: int = 1200,
                  poll_ms: int = 20, idle_poll_ms: int = 40,
                  side: str | None = None, settle_ms: int = SETTLE_MS,
-                 mouse_down=None, log=print):
+                 mouse_down=None,
+                 play: bool = False, play_mouse=None, play_time: float = 1.0,
+                 play_seed: int = 0, play_sleep=None, log=print):
         self.grabber = grabber
         self.vision = vision
-        self.sf_path = sf_path
         self.overlay = overlay if overlay is not None else NullOverlay(log=log)
         self.log = log
         self.origin = (int(region[0]), int(region[1])) if region else (0, 0)
         self.eval_bar_mode = str(eval_bar or "auto")
         self.arrow_scale = float(arrow_scale)
-        self.max_depth = int(max_depth)
         self.detect_ms = int(detect_ms)
         self.poll_ms = int(poll_ms)
         self.idle_poll_ms = int(idle_poll_ms)
@@ -700,16 +598,25 @@ class LiteSession:
         self.mouse_down = mouse_down or left_button_down
 
         self.tracker = LiteTracker()
-        self.engine = engine
+        # v3.21: the analyser is our own play network - Stockfish is gone from the lite build
+        self.brain = brain if brain is not None else LiteBrain(weights, log=log)
+        self.engine = self.brain                # the name the rest of this class uses
         self._engine_own = False
-        if self.engine is None and sf_path:
-            self.engine = LiteEngine(sf_path, threads=threads, hash_mb=hash_mb,
-                                     max_depth=max_depth, log=log)
-            self._engine_own = True
 
         self.done = False
         self.stats = {"frames": 0, "detections": 0, "reads": 0, "changes": 0,
-                      "engine_starts": 0, "board_lost": 0}
+                      "analyses": 0, "board_lost": 0, "plays": 0}
+        # v3.21: auto-play - my own move, dragged by the mouse the way a person would
+        self.play = bool(play)
+        self.play_mouse = play_mouse
+        self.play_time = float(play_time)
+        self.play_rng = np.random.default_rng(int(play_seed))
+        self.play_sleep = play_sleep or time.sleep
+        self._play_plan_fen: str | None = None
+        self._play_played_fen: str | None = None
+        self._play_uci: str | None = None
+        self._play_due = 0.0
+        self._play_wait = 0.0        # the planned wait for the current position (seconds)
         self.frame: np.ndarray | None = None
         self.quad: np.ndarray | None = None          # board corners, region-frame coordinates
         self.flipped = False
@@ -889,10 +796,14 @@ class LiteSession:
 
     # -- the tick ---------------------------------------------------------------
     def step(self) -> None:
+        """One tick: read the board, then (v3.21) make my move if auto-play is on."""
         if self.done:
             return
         now = time.perf_counter()
+        self._tick_board(now)
+        self._play_tick(now)
 
+    def _tick_board(self, now: float) -> None:
         if self.quad is None:
             # no board yet (start, or the board was lost): search the screen (throttled)
             if not self._detect(now):
@@ -993,9 +904,14 @@ class LiteSession:
         if fen == self._posted_fen:
             return
         self._posted_fen = fen
-        self.stats["engine_starts"] += 1
-        self.engine.post(board)
-        self.log(f"[lite] {self.status}: {fen}  (engine start #{self.stats['engine_starts']})")
+        self.stats["analyses"] += 1
+        info = self.engine.post(board)       # v3.21: our network, a few ms, no process
+        n = self.stats["analyses"]
+        if info and info.get("pv"):
+            self.log(f"[lite] {self.status}: {fen}  -> {info['pv'][0]}  "
+                     f"think {info.get('think_s', 0.0):.1f}s  (analysis #{n})")
+        else:
+            self.log(f"[lite] {self.status}: {fen}  (analysis #{n})")
 
     def _game_result(self, board: chess.Board) -> str:
         """Result text of a finished position (the wording of the main build)."""
@@ -1052,14 +968,16 @@ class LiteSession:
             turn = "w" if self.board.turn else "b"
         kind, val = score_to_white(info, turn)
         ev = format_score(kind, val)
-        depth = info.get("depth", "?")
         prefix = "opponent: " if self._opp_turn() else "your move: "
         check = ""
         try:
             check = "   (check)" if self.board is not None and self.board.is_check() else ""
         except Exception:  # noqa: BLE001
             check = ""
-        return f"{prefix}{san}   {ev}   d{depth}{check}"
+        # v3.21: instead of a Stockfish depth - how long a person thinks before this move
+        think = info.get("think_s")
+        ts = f"   {float(think):.1f}s" if think is not None else ""
+        return f"{prefix}{san}   {ev}{ts}{check}"
 
     def _bar_placement(self) -> dict | None:
         """Where the bar goes (cached: it moves only when the board window moves)."""
@@ -1119,6 +1037,67 @@ class LiteSession:
             return None
         return {"side": placement["side"], "rect": placement["rect"],
                 "free": bool(placement.get("free")), "share": round(sh[0], 4), "text": sh[1]}
+
+    # -- auto-play: my move, the human way (v3.21) ------------------------------
+    PLAY_MIN_S = 0.35        # never instant: a person needs at least this long
+    PLAY_MAX_S = 25.0        # and the wait is capped (the site's own clock runs anyway)
+
+    def _play_tick(self, now: float) -> None:
+        """Make MY move with the mouse, after the think time the network predicts.
+
+        The wait starts when my position appears; the move itself is a human-like drag
+        (`human_mouse.drag_move_human`): a curve instead of a line, a changing speed, a small
+        pause before pressing and before releasing.  One move per position, and only when it
+        is my turn and the game is still on.
+        """
+        if not self.play or self.board is None or self.quad is None:
+            return
+        if self._over_text or self._opp_turn():
+            return
+        info = self._engine_info()
+        if info is None:
+            return
+        pv = info.get("pv") or []
+        if not pv:
+            return
+        fen = self.board.fen()
+        if fen == self._play_played_fen:          # already played here
+            return
+        if fen != self._play_plan_fen:
+            # a new position of mine: the network says how long a person thinks here
+            think = float(info.get("think_s") or 0.0) * self.play_time
+            think *= float(self.play_rng.uniform(0.82, 1.18))      # people are not clocks
+            think = max(self.PLAY_MIN_S, min(self.PLAY_MAX_S, think))
+            self._play_plan_fen = fen
+            self._play_uci = str(pv[0])
+            self._play_wait = think
+            self._play_due = now + think
+            self.log(f"[play] my move {self._play_uci} in {think:.1f}s (the network's think time)")
+            return
+        if now < self._play_due or not self._play_uci:
+            return
+        uci = self._play_uci
+        self._play_played_fen = fen
+        self._play_uci = None
+        if self._drag_move(uci):
+            self.stats["plays"] += 1
+
+    def _drag_move(self, uci: str) -> bool:
+        """Drag the piece of `uci` on screen (human-like mouse); True when it was done."""
+        if self.play_mouse is None or self.quad is None:
+            return False
+        pts = arrow_style.arrow_path_screen(uci, self.quad, self.origin, flipped=self.flipped)
+        if not pts or len(pts) < 2:
+            return False
+        try:
+            res = human_mouse.drag_move_human(self.play_mouse, pts[0], pts[-1],
+                                              rng=self.play_rng, sleep=self.play_sleep)
+        except Exception as e:  # noqa: BLE001 - a failed drag is only a missed move
+            self.log(f"[play] drag failed: {e}")
+            return False
+        self.log(f"[play] {uci}: dragged in {res['duration_ms']:.0f} ms "
+                 f"({len(res['points'])} points)")
+        return True
 
     def state(self) -> dict:
         """What the overlay draws: the arrow (if any), the bar and the label."""
@@ -1548,79 +1527,6 @@ def make_lite_overlay(kind: str = "auto", log=print):
     if kind == "cv2":
         return LiteCv2Overlay(log=log)
     return NullOverlay(log=log)
-
-
-# --------------------------------------------------------------------------- engine search
-# Per platform, best build first (the same order as cli.py; the lite build keeps its own copy
-# so it does not import cli -> boardvlm.pipeline)
-_WIN_ENGINES = [
-    "stockfish-windows-x86-64-avx2.exe",
-    "stockfish-windows-x86-64-avx512.exe",
-    "stockfish-windows-x86-64-bmi2.exe",
-    "stockfish-windows-x86-64-sse41-popcnt.exe",
-    "stockfish-windows-x86-64.exe",
-]
-_LINUX_ENGINES = [
-    "stockfish-ubuntu-x86-64-avx2",
-    "stockfish-ubuntu-x86-64-avx512",
-    "stockfish-ubuntu-x86-64-bmi2",
-    "stockfish-ubuntu-x86-64-sse41-popcnt",
-    "stockfish-ubuntu-x86-64",
-]
-_MAC_ENGINES = [
-    "stockfish-macos-m1-apple-silicon",
-    "stockfish-macos-x86-64-avx2",
-    "stockfish-macos-x86-64-bmi2",
-    "stockfish-macos-x86-64-sse41-popcnt",
-    "stockfish-macos-x86-64",
-]
-_NOT_AN_ENGINE = (".zip", ".tar", ".gz", ".7z", ".txt", ".md", ".cff", ".json", ".yml", ".yaml")
-
-
-def _engine_order() -> list[str]:
-    if sys.platform == "win32":
-        return _WIN_ENGINES + _LINUX_ENGINES + _MAC_ENGINES
-    if sys.platform == "darwin":
-        return _MAC_ENGINES + _LINUX_ENGINES + _WIN_ENGINES
-    return _LINUX_ENGINES + _WIN_ENGINES + _MAC_ENGINES
-
-
-def find_engine(explicit: str | None = None) -> str | None:
-    """A usable Stockfish for this OS: `explicit`, $STOCKFISH, bin/stockfish/ next to the code
-    (the exe bundle keeps it in _internal/bin/stockfish), or PATH."""
-    if explicit:
-        return explicit if os.path.isfile(explicit) else None
-    env = os.environ.get("STOCKFISH")
-    if env and os.path.isfile(env):
-        return env
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))   # repo / _internal
-    bindir = os.path.join(root, "bin", "stockfish")
-    for name in _engine_order():
-        p = os.path.join(bindir, name)
-        if os.path.isfile(p):
-            return p
-    if os.path.isdir(bindir):
-        for name in sorted(os.listdir(bindir)):
-            low = name.lower()
-            if not low.startswith("stockfish") or low.endswith(_NOT_AN_ENGINE):
-                continue
-            if (sys.platform == "win32") == low.endswith(".exe"):
-                p = os.path.join(bindir, name)
-                if os.path.isfile(p):
-                    return p
-    for cand in ("stockfish", "stockfish.exe"):
-        w = shutil.which(cand)
-        if w:
-            return w
-    return None
-
-
-def engine_help() -> str:
-    return (
-        "[lite] Stockfish binary not found. Put a Stockfish build into bin/stockfish/ "
-        "(Windows: stockfish-windows-x86-64-avx2.exe), or pass --engine C:\\path\\to\\stockfish.exe, "
-        "or set the STOCKFISH environment variable."
-    )
 
 
 # --------------------------------------------------------------------------- screen capture

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for v3.20.2-lite -- the small build: the evaluation bar + the best-move arrow.
+"""Tests for the lite build (v3.21.0) -- the evaluation bar + the best-move arrow.
 
 What is checked here:
   * the lite module imports only what it needs - no boardvlm.live (no autoplay, premoves,
@@ -10,7 +10,7 @@ What is checked here:
   * a move on the board is tracked (a single legal move) and the engine restarts on it;
   * the state the overlay draws: the best move with the right colour (blue for you, light
     blue for the opponent), the evaluation bar left of the board with the score inside;
-  * the bar maths (share from a Stockfish score), the clamping at the frame edge;
+  * the bar maths (share from the network's win probability), the clamping at the frame edge;
   * the Tk overlay: the arrow + the rounded bar polygons + the label, and the redraw
     short-circuit (the same state is not drawn twice);
   * the OpenCV bar stays inside its rect;
@@ -37,7 +37,6 @@ sys.path.insert(0, HERE)
 from boardvlm import lite, synth  # noqa: E402
 from boardvlm.cnn_vision import CnnVision  # noqa: E402
 from boardvlm.lite import LITE_VERSION  # noqa: E402
-from test_pipeline import ENGINE  # noqa: E402
 from test_v311 import QUAD  # noqa: E402
 
 FEN_OPENING = "r1bqkbnr/pppp1ppp/2n5/4p3/2B1P3/5N2/PPPP1PPP/RNBQK2R w KQkq - 4 4"
@@ -109,8 +108,7 @@ class _Grabber:
 def _session(frame: np.ndarray, **kw):
     kw.setdefault("log", lambda *a: None)
     g = _Grabber(frame)
-    kw.setdefault("max_depth", 12)
-    sess = lite.LiteSession(g, CnnVision(), ENGINE, **kw)
+    sess = lite.LiteSession(g, CnnVision(), **kw)
     return sess, g
 
 
@@ -126,7 +124,7 @@ def _wait_info(sess, timeout: float = 8.0):
 
 # --------------------------------------------------------------------------- 1. dev plan
 def test_the_lite_import_graph_is_small():
-    print("\n[v3.20.2-lite] the lite build does not import the live session or its features")
+    print("\n[v3.21.0-lite] the lite build does not import the live session or its features")
     code = (
         "import sys; sys.path.insert(0, %r); import boardvlm.lite; "
         "mods = ['boardvlm.live', 'boardvlm.autoplay', 'boardvlm.premove', 'boardvlm.puzzle', "
@@ -143,7 +141,7 @@ def test_the_lite_import_graph_is_small():
 
 # --------------------------------------------------------------------------- 2. the loop
 def test_board_is_found_once_and_read_only_on_a_change():
-    print("\n[v3.20.2-lite] one detection, one read while the board is unchanged, a move = a read")
+    print("\n[v3.21.0-lite] one detection, one read while the board is unchanged, a move = a read")
     frame = _screen(_board_warp(FEN_OPENING))
     sess, g = _session(frame)
     try:
@@ -153,7 +151,7 @@ def test_board_is_found_once_and_read_only_on_a_change():
         assert sess.stats["detections"] == 1, sess.stats
         assert sess.stats["reads"] == 1, sess.stats
         assert sess.stats["changes"] == 1, sess.stats
-        assert sess.stats["engine_starts"] == 1, sess.stats
+        assert sess.stats["analyses"] == 1, sess.stats
         assert sess.board is not None and sess.board.board_fen() == chess.Board(FEN_OPENING).board_fen()
         print(f"   10 ticks: detections {sess.stats['detections']}, reads {sess.stats['reads']}, "
               f"changes {sess.stats['changes']}")
@@ -167,11 +165,11 @@ def test_board_is_found_once_and_read_only_on_a_change():
         assert _step_until(sess, lambda: sess.stats["changes"] == 2), sess.stats
         assert sess.stats["reads"] == 2, sess.stats
         assert sess.stats["changes"] == 2, sess.stats
-        assert sess.stats["engine_starts"] == 2, sess.stats
+        assert sess.stats["analyses"] == 2, sess.stats
         assert sess.status == "move d4", sess.status
         assert sess.board.fen().split()[0] == after.fen().split()[0]
         print(f"   after d2d4: status '{sess.status}', reads {sess.stats['reads']}, "
-              f"engine starts {sess.stats['engine_starts']}")
+              f"analyses {sess.stats['analyses']}")
 
         # the board area is grabbed (grab_rect), the whole frame only for the detection
         assert g.grabs == 1, g.grabs
@@ -185,7 +183,7 @@ def test_board_is_found_once_and_read_only_on_a_change():
 
 
 def test_cursor_blip_off_the_board_costs_no_read():
-    print("\n[v3.20.2-lite] a change OFF the board (a cursor, a clock) is warped away - no read")
+    print("\n[v3.21.0-lite] a change OFF the board (a cursor, a clock) is warped away - no read")
     frame = _screen(_board_warp(FEN_OPENING))
     sess, g = _session(frame)
     try:
@@ -204,7 +202,7 @@ def test_cursor_blip_off_the_board_costs_no_read():
 
 # --------------------------------------------------------------------------- 3. the state
 def test_state_arrow_colour_and_eval_bar():
-    print("\n[v3.20.2-lite] the state: best move (blue for you / light blue for the opponent), the bar")
+    print("\n[v3.21.0-lite] the state: best move (blue for you / light blue for the opponent), the bar")
     frame = _screen(_board_warp(FEN_OPENING))
     sess, g = _session(frame)
     try:
@@ -215,7 +213,7 @@ def test_state_arrow_colour_and_eval_bar():
         assert len(st["boxes"]) == 1 and st["boxes"][0]["uci"] == best, st["boxes"]
         assert st["boxes"][0]["hex"] == lite.ARROW_HEX, st["boxes"]          # your move: blue
         assert st["label"].startswith("your move: "), st["label"]
-        assert "d" in st["label"], st["label"]
+        assert "s" in st["label"], st["label"]          # v3.21: "... <think>s"
         bar = st["eval_bar"]
         assert bar is not None and bar["side"] == "left", bar
         assert bar["rect"][2] <= 100, bar                 # the bar is LEFT of the board (x=100)
@@ -234,7 +232,7 @@ def test_state_arrow_colour_and_eval_bar():
 
 
 def test_eval_bar_maths_and_clamping():
-    print("\n[v3.20.2-lite] the bar maths: score -> share, mate, clamped at the frame edge")
+    print("\n[v3.21.0-lite] the bar maths: score -> share, mate, clamped at the frame edge")
     sh, lab = lite.eval_share({"score_kind": "cp", "score": 0, "_turn": "w"}, True)
     assert abs(sh - 0.5) < 1e-6 and lab == "+0.00", (sh, lab)
     sh, lab = lite.eval_share({"score_kind": "cp", "score": 500, "_turn": "w"}, True)
@@ -257,7 +255,7 @@ def test_eval_bar_maths_and_clamping():
 
 
 def test_checkmate_is_the_end_of_the_game():
-    print("\n[v3.20.2-lite] a mate: no arrow, the bar says mate")
+    print("\n[v3.21.0-lite] a mate: no arrow, the bar says mate")
     sess, g = _session(_screen(_board_warp(FEN_MATE)))
     try:
         sess.step()
@@ -266,7 +264,7 @@ def test_checkmate_is_the_end_of_the_game():
         assert "Checkmate" in st["label"], st["label"]
         bar = st["eval_bar"]
         assert bar is not None and bar["text"] == "mate", bar
-        assert sess.stats["engine_starts"] == 0, sess.stats     # no engine run on a finished game
+        assert sess.stats["analyses"] == 0, sess.stats     # no analysis of a finished game
         print(f"   '{st['label']}' | bar '{bar['text']}' share {bar['share']}")
     finally:
         sess.close()
@@ -289,11 +287,11 @@ def test_a_dragged_piece_is_not_a_move():
         g.frame = _screen(_board_warp(lift.fen(), hl=("e7", "e5")))
         assert _step_until(sess, lambda: sess.stats["reads"] == 2, timeout=2.0), sess.stats
         assert sess.stats["changes"] == 1, sess.stats          # not a move
-        assert sess.stats["engine_starts"] == 1, sess.stats    # the engine was NOT restarted
+        assert sess.stats["analyses"] == 1, sess.stats    # the position was NOT analysed again
         assert sess.board.board_fen() == before.board_fen(), sess.board.fen()
         assert "ignored" in sess.status, sess.status
         print(f"   the lifted pawn: status '{sess.status}', reads {sess.stats['reads']}, "
-              f"engine starts {sess.stats['engine_starts']}")
+              f"analyses {sess.stats['analyses']}")
 
         # the button is held: the released picture is not counted either, however long it stays
         held["down"] = True
@@ -303,12 +301,12 @@ def test_a_dragged_piece_is_not_a_move():
         for _ in range(12):
             sess.step()
             time.sleep(0.02)
-        assert sess.stats["changes"] == 1 and sess.stats["engine_starts"] == 1, sess.stats
+        assert sess.stats["changes"] == 1 and sess.stats["analyses"] == 1, sess.stats
         held["down"] = False
         assert _step_until(sess, lambda: sess.stats["changes"] == 2), sess.stats
         assert sess.status == "move d4", sess.status
         assert sess.board.board_fen() == after.board_fen(), sess.board.fen()
-        print(f"   mouse released: '{sess.status}', engine starts {sess.stats['engine_starts']}")
+        print(f"   mouse released: '{sess.status}', analyses {sess.stats['analyses']}")
     finally:
         sess.close()
 
@@ -439,7 +437,7 @@ def test_stalemate_and_check():
         st = sess.state()
         assert not st["boxes"], st["boxes"]
         assert "Stalemate" in st["label"], st["label"]
-        assert sess.stats["engine_starts"] == 0, sess.stats
+        assert sess.stats["analyses"] == 0, sess.stats
         print(f"   stalemate: '{st['label']}'")
     finally:
         sess.close()
@@ -490,7 +488,7 @@ def sums_hex(items) -> int:
 
 
 def test_tk_overlay_draws_arrow_bar_label_and_short_circuits():
-    print("\n[v3.20.2-lite] the Tk overlay: arrow + rounded bar + label, no redraw of the same state")
+    print("\n[v3.21.0-lite] the Tk overlay: arrow + rounded bar + label, no redraw of the same state")
     ov = object.__new__(lite.LiteTkOverlay)
     ov.canvas = _FakeCanvas()
     ov.min_redraw_s = 0.04
@@ -530,7 +528,7 @@ def test_tk_overlay_draws_arrow_bar_label_and_short_circuits():
 
 
 def test_cv2_bar_stays_inside_its_rect():
-    print("\n[v3.20.2-lite] the OpenCV bar: round corners, never a pixel outside its rect")
+    print("\n[v3.21.0-lite] the OpenCV bar: round corners, never a pixel outside its rect")
     img = np.full((900, 1400, 3), 30, np.uint8)
     bar = {"side": "left", "rect": (360, 50, 378, 850), "share": 0.7, "text": "+1.50", "free": True}
     lite.LiteCv2Overlay._draw_bar(img, bar, (0, 0), False)
@@ -545,7 +543,7 @@ def test_cv2_bar_stays_inside_its_rect():
 
 # --------------------------------------------------------------------------- 5. the tracker
 def test_tracker_castling_highlight_and_reset():
-    print("\n[v3.20.2-lite] the tracker: a legal move, castling, the highlight fallback")
+    print("\n[v3.21.0-lite] the tracker: a legal move, castling, the highlight fallback")
     tr = lite.LiteTracker()
     b = chess.Board("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1")
     board, status = tr.update(b)
@@ -571,7 +569,7 @@ def test_tracker_castling_highlight_and_reset():
 
 # --------------------------------------------------------------------------- 6. the CLI
 def test_cli_version_and_once():
-    print("\n[v3.20.2-lite] the CLI: --version, and --once prints the position and the best move")
+    print("\n[v3.21.0-lite] the CLI: --version, and --once prints the position and the best move")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "lite.py"), "--version"],
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
@@ -596,7 +594,7 @@ def test_cli_version_and_once():
     try:
         buf = io.StringIO()
         with redirect_stdout(buf):
-            rc = lite_cli.main(["--once", "--engine", ENGINE, "--depth", "10"])
+            rc = lite_cli.main(["--once"])
         text = buf.getvalue()
     finally:
         lite_cli.LiteGrabber = orig
@@ -621,7 +619,7 @@ def _main() -> int:
     test_cv2_bar_stays_inside_its_rect()
     test_tracker_castling_highlight_and_reset()
     test_cli_version_and_once()
-    print("\nV3.20.2-LITE TESTS PASSED")
+    print("\nV3.21.0-LITE TESTS PASSED")
     return 0
 
 

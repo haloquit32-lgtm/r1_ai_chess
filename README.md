@@ -3,6 +3,76 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.21.0 lite — no Stockfish: our own network plays like a 1800 human, and a human mouse
+
+The lite build has **no Stockfish at all** now (no binary, no process, no `go infinite`).
+The move, the evaluation and the thinking time come from **our own network**
+(`boardvlm/play_net.py`, pure numpy, ~5 ms a position), and the lite build can **play the
+move for you** with the mouse — slowly, after the time a person would think, along a path
+that is not a straight line. Release: tag **`v3.21.0-lite`**.
+
+### The network (`boardvlm/play_net.py`, one trunk 1152-256-256, three heads)
+
+| head | what it answers | trained on |
+|---|---|---|
+| policy (4096 = from\*64+to) | the move a ~1800-Elo person plays here | **real human games only** (behaviour cloning) |
+| value (tanh, white win) | the evaluation bar | **Stockfish's score** (the teacher; depth 8) |
+| time (4096, log1p s) | how long people think before the move | the games' own clocks (`%clk`) |
+
+* **the moves are people's moves.** 3 029 rated chess.com blitz/rapid games of players
+  **1650–1950 Elo** (average 1814), 222 522 positions, filtered to the openings asked for:
+  white **1.e4 / 1.d4** + the **Goering Gambit** (1.e4 e5 2.Nf3 Nc6 3.d4 exd4 4.c3), black
+  **Caro-Kann**, the **French Defence**, the **Modern Defence**. No engine move is in the
+  policy — that is what would make it a bot; Stockfish only teaches the *evaluation*.
+* **repertoire** (`play_net.repertoire_moves`): the first moves are narrowed to those
+  openings and the network picks among them by its own probabilities — white 1.e4 (69 %) / 1.d4
+  (31 %); black against 1.e4: French / Caro-Kann / Modern, against 1.d4: the Modern Defence;
+  1.e4 e5 2.Nf3 Nc6 -> 3.d4 (the gambit). After the opening it is the network's own game.
+* **the time head** remembers which moves people think about and which they play at once:
+  `think_time(board, uci)` / `analyse(board)["time_s"]`. On held-out games the median error of
+  the predicted thinking time is 1.75 s.
+* **honest metrics** (5 % of the games held out): top-1 **22.2 %**, top-3 **42.3 %** among
+  legal moves, value sign **71.2 %**. (The full-build `human_engine` notes top-1 26 % / top-2
+  40 % on 2300+ games and then blunders 24 % of the time without a guard — this net is
+  trained at the requested 1800 level and, unlike that one, its first move is what the
+  evaluation bar shows.)
+* weights: `boardvlm/data/play_net.npz` (2.8 MB, float16) — in the repo, so the lite build
+  needs no download.
+
+### Auto-play (`python lite.py --play`)
+
+* **the wait is the network's think time** for that position (`--play-time` scales it, ±18 %
+  jitter, clamped to 0.35–25 s) — one drag per position, only on your turn, never on a
+  finished game;
+* **the cursor moves like a hand** (`boardvlm/human_mouse.py`): a quadratic Bezier curve with
+  a random sideways bend (5–19 % of the distance), a small tremor, an overshoot on long
+  moves, an eased speed profile (slow start, fast middle, slow end) with per-step jitter
+  (log-normal), an occasional hesitation pause; the cursor goes to the piece first, presses,
+  drags along a second curve, holds a moment and releases exactly on the centre of the
+  target square;
+* `--play-dry-run` logs the drags instead of moving the real mouse; `--play-seed` makes it
+  reproducible.
+
+### What else changed
+
+* `boardvlm/lite.py`: `LiteEngine` (Stockfish) is gone -> `LiteBrain` (our network);
+  `--engine/--threads/--hash/--depth/--engine-help` are gone, `--weights`, `--play`,
+  `--play-time`, `--play-seed`, `--play-dry-run` are new; the label shows the predicted
+  thinking time instead of a depth; `boardvlm.lite` no longer imports `boardvlm.engine` at
+  all (the two tiny score-formatting helpers are local copies), so the lite import graph is
+  unchanged for the test that guards it;
+* `chessvlm_lite.spec` + `release-lite.yml`: no Stockfish download, `play_net.npz` is
+  bundled, the smoke test fails the build if any `stockfish*` file is in the bundle;
+* `tools/fetch_games_1800.py` (collect ~1800-Elo games, opening tag per game),
+  `tools/train_play.py` (the trainer: numpy, Adam, weighted sampling of the wanted openings,
+  Stockfish depth-8 labels for the value, clocks for the time, honest held-out metrics);
+* bugs found while training: the `analyse()` time came from the first legal move instead of
+  the chosen one (a move index vs a position in the filtered list); fixed.
+
+Tests: `tests/test_v321.py` (the net's contract, the bar from its win share, the time head,
+the repertoire, the human mouse path/speed/press-release, the auto-play timing and the drag,
+"no Stockfish in the lite build") + `tests/test_lite.py` (now without Stockfish).
+
 ## v3.20.2 lite — the small build: the evaluation bar and the best-move arrow, nothing else
 
 A cut-down build of 3.20.1 for anyone who only wants **the bar and the hint**, as fast and as
@@ -74,7 +144,7 @@ python lite.py --region 0,0,1280,800    # only a part of the screen
 python lite.py --overlay cv2            # a normal OpenCV window (any OS)
 python lite.py --depth 16 --side b --eval-bar off
 python lite.py --once --png out.png     # one frame: print the position and the best move
-python lite.py --version                # chess-vlm lite 3.20.2-lite
+python lite.py --version                # chess-vlm lite 3.21.0-lite
 python lite.py --settle-ms 200          # wait longer before a changed board is counted as a move
 ```
 

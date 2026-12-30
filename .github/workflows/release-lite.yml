@@ -2,7 +2,7 @@ name: release-lite
 
 # Builds the Windows exe of chess-vlm lite (the evaluation bar + the best-move arrow, nothing
 # else) and publishes a GitHub Release.
-# Trigger: push a tag like v3.20.2-lite  (git tag v3.20.2-lite && git push origin v3.20.2-lite)
+# Trigger: push a tag like v3.21.0-lite  (git tag v3.21.0-lite && git push origin v3.21.0-lite)
 # v3.20.2: the tag is v<LITE_VERSION from boardvlm/lite.py> - the lite build has its own
 # version line, so a lite fix is published without bumping the main build's version.
 on:
@@ -58,25 +58,11 @@ jobs:
           Write-Host "version.txt: $txt   version.py: $main"
           if ($txt -ne $main) { throw "version.txt ($txt) does not match boardvlm/version.py ($main)" }
 
-      - name: Download Stockfish 17.1 (Windows avx2)
-        shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path bin/stockfish | Out-Null
-          $dst = "bin/stockfish/stockfish-windows-x86-64-avx2.exe"
-          if (Test-Path $dst) { Write-Host "Stockfish already in the repo"; exit 0 }
-          $url = "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-avx2.zip"
-          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/sf.zip"
-          Expand-Archive -Path "$env:RUNNER_TEMP/sf.zip" -DestinationPath "$env:RUNNER_TEMP/sf" -Force
-          $exe = Get-ChildItem "$env:RUNNER_TEMP/sf" -Recurse -Filter "stockfish-windows-x86-64-avx2.exe" | Select-Object -First 1
-          if (-not $exe) { throw "Stockfish exe not found in the archive" }
-          Copy-Item $exe.FullName $dst
-          Get-Item $dst | Select-Object Name, Length
-
       - name: Lite tests
         shell: pwsh
         run: |
           python tests/test_lite.py
-          python tests/test_v3201.py
+          python tests/test_v321.py
 
       - name: Build lite exe (PyInstaller)
         shell: pwsh
@@ -104,6 +90,14 @@ jobs:
             throw "exe --version mismatch in lite.log: '$logText' (expected 'chess-vlm lite $env:APP_VERSION')"
           }
           Write-Host "smoke test OK: chess-vlm lite $env:APP_VERSION"
+          # v3.21: the lite build has no Stockfish and carries our play network
+          if (Test-Path "dist/ChessVLM-Lite/_internal/bin/stockfish") { throw "Stockfish must not be in the lite bundle (v3.21)" }
+          $sf = Get-ChildItem "dist/ChessVLM-Lite" -Recurse -Filter "stockfish*" -ErrorAction SilentlyContinue
+          if ($sf) { throw "Stockfish files found in the lite bundle: $($sf.FullName -join ', ')" }
+          if (-not (Get-ChildItem "dist/ChessVLM-Lite" -Recurse -Filter "play_net.npz" -ErrorAction SilentlyContinue)) {
+            throw "play_net.npz (our play network) is missing from the lite bundle"
+          }
+          Write-Host "bundle OK: no Stockfish, play_net.npz present"
 
       - name: Put the shortcut icon next to the exe
         shell: pwsh

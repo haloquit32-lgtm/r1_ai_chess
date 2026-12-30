@@ -14,6 +14,7 @@ bin/stockfish/*
 
 # Training data and caches (too big for git; tools/fetch_human_games.py rebuilds them)
 data/human/games_*.jsonl
+data/human/*.state.json
 data/human/cache/
 data/human/*.log
 
