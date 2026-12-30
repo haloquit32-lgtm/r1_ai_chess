@@ -63,6 +63,7 @@ a_live = Analysis(  # noqa: F821
                    "boardvlm.think", "boardvlm.synth", "boardvlm.vision",
                    "boardvlm.updater", "boardvlm.version", "boardvlm.tray",
                    "boardvlm.premove",          # v3.11: premoves (imported by boardvlm.live)
+                   "boardvlm.puzzle", "boardvlm.site_ui",   # v3.20: the site's chooser and Next button
                    # v3.7.1: the notification-area icon (optional at runtime, bundled when pip
                    # has it; pystray picks its Win32 backend through an importlib lookup that
                    # PyInstaller cannot see)
