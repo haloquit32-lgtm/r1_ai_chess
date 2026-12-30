@@ -2,8 +2,9 @@ name: release-lite
 
 # Builds the Windows exe of chess-vlm lite (the evaluation bar + the best-move arrow, nothing
 # else) and publishes a GitHub Release.
-# Trigger: push a tag like v3.20.1-lite  (git tag v3.20.1-lite && git push origin v3.20.1-lite)
-# The tag is always v<boardvlm/version.py>-lite: one version line for both builds.
+# Trigger: push a tag like v3.20.2-lite  (git tag v3.20.2-lite && git push origin v3.20.2-lite)
+# v3.20.2: the tag is v<LITE_VERSION from boardvlm/lite.py> - the lite build has its own
+# version line, so a lite fix is published without bumping the main build's version.
 on:
   push:
     tags: ["v*-lite"]
@@ -35,22 +36,27 @@ jobs:
         run: |
           python -m pip install -q -r requirements.txt pyinstaller
 
-      - name: Check tag == v<version.py>-lite
+      - name: Check tag == v<LITE_VERSION>
         shell: pwsh
         run: |
-          $ver = (Select-String -Path boardvlm/version.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
-          Write-Host "version.py: $ver   ref: $env:GITHUB_REF_NAME"
-          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ("v$ver-lite") -ne $env:GITHUB_REF_NAME) {
-            throw "Tag $env:GITHUB_REF_NAME does not match v<version.py>-lite (v$ver-lite). Bump the version and re-tag."
+          # the lite version lives in boardvlm/lite.py (LITE_BASE + "-lite")
+          $base = (Select-String -Path boardvlm/lite.py -Pattern 'LITE_BASE\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          $ver = "$base-lite"
+          Write-Host "lite version: $ver   ref: $env:GITHUB_REF_NAME"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ("v$ver") -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match v<LITE_BASE>-lite (v$ver). Bump LITE_BASE in boardvlm/lite.py and re-tag."
           }
           "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "LITE_BASE=$base" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
       - name: Check version.txt == boardvlm/version.py
         shell: pwsh
         run: |
+          # the main build's own pair must still agree (this workflow does not touch it)
           $txt = (Get-Content version.txt -Raw).Trim()
-          Write-Host "version.txt: $txt   version.py: $env:APP_VERSION"
-          if ($txt -ne $env:APP_VERSION) { throw "version.txt ($txt) does not match boardvlm/version.py ($env:APP_VERSION)" }
+          $main = (Select-String -Path boardvlm/version.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "version.txt: $txt   version.py: $main"
+          if ($txt -ne $main) { throw "version.txt ($txt) does not match boardvlm/version.py ($main)" }
 
       - name: Download Stockfish 17.1 (Windows avx2)
         shell: pwsh
@@ -94,10 +100,10 @@ jobs:
             Start-Sleep -Milliseconds 200
           }
           Write-Host "log: $logText"
-          if ($logText -notmatch "chess-vlm lite $env:APP_VERSION-lite") {
-            throw "exe --version mismatch in lite.log: '$logText' (expected 'chess-vlm lite $env:APP_VERSION-lite')"
+          if ($logText -notmatch "chess-vlm lite $env:APP_VERSION") {
+            throw "exe --version mismatch in lite.log: '$logText' (expected 'chess-vlm lite $env:APP_VERSION')"
           }
-          Write-Host "smoke test OK: chess-vlm lite $env:APP_VERSION-lite"
+          Write-Host "smoke test OK: chess-vlm lite $env:APP_VERSION"
 
       - name: Put the shortcut icon next to the exe
         shell: pwsh
@@ -117,12 +123,14 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: v${{ env.APP_VERSION }}-lite
-          name: v${{ env.APP_VERSION }} lite
+          tag_name: v${{ env.APP_VERSION }}
+          name: v${{ env.APP_VERSION }}
           files: |
             ChessVLM-Lite-win64.zip
             ChessVLM-Lite-win64.zip.sha256
           fail_on_unmatched_files: true
           generate_release_notes: true
           draft: false
-          prerelease: false
+          # a pre-release on purpose: `/releases/latest` is what the MAIN build's updater reads,
+          # and it must never offer the lite zip as an update of the full app
+          prerelease: true

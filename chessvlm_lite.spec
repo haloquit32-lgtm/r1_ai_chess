@@ -1,5 +1,5 @@
 # -*- mode: python ; coding: utf-8 -*-
-"""PyInstaller spec for chess-vlm lite 3.20.1 -- Windows build (the bar + the arrow only).
+"""PyInstaller spec for chess-vlm lite 3.20.2 -- Windows build (the bar + the arrow only).
 
     pip install -r requirements.txt pyinstaller
     pyinstaller --noconfirm chessvlm_lite.spec

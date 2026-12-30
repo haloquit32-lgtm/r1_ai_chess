@@ -1,4 +1,4 @@
-"""v3.20.1-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
+"""v3.20.2-lite: the small build - the evaluation bar and the best-move arrow, nothing else.
 
 What is kept (the stable part, the same code/geometry as the main build):
   * board detection  - `cv_board.find_board` (contour + mask passes, pattern fallback);
@@ -46,9 +46,12 @@ from .version import __version__
 WARP = cv_board.BOARD
 START_PLACEMENT = "rnbqkbnr/pppppppp/8/8/8/8/PPPPPPPP/RNBQKBNR"
 
-# The version the lite build reports: <version.py>-lite (the release tag is v<version>-lite)
+# The version the lite build reports and the release tag (v<LITE_VERSION>).
+# v3.20.2: the lite build has its OWN version line - a lite fix is published without touching
+# boardvlm/version.py (the main build's version) or version.txt (the main app's updater).
 LITE_SUFFIX = "-lite"
-LITE_VERSION = f"{__version__}{LITE_SUFFIX}"
+LITE_BASE = "3.20.2"
+LITE_VERSION = f"{LITE_BASE}{LITE_SUFFIX}"      # -> "3.20.2-lite", tag v3.20.2-lite
 
 # The arrow colours of the main build (v3.7): your move is vivid blue, the opponent's lighter
 ARROW_HEX = "#2f7df6"
@@ -69,6 +72,16 @@ EVAL_BAR_STICKY_S = 8.0      # how long the bar keeps its value while the engine
 # Board detection / reading limits
 BOARD_MIN_SCORE = 0.90       # a checkerboard score under this = the board is not there / covered
 CONF_MIN = 0.60              # a CNN read under this confidence is ignored
+
+# v3.20.2: how long a picture must stay the same before it counts as a move that was played.
+# A piece being dragged (or an animation) changes the board on every poll - reacting to it
+# recalculated the position mid-drag: the bar jumped and the engine was restarted for a
+# position that never existed.  Same idea as the main build's --settle-ms.
+SETTLE_MS = 120
+# a change that touches exactly ONE square is a piece lifted off the board (a drag) or a
+# misread square - it is ignored, but not for ever: the same one-square picture that stays
+# for this long is a real new position (e.g. a puzzle board that differs by one piece)
+ONE_SQ_IGNORE_S = 0.8
 
 # "the position must not go to Stockfish" reasons, the wording of the main build
 _PROBLEM_EN = {
@@ -98,6 +111,22 @@ _PROBLEM_EN = {
 def hex_to_rgb(h: str) -> tuple[int, int, int]:
     h = h.lstrip("#")
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def left_button_down() -> bool:
+    """Is the left mouse button held right now (Windows: GetAsyncKeyState, elsewhere False).
+
+    While the button is held a piece is still being dragged: a frame with the piece on the new
+    square is NOT a finished move yet.  The lite build keeps its own copy of this tiny check -
+    it must not import boardvlm.autoplay (see the import-graph test).
+    """
+    if sys.platform != "win32":
+        return False
+    try:
+        import ctypes
+        return bool(ctypes.windll.user32.GetAsyncKeyState(0x01) & 0x8000)
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def board_problems(board: chess.Board | None) -> list[str]:
@@ -269,10 +298,21 @@ class LiteTracker:
         self.board: chess.Board | None = None
         self.last_move_san: str | None = None
         self.turn_guessed = False
+        # v3.20.2: the one-square change being ignored and when it was first seen
+        self._one_sq_fen: str | None = None
+        self._one_sq_at = 0.0
 
-    def _apply_rights(self, b: chess.Board) -> chess.Board:
+    def _apply_rights(self, b: chess.Board, keep: str | None = None) -> chess.Board:
+        """Grant the castling rights the pieces allow.
+
+        `keep` (the rights of the tracked board, castling xfen letters) clamps them: rights
+        can only be LOST during a game (the king or a rook moved), so a reset that is a small
+        jump (one or two missed plies) must not hand back a right that was already gone.
+        """
         rights = infer_castling_rights(b)
-        if rights == "-":
+        if keep is not None:
+            rights = "".join(ch for ch in rights if ch in keep)
+        if not rights:
             return b
         try:
             cand = chess.Board(f"{b.board_fen()} {'w' if b.turn else 'b'} {rights} - 0 1")
@@ -286,6 +326,8 @@ class LiteTracker:
         self.board = None
         self.last_move_san = None
         self.turn_guessed = False
+        self._one_sq_fen = None
+        self._one_sq_at = 0.0
 
     def update(self, rec_board: chess.Board, turn_known: bool = True,
                flipped: bool = False, last_move: str | None = None) -> tuple[chess.Board, str]:
@@ -297,6 +339,16 @@ class LiteTracker:
             return self.board, "first frame"
 
         if self.board.board_fen() == rec_board.board_fen():
+            # v3.20.2: the picture did not change, but the site's highlight says the OTHER colour
+            # moves: the tracked side to move is stale (a misread frame, a drag reset it once).
+            # The highlight is a direct statement of whose turn it is - trust it when reliable.
+            if turn_known and rec_board.turn != self.board.turn:
+                fixed = self.board.copy()
+                fixed.turn = rec_board.turn
+                if fixed.is_valid():
+                    self.board = fixed
+                    self.turn_guessed = False
+                    return self.board, "side to move corrected (by highlight)"
             return self.board, "unchanged"
 
         hit = self._single_move(self.board, rec_board.board_fen())
@@ -342,8 +394,25 @@ class LiteTracker:
 
         # the board jumped (undo, missed moves, wrong recognition) -> trust vision
         b = rec_board.copy()
+        # v3.20.2: every chess move changes at least two squares.  Exactly ONE changed square is
+        # a piece lifted off the board (a drag) or a misread square - never a new position.
+        if sum(1 for sq in chess.SQUARES if self.board.piece_at(sq) != b.piece_at(sq)) <= 1:
+            now = time.time()
+            if self._one_sq_fen != b.board_fen():
+                self._one_sq_fen = b.board_fen()          # first time this picture is seen
+                self._one_sq_at = now
+                return self.board, "ignored (a piece in the air / a misread square)"
+            if (now - self._one_sq_at) < ONE_SQ_IGNORE_S:
+                return self.board, "ignored (a piece in the air / a misread square)"
+            # the same one-square picture for ONE_SQ_IGNORE_S: not a drag any more - accept it
+        self._one_sq_fen = None
+        self._one_sq_at = 0.0
         if not turn_known and self.board is not None:
-            b.turn = chess.BLACK if flipped else chess.WHITE
+            # v3.20.2: the vision's turn is only a guess here (no highlight to read it from), and
+            # the tracked side to move is the better answer: a reset happens between two real
+            # moves, not right before the one that was just played.  Before, this forced WHITE -
+            # after the user's own move the arrow then claimed it was HIS move again.
+            b.turn = self.board.turn
         if b.board_fen() == START_PLACEMENT:
             b.turn = chess.WHITE
         if not b.is_valid():
@@ -352,7 +421,11 @@ class LiteTracker:
             if not alt.is_valid():
                 return self.board, "invalid (position is not legal)"
             b = alt
-        self.board = self._apply_rights(b)
+        # v3.20.2: a small jump keeps the rights the tracked board still has (a new position - a
+        # new game / a puzzle - infers them from the pieces)
+        changed = sum(1 for sq in chess.SQUARES if self.board.piece_at(sq) != b.piece_at(sq))
+        keep = (self.board.castling_xfen() or "-") if changed <= 4 else None
+        self.board = self._apply_rights(b, keep)
         self.last_move_san = None
         self.turn_guessed = not turn_known
         return self.board, "reset (no single-move transition)"
@@ -534,9 +607,18 @@ class LiteEngine:
         if sf is None:
             return
         turn = "w" if board.turn else "b"
+        with self._lock:
+            # v3.20.2: a move arrived while the engine was still starting up (the first
+            # `go infinite` waits for the process).  Starting that search now would run it
+            # for ever: `post()` saw `_searching` False and sent no `stop`, and the thread
+            # drained an infinite search - the new position was never analysed (the arrow
+            # kept the move of the position before it).
+            if gen != self.gen or self._pending is not None or self._stop.is_set():
+                return
         self._searching = True
         self.starts += 1
         stopped_at = -1
+        asked_stop = False
         try:
             sf.start_infinite(board.fen(), multipv=1, new_game=False)
             for upd in sf.iter_updates():
@@ -546,6 +628,11 @@ class LiteEngine:
                     superseded = (self._pending is not None or gen != self.gen
                                   or self._stop.is_set())
                 if superseded:
+                    # v3.20.2: the `stop` can be missed (the position was posted while the
+                    # engine was still starting): ask for it here as well, once, then drain
+                    if not asked_stop:
+                        asked_stop = True
+                        sf.stop()
                     continue                 # drain to bestmove, then take the new position
                 line = dict(upd)
                 line["_turn"] = turn
@@ -593,7 +680,8 @@ class LiteSession:
                  max_depth: int = 18, detect_ms: int = 1200,
                  threads: int = 1, hash_mb: int = 64,
                  poll_ms: int = 20, idle_poll_ms: int = 40,
-                 side: str | None = None, log=print):
+                 side: str | None = None, settle_ms: int = SETTLE_MS,
+                 mouse_down=None, log=print):
         self.grabber = grabber
         self.vision = vision
         self.sf_path = sf_path
@@ -607,6 +695,9 @@ class LiteSession:
         self.poll_ms = int(poll_ms)
         self.idle_poll_ms = int(idle_poll_ms)
         self.my_side = side if side in ("w", "b") else None
+        # v3.20.2: a board change is read only after it has lasted `settle_ms` on screen
+        self.settle_ms = int(settle_ms)
+        self.mouse_down = mouse_down or left_button_down
 
         self.tracker = LiteTracker()
         self.engine = engine
@@ -639,6 +730,9 @@ class LiteSession:
         self._bar_ema: dict | None = None
         self._bar_last: dict | None = None
         self._idle_since = time.time()
+        # v3.20.2: the picture being settled (see _wait_settle)
+        self._settle_warp: np.ndarray | None = None
+        self._settle_at = 0.0
 
     # -- the overlay's clock ---------------------------------------------------
     def poll_delay_ms(self) -> int:
@@ -763,6 +857,36 @@ class LiteSession:
             return True
         return int(cv2.absdiff(prev, cur).max()) <= 1
 
+    # -- settle (a dragged piece is not a move) ---------------------------------
+    def _mouse_held(self) -> bool:
+        """Is the left mouse button held (a piece is in the air)?  Never raises."""
+        try:
+            return bool(self.mouse_down())
+        except Exception:  # noqa: BLE001
+            return False
+
+    def _wait_settle(self, warp: np.ndarray, now: float) -> bool:
+        """True while a board change is not a finished move yet (a piece is being dragged).
+
+        While a piece is dragged the picture changes on every poll: reacting to it recalculated
+        the whole position mid-drag (the bar jumped, the engine restarted on a position that
+        never existed).  Only a picture that stays the same for `settle_ms` AND is not under a
+        held mouse button counts as "the move has been made".
+        """
+        if self._warp is None:
+            return False                 # the very first picture: nothing to settle yet
+        if self._mouse_held():
+            self._settle_warp = warp.copy()
+            self._settle_at = now
+            return True
+        if self.settle_ms <= 0:
+            return False
+        if self._settle_warp is None or not self._same_picture(self._settle_warp, warp):
+            self._settle_warp = warp.copy()
+            self._settle_at = now
+            return True
+        return (now - self._settle_at) * 1000.0 < self.settle_ms
+
     # -- the tick ---------------------------------------------------------------
     def step(self) -> None:
         if self.done:
@@ -795,7 +919,6 @@ class LiteSession:
         if self._same_picture(self._warp, warp):
             self.overlay.update(self.state())
             return
-        self._warp = warp
 
         if cv_board.checkerboard_score(warp) < BOARD_MIN_SCORE:
             # the board moved / got covered: search the screen again (throttled by detect_ms)
@@ -805,7 +928,13 @@ class LiteSession:
             frame, off = self.frame, self._frame_off
             local = self._local_quad(self.quad, off)
             warp = cv_board.warp_board(frame, local, m=self._matrix(local))
-            self._warp = warp
+
+        # v3.20.2: a change counts only once the picture has settled (a dragged piece, an
+        # animation) - otherwise the engine is restarted on a position that is not on the board
+        if self._wait_settle(warp, now):
+            self.overlay.update(self.state())
+            return
+        self._warp = warp
 
         self._read(warp)
         self.overlay.update(self.state())
@@ -825,7 +954,10 @@ class LiteSession:
             placement = synth.labels_to_placement(labels)
             last_turn = getattr(vision, "last_turn", None)
             last_flipped = bool(getattr(vision, "last_flipped", False))
-            turn_known = bool(getattr(vision, "last_turn_geom", False))
+            # v3.20.2: the turn is KNOWN only when the highlight gave two squares AND the side
+            # to move was read from them; `last_turn_geom` alone with last_turn None used to
+            # pass a fallback "white to move" on as if the highlight had confirmed it
+            turn_known = bool(getattr(vision, "last_turn_geom", False)) and last_turn in ("w", "b")
             turn = last_turn if last_turn in ("w", "b") else ("b" if last_flipped else "w")
             rec = chess.Board(f"{placement} {turn}")
         except Exception:  # noqa: BLE001 - an unreadable frame is just skipped
@@ -835,7 +967,7 @@ class LiteSession:
                                             last_move=getattr(vision, "last_move", None))
         self.board = board
         self.status = status
-        if status == "unchanged":
+        if status == "unchanged" or status.startswith("ignored"):
             return
         self.stats["changes"] += 1
         self._idle_since = time.time()
@@ -922,7 +1054,12 @@ class LiteSession:
         ev = format_score(kind, val)
         depth = info.get("depth", "?")
         prefix = "opponent: " if self._opp_turn() else "your move: "
-        return f"{prefix}{san}   {ev}   d{depth}"
+        check = ""
+        try:
+            check = "   (check)" if self.board is not None and self.board.is_check() else ""
+        except Exception:  # noqa: BLE001
+            check = ""
+        return f"{prefix}{san}   {ev}   d{depth}{check}"
 
     def _bar_placement(self) -> dict | None:
         """Where the bar goes (cached: it moves only when the board window moves)."""

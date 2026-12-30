@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for v3.20.1-lite -- the small build: the evaluation bar + the best-move arrow.
+"""Tests for v3.20.2-lite -- the small build: the evaluation bar + the best-move arrow.
 
 What is checked here:
   * the lite module imports only what it needs - no boardvlm.live (no autoplay, premoves,
@@ -45,11 +45,35 @@ FEN_MATE = "rnb1kbnr/pppp1ppp/8/4p3/6Pq/5P2/PPPPP2P/RNBQKBNR w KQkq - 1 3"  # Fo
 
 
 # --------------------------------------------------------------------------- helpers
-def _board_warp(fen: str, seed: int = 3201) -> np.ndarray:
-    """A straight 800x800 board image for `fen` (the CNN reader's own renderer)."""
+def _board_warp(fen: str, seed: int = 3201, hl=()) -> np.ndarray:
+    """A straight 800x800 board image for `fen` (the CNN reader's own renderer).
+
+    `hl` = the squares the site tints for its last move (the purple highlight of the
+    screenshot); the tint is the source the turn is read from in v3.20.2.
+    """
     rng = np.random.default_rng(seed)
     r = synth.Renderer()
-    return r.render(synth.board_to_labels(chess.Board(fen)), rng, aug=False)
+    img = r.render(synth.board_to_labels(chess.Board(fen)), rng, aug=False).copy()
+    for sq in hl:
+        s_name = chess.parse_square(sq) if isinstance(sq, str) else int(sq)
+        f, rk = chess.square_file(s_name), chess.square_rank(s_name)
+        row, col = 7 - rk, f
+        cell = img[row * 100:row * 100 + 100, col * 100:col * 100 + 100].astype(np.float32)
+        tint = np.array([200, 130, 170], np.float32)            # BGR purple
+        img[row * 100:row * 100 + 100, col * 100:col * 100 + 100] = np.clip(
+            0.45 * cell + 0.55 * tint, 0, 255).astype(np.uint8)
+    return img
+
+
+def _step_until(sess, cond, timeout: float = 3.0, pause: float = 0.02) -> bool:
+    """Tick the session until `cond()` is true (settle_ms delays a change on purpose)."""
+    t0 = time.time()
+    while time.time() - t0 < timeout:
+        sess.step()
+        if cond():
+            return True
+        time.sleep(pause)
+    return False
 
 
 def _screen(warp: np.ndarray, quad=QUAD, shape=(1080, 1920)) -> np.ndarray:
@@ -102,7 +126,7 @@ def _wait_info(sess, timeout: float = 8.0):
 
 # --------------------------------------------------------------------------- 1. dev plan
 def test_the_lite_import_graph_is_small():
-    print("\n[v3.20.1-lite] the lite build does not import the live session or its features")
+    print("\n[v3.20.2-lite] the lite build does not import the live session or its features")
     code = (
         "import sys; sys.path.insert(0, %r); import boardvlm.lite; "
         "mods = ['boardvlm.live', 'boardvlm.autoplay', 'boardvlm.premove', 'boardvlm.puzzle', "
@@ -119,7 +143,7 @@ def test_the_lite_import_graph_is_small():
 
 # --------------------------------------------------------------------------- 2. the loop
 def test_board_is_found_once_and_read_only_on_a_change():
-    print("\n[v3.20.1-lite] one detection, one read while the board is unchanged, a move = a read")
+    print("\n[v3.20.2-lite] one detection, one read while the board is unchanged, a move = a read")
     frame = _screen(_board_warp(FEN_OPENING))
     sess, g = _session(frame)
     try:
@@ -134,13 +158,13 @@ def test_board_is_found_once_and_read_only_on_a_change():
         print(f"   10 ticks: detections {sess.stats['detections']}, reads {sess.stats['reads']}, "
               f"changes {sess.stats['changes']}")
 
-        # a move on the board: white plays d4
+        # a move on the board: white plays d4.
+        # v3.20.2: the change has to settle for settle_ms before it is read (a dragged piece
+        # is not a move) - the loop ticks until the change is registered
         after = sess.board.copy()
         after.push(chess.Move.from_uci("d2d4"))
         g.frame = _screen(_board_warp(after.fen()))
-        for _ in range(4):
-            sess.step()
-            time.sleep(0.01)
+        assert _step_until(sess, lambda: sess.stats["changes"] == 2), sess.stats
         assert sess.stats["reads"] == 2, sess.stats
         assert sess.stats["changes"] == 2, sess.stats
         assert sess.stats["engine_starts"] == 2, sess.stats
@@ -161,7 +185,7 @@ def test_board_is_found_once_and_read_only_on_a_change():
 
 
 def test_cursor_blip_off_the_board_costs_no_read():
-    print("\n[v3.20.1-lite] a change OFF the board (a cursor, a clock) is warped away - no read")
+    print("\n[v3.20.2-lite] a change OFF the board (a cursor, a clock) is warped away - no read")
     frame = _screen(_board_warp(FEN_OPENING))
     sess, g = _session(frame)
     try:
@@ -180,7 +204,7 @@ def test_cursor_blip_off_the_board_costs_no_read():
 
 # --------------------------------------------------------------------------- 3. the state
 def test_state_arrow_colour_and_eval_bar():
-    print("\n[v3.20.1-lite] the state: best move (blue for you / light blue for the opponent), the bar")
+    print("\n[v3.20.2-lite] the state: best move (blue for you / light blue for the opponent), the bar")
     frame = _screen(_board_warp(FEN_OPENING))
     sess, g = _session(frame)
     try:
@@ -210,7 +234,7 @@ def test_state_arrow_colour_and_eval_bar():
 
 
 def test_eval_bar_maths_and_clamping():
-    print("\n[v3.20.1-lite] the bar maths: score -> share, mate, clamped at the frame edge")
+    print("\n[v3.20.2-lite] the bar maths: score -> share, mate, clamped at the frame edge")
     sh, lab = lite.eval_share({"score_kind": "cp", "score": 0, "_turn": "w"}, True)
     assert abs(sh - 0.5) < 1e-6 and lab == "+0.00", (sh, lab)
     sh, lab = lite.eval_share({"score_kind": "cp", "score": 500, "_turn": "w"}, True)
@@ -233,7 +257,7 @@ def test_eval_bar_maths_and_clamping():
 
 
 def test_checkmate_is_the_end_of_the_game():
-    print("\n[v3.20.1-lite] a mate: no arrow, the bar says mate")
+    print("\n[v3.20.2-lite] a mate: no arrow, the bar says mate")
     sess, g = _session(_screen(_board_warp(FEN_MATE)))
     try:
         sess.step()
@@ -246,6 +270,197 @@ def test_checkmate_is_the_end_of_the_game():
         print(f"   '{st['label']}' | bar '{bar['text']}' share {bar['share']}")
     finally:
         sess.close()
+
+
+def test_a_dragged_piece_is_not_a_move():
+    """v3.20.2: a piece in the air is not a position change (settle + the held mouse button)."""
+    fen = FEN_OPENING
+    frame = _screen(_board_warp(fen, hl=("e7", "e5")))
+    held = {"down": False}
+    sess, g = _session(frame, mouse_down=lambda: held["down"])
+    try:
+        sess.step()
+        assert sess.stats["reads"] == 1 and sess.stats["changes"] == 1
+        before = sess.board.copy()
+
+        # the user picks the d2 pawn up: ONE square changed, and it stays that way for a while
+        lift = chess.Board(fen)
+        lift.remove_piece_at(chess.D2)
+        g.frame = _screen(_board_warp(lift.fen(), hl=("e7", "e5")))
+        assert _step_until(sess, lambda: sess.stats["reads"] == 2, timeout=2.0), sess.stats
+        assert sess.stats["changes"] == 1, sess.stats          # not a move
+        assert sess.stats["engine_starts"] == 1, sess.stats    # the engine was NOT restarted
+        assert sess.board.board_fen() == before.board_fen(), sess.board.fen()
+        assert "ignored" in sess.status, sess.status
+        print(f"   the lifted pawn: status '{sess.status}', reads {sess.stats['reads']}, "
+              f"engine starts {sess.stats['engine_starts']}")
+
+        # the button is held: the released picture is not counted either, however long it stays
+        held["down"] = True
+        after = before.copy()
+        after.push(chess.Move.from_uci("d2d4"))
+        g.frame = _screen(_board_warp(after.fen(), hl=("d2", "d4")))
+        for _ in range(12):
+            sess.step()
+            time.sleep(0.02)
+        assert sess.stats["changes"] == 1 and sess.stats["engine_starts"] == 1, sess.stats
+        held["down"] = False
+        assert _step_until(sess, lambda: sess.stats["changes"] == 2), sess.stats
+        assert sess.status == "move d4", sess.status
+        assert sess.board.board_fen() == after.board_fen(), sess.board.fen()
+        print(f"   mouse released: '{sess.status}', engine starts {sess.stats['engine_starts']}")
+    finally:
+        sess.close()
+
+    # the one-square rule must not lock the tracker for ever: the same picture that stays
+    # ONE_SQ_IGNORE_S is a real new position (a puzzle board that differs by one piece)
+    tr = lite.LiteTracker()
+    tr.update(chess.Board(FEN_OPENING))
+    one = chess.Board(FEN_OPENING)
+    one.remove_piece_at(chess.D2)
+    _board, status = tr.update(one)
+    assert status.startswith("ignored"), status
+    old_ignore = lite.ONE_SQ_IGNORE_S
+    lite.ONE_SQ_IGNORE_S = 0.01
+    try:
+        time.sleep(0.03)
+        board, status = tr.update(one)
+    finally:
+        lite.ONE_SQ_IGNORE_S = old_ignore
+    assert status.startswith("reset"), status
+    assert board.board_fen() == one.board_fen(), board.fen()
+    print(f"   a one-square picture that stays: '{status}' (accepted after the timeout)")
+
+
+def test_the_side_to_move_comes_from_the_highlight():
+    """v3.20.2: after the user's own move the arrow belongs to the OPPONENT (the turn is read
+    from the site's last-move highlight, not forced to white)."""
+    # --- the tracker itself
+    tr = lite.LiteTracker()
+    b = chess.Board(FEN_OPENING)
+    board, status = tr.update(b, turn_known=True)
+    assert status == "first frame", status
+
+    # the same picture, but the highlight says black moves now -> the tracked turn is corrected
+    stale = chess.Board(b.fen().replace(" w ", " w "))          # the tracker still says white
+    board, status = tr.update(stale, turn_known=True)
+    assert status == "unchanged", status
+    board, status = tr.update(chess.Board(b.board_fen() + " b KQkq - 0 1"), turn_known=True)
+    assert "side to move corrected" in status, status
+    assert board.turn == chess.BLACK, board.fen()
+    print(f"   same picture, highlight says black moves: '{status}'")
+
+    # a reset with NO highlight must keep the tracked side to move (was: forced to white)
+    tr2 = lite.LiteTracker()
+    b2 = chess.Board(FEN_OPENING)
+    tr2.update(b2, turn_known=True)
+    after = b2.copy()
+    after.push(chess.Move.from_uci("d2d4"))                      # white moved -> black to move
+    tr2.update(after, turn_known=True)
+    assert tr2.board.turn == chess.BLACK
+    garbage = after.copy()                                       # two plies at once, no highlight
+    garbage.push(chess.Move.from_uci("e5d4"))
+    garbage.push(chess.Move.from_uci("f3d4"))                    # ... and black is to move again
+    rec = chess.Board(garbage.board_fen() + " w - - 0 1")        # the vision's guess: white
+    board, status = tr2.update(rec, turn_known=False)
+    assert status.startswith("reset"), status
+    assert board.turn == chess.BLACK, "the reset forced the turn back to white"
+    print(f"   reset without a highlight keeps the tracked turn: '{status}' -> black to move")
+
+    # --- end to end: the user plays d4, the label and the arrow are the opponent's
+    frame = _screen(_board_warp(FEN_OPENING, hl=("e7", "e5")))
+    sess, g = _session(frame)
+    try:
+        sess.step()
+        assert sess.board.turn == chess.WHITE
+        after = sess.board.copy()
+        after.push(chess.Move.from_uci("d2d4"))
+        g.frame = _screen(_board_warp(after.fen(), hl=("d2", "d4")))
+        assert _step_until(sess, lambda: sess.stats["changes"] == 2), sess.stats
+        assert sess.status == "move d4", sess.status
+        assert sess.board.turn == chess.BLACK, "after white's move it is black to move"
+        info = _wait_info(sess)
+        assert info is not None, "the engine did not answer"
+        st = sess.state()
+        assert st["label"].startswith("opponent: "), st["label"]
+        assert st["boxes"] and st["boxes"][0]["hex"] == lite.ARROW_HEX_OPP, st["boxes"]
+        assert st["fen"].split()[1] == "b", st["fen"]
+        print(f"   after d4: '{st['label']}' | arrow {st['boxes'][0]['hex']} "
+              f"({st['boxes'][0]['uci']})")
+    finally:
+        sess.close()
+
+
+def test_castling_rights_are_kept_across_moves():
+    """v3.20.2: castling (the king's two-square move) and the rights, which are only LOST."""
+    tr = lite.LiteTracker()
+    b = chess.Board()
+    board, _ = tr.update(b, turn_known=True)
+    assert board.castling_xfen() == "KQkq", board.castling_xfen()
+    for uci in ("e2e4", "e7e5", "g1f3", "b8c6", "f1c4", "f8c5"):
+        nxt = tr.board.copy()
+        mv = [m for m in nxt.legal_moves if m.uci() == uci][0]
+        nxt.push(mv)
+        board, status = tr.update(chess.Board(nxt.board_fen() + " w - - 0 1"), turn_known=False)
+        assert status.startswith("move "), status
+    assert board.castling_xfen() == "KQkq", board.castling_xfen()
+
+    # white castles: the king goes two squares, the rook jumps over it
+    after = tr.board.copy()
+    after.push(chess.Move.from_uci("e1g1"))
+    board, status = tr.update(chess.Board(after.board_fen() + " w - - 0 1"), turn_known=False)
+    assert status == "move O-O (castling)", status
+    assert board.castling_xfen() == "kq", board.castling_xfen()
+    assert board.turn == chess.BLACK, board.fen()
+    print(f"   O-O: '{status}', rights {board.castling_xfen()}")
+
+    # a small jump (a missed ply) does not hand the lost rights back
+    jumped = board.copy()
+    jumped.push(chess.Move.from_uci("e8g8")) if chess.Move.from_uci("e8g8") in jumped.legal_moves else None
+    if chess.Move.from_uci("e8g8") in board.legal_moves:
+        jumped = board.copy()
+        jumped.push(chess.Move.from_uci("e8g8"))
+        jumped.push(chess.Move.from_uci("d2d3"))
+        board2, status2 = tr.update(chess.Board(jumped.board_fen() + " w - - 0 1"), turn_known=False)
+        assert "Q" not in (board2.castling_xfen() or ""), board2.castling_xfen()
+        print(f"   a small jump: '{status2}', rights {board2.castling_xfen()}")
+
+
+def test_stalemate_and_check():
+    """v3.20.2: a stalemate ends the game (no arrow, no engine); a check is named in the label."""
+    fen_stale = "7k/5Q2/6K1/8/8/8/8/8 b - - 0 1"             # black to move, stalemate
+    b = chess.Board(fen_stale)
+    assert b.is_stalemate() and not b.is_check()
+    # the site tints the last move (Qf5-f7 = white moved -> black is to move): the turn
+    # comes from that highlight, exactly as in the game
+    sess, g = _session(_screen(_board_warp(fen_stale, hl=("f5", "f7"))))
+    try:
+        sess.step()
+        st = sess.state()
+        assert not st["boxes"], st["boxes"]
+        assert "Stalemate" in st["label"], st["label"]
+        assert sess.stats["engine_starts"] == 0, sess.stats
+        print(f"   stalemate: '{st['label']}'")
+    finally:
+        sess.close()
+
+    # a check: black to move and in check after white's Qxf7 (the highlight names the move)
+    fen_check = "r1bqkbnr/pppp1Qpp/2n5/4p3/4P3/8/PPPP1PPP/RNB1KBNR b KQkq - 0 4"
+    cb = chess.Board(fen_check)
+    assert cb.is_check() and cb.is_valid() and not cb.is_checkmate()
+    sess2, g2 = _session(_screen(_board_warp(fen_check, hl=("h5", "f7"))))
+    try:
+        sess2.step()
+        assert sess2.board.board_fen() == cb.board_fen(), sess2.board.fen()
+        assert sess2.board.is_check(), sess2.board.fen()
+        info = _wait_info(sess2)
+        assert info is not None, "the engine did not answer a check position"
+        label = sess2.state()["label"]
+        assert "(check)" in label, label
+        assert sess2.state()["boxes"], "no arrow on a check position"
+        print(f"   check: '{label}'")
+    finally:
+        sess2.close()
 
 
 # --------------------------------------------------------------------------- 4. the overlays
@@ -275,7 +490,7 @@ def sums_hex(items) -> int:
 
 
 def test_tk_overlay_draws_arrow_bar_label_and_short_circuits():
-    print("\n[v3.20.1-lite] the Tk overlay: arrow + rounded bar + label, no redraw of the same state")
+    print("\n[v3.20.2-lite] the Tk overlay: arrow + rounded bar + label, no redraw of the same state")
     ov = object.__new__(lite.LiteTkOverlay)
     ov.canvas = _FakeCanvas()
     ov.min_redraw_s = 0.04
@@ -315,7 +530,7 @@ def test_tk_overlay_draws_arrow_bar_label_and_short_circuits():
 
 
 def test_cv2_bar_stays_inside_its_rect():
-    print("\n[v3.20.1-lite] the OpenCV bar: round corners, never a pixel outside its rect")
+    print("\n[v3.20.2-lite] the OpenCV bar: round corners, never a pixel outside its rect")
     img = np.full((900, 1400, 3), 30, np.uint8)
     bar = {"side": "left", "rect": (360, 50, 378, 850), "share": 0.7, "text": "+1.50", "free": True}
     lite.LiteCv2Overlay._draw_bar(img, bar, (0, 0), False)
@@ -330,7 +545,7 @@ def test_cv2_bar_stays_inside_its_rect():
 
 # --------------------------------------------------------------------------- 5. the tracker
 def test_tracker_castling_highlight_and_reset():
-    print("\n[v3.20.1-lite] the tracker: a legal move, castling, the highlight fallback")
+    print("\n[v3.20.2-lite] the tracker: a legal move, castling, the highlight fallback")
     tr = lite.LiteTracker()
     b = chess.Board("r3k2r/pppppppp/8/8/8/8/PPPPPPPP/R3K2R w KQkq - 0 1")
     board, status = tr.update(b)
@@ -356,7 +571,7 @@ def test_tracker_castling_highlight_and_reset():
 
 # --------------------------------------------------------------------------- 6. the CLI
 def test_cli_version_and_once():
-    print("\n[v3.20.1-lite] the CLI: --version, and --once prints the position and the best move")
+    print("\n[v3.20.2-lite] the CLI: --version, and --once prints the position and the best move")
     out = subprocess.run([sys.executable, os.path.join(ROOT, "lite.py"), "--version"],
                          capture_output=True, text=True, timeout=120)
     assert out.returncode == 0, out.stderr
@@ -398,11 +613,15 @@ def _main() -> int:
     test_state_arrow_colour_and_eval_bar()
     test_eval_bar_maths_and_clamping()
     test_checkmate_is_the_end_of_the_game()
+    test_a_dragged_piece_is_not_a_move()
+    test_the_side_to_move_comes_from_the_highlight()
+    test_castling_rights_are_kept_across_moves()
+    test_stalemate_and_check()
     test_tk_overlay_draws_arrow_bar_label_and_short_circuits()
     test_cv2_bar_stays_inside_its_rect()
     test_tracker_castling_highlight_and_reset()
     test_cli_version_and_once()
-    print("\nV3.20.1-LITE TESTS PASSED")
+    print("\nV3.20.2-LITE TESTS PASSED")
     return 0
 
 

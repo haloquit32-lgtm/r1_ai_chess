@@ -3,11 +3,13 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
-## v3.20.1 lite — the small build: the evaluation bar and the best-move arrow, nothing else
+## v3.20.2 lite — the small build: the evaluation bar and the best-move arrow, nothing else
 
 A cut-down build of 3.20.1 for anyone who only wants **the bar and the hint**, as fast and as
-light as the code allows. Release: tag **`v3.20.1-lite`**, asset `ChessVLM-Lite-win64.zip`
-(built by `release-lite.yml` + `chessvlm_lite.spec`, entry point `lite.py`).
+light as the code allows. Release: tag **`v3.20.2-lite`**, asset `ChessVLM-Lite-win64.zip`
+(built by `release-lite.yml` + `chessvlm_lite.spec`, entry point `lite.py`; the lite build has
+its own version line `LITE_BASE` in `boardvlm/lite.py`, the main build's version is untouched;
+the lite release is published as a pre-release so the main app's updater never sees it).
 
 Kept (the stable core, the same code and geometry as the full build):
 * board detection — `cv_board.find_board` (contour + mask passes, pattern fallback);
@@ -18,6 +20,33 @@ Kept (the stable core, the same code and geometry as the full build):
 * the best-move arrow — `arrow_style` flat blue look (`#2f7df6`); the opponent's move is
   light blue (`#46a6dd`) and the label says `opponent:`; `--side w|b` says which colour you are;
 * Stockfish `go infinite`, streamed, stopped at `--depth` (default 18).
+
+### Fixed in v3.20.2-lite
+
+* **whose move it is** — the side to move is read from the site's last-move highlight (any
+  colour: the tint of a square is compared with the median of the same-parity squares):
+  * the same picture, but the highlight names the other colour = the tracked turn was stale
+    (a misread frame, a reset) → `side to move corrected (by highlight)`, the engine is
+    re-posted; before, the tracker returned "unchanged" and kept the wrong turn;
+  * a reset (an undo, two plies at once with no highlight) keeps the tracked side to move
+    instead of forcing white — after the user's own move the arrow no longer claimed it was
+    `your move` again;
+  * `turn_known` is true only when the highlight really named the side (two tinted squares AND
+    a side to move read from them).
+* **a dragged piece is not a move** — `--settle-ms` (default 120): the picture must stay the
+  same before it is read; while the left mouse button is held (`GetAsyncKeyState` on Windows)
+  nothing is counted at all; a change that touches exactly ONE square (a piece lifted off the
+  board) is ignored — every chess move changes at least two squares. The bar no longer jumps
+  and the engine is no longer restarted while a piece is in the air.
+* **castling, check, draw** — castling (the king's two-square move) is tracked and its rights
+  are only lost: a small reset (a missed ply) can no longer hand back a right that is gone;
+  a check is named in the label (`... (check)`); checkmate, stalemate, insufficient material
+  and 75-move / fivefold draws end the game with no arrow and no engine start.
+* **the engine no longer hangs on a move** — `LiteEngine._search` used to start `go infinite`
+  for a position that had already been replaced (a move arrives while Stockfish is still
+  starting) and then drained an endless search: the new position was never analysed and the
+  arrow kept the move of the position before it. A superseded search is now never started
+  (and is stopped if it had begun).
 
 Left out on purpose: auto-play, premoves, puzzle mode, the site's widgets (promotion chooser /
 Next button), hotkeys, tray, self-update, the arrows reader and the thought stream.
@@ -45,14 +74,16 @@ python lite.py --region 0,0,1280,800    # only a part of the screen
 python lite.py --overlay cv2            # a normal OpenCV window (any OS)
 python lite.py --depth 16 --side b --eval-bar off
 python lite.py --once --png out.png     # one frame: print the position and the best move
-python lite.py --version                # chess-vlm lite 3.20.1-lite
+python lite.py --version                # chess-vlm lite 3.20.2-lite
+python lite.py --settle-ms 200          # wait longer before a changed board is counted as a move
 ```
 
 * Tests: `tests/test_lite.py` (the import graph, one detection / one read / a move = a read,
   a change off the board costs no read, the state: arrow colour for you / the opponent, the
   bar left of the board, the bar maths and clamping, a mate, the Tk overlay draw and its
   redraw short-circuit, the OpenCV bar inside its rect, castling + the highlight fallback,
-  the CLI `--version` / `--once`).
+  a dragged piece is not a move, the side to move from the highlight, castling rights,
+  stalemate + check, the CLI `--version` / `--once`).
 
 ## v3.20.1 — a puzzle waits for the site's move; the eval bar has soft corners
 

@@ -34,7 +34,7 @@ import chess  # noqa: E402
 import cv2  # noqa: E402
 
 from boardvlm.lite import (ARROW_HEX, ARROW_SCALE, BOARD_MIN_SCORE, LITE_VERSION,  # noqa: E402
-                           LiteCv2Overlay, LiteGrabber, LiteSession, LiteTracker,
+                           SETTLE_MS, LiteCv2Overlay, LiteGrabber, LiteSession, LiteTracker,
                            engine_help, eval_bar_place, eval_share, find_engine, hex_to_rgb,
                            make_lite_overlay)
 from boardvlm.cnn_vision import CnnVision  # noqa: E402
@@ -132,6 +132,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="how often to look for the board again when the cached one is gone "
                         "(default 1200 ms; a good quad is kept as long as it scores well)")
     p.add_argument("--poll-ms", type=int, default=20, help="polling interval, ms (default 20)")
+    p.add_argument("--settle-ms", type=int, default=SETTLE_MS,
+                   help="a board change must stay this long before it is counted as a move "
+                        "(a dragged piece is ignored; default %(default)s ms, 0 = read at once)")
     p.add_argument("--idle-poll-ms", type=int, default=40,
                    help="polling interval while the board is silent, ms (default 40)")
     p.add_argument("--once", action="store_true",
@@ -164,9 +167,10 @@ def run_once(a, engine_path: str | None) -> int:
     last_turn = getattr(vision, "last_turn", None)
     turn = last_turn if last_turn in ("w", "b") else ("b" if vision.last_flipped else "w")
     tracker = LiteTracker()
+    turn_known = bool(getattr(vision, "last_turn_geom", False)) and last_turn in ("w", "b")
     board, status = tracker.update(
         chess.Board(f"{placement} {turn}"),
-        turn_known=bool(getattr(vision, "last_turn_geom", False)),
+        turn_known=turn_known,
         flipped=bool(vision.last_flipped),
         last_move=getattr(vision, "last_move", None))
     print(f"[lite] board: score {score:.3f}, confidence {conf:.3f}, status: {status}")
@@ -251,7 +255,7 @@ def main(argv: list[str] | None = None) -> int:
         grabber, vision, engine_path, overlay=overlay, region=a.region,
         eval_bar=a.eval_bar, arrow_scale=a.arrow_scale, max_depth=a.depth,
         detect_ms=a.detect_ms, threads=a.threads, hash_mb=a.hash,
-        poll_ms=a.poll_ms, idle_poll_ms=a.idle_poll_ms, side=a.side)
+        poll_ms=a.poll_ms, idle_poll_ms=a.idle_poll_ms, side=a.side, settle_ms=a.settle_ms)
     overlay.attach(session)
     try:
         overlay.start()                   # the Tk / OpenCV loop: calls session.step()
