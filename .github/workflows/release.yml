@@ -5,7 +5,9 @@ name: release
 # Or run it by hand from the Actions tab (workflow_dispatch).
 on:
   push:
-    tags: ["v*"]
+    tags:
+      - "v*"
+      - "!v*-lite"      # v3.20.1-lite+ is the lite build: its own workflow (release-lite.yml)
   workflow_dispatch:
 
 permissions:

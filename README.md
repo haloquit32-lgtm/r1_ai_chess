@@ -3,6 +3,57 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v3.20.1 lite — the small build: the evaluation bar and the best-move arrow, nothing else
+
+A cut-down build of 3.20.1 for anyone who only wants **the bar and the hint**, as fast and as
+light as the code allows. Release: tag **`v3.20.1-lite`**, asset `ChessVLM-Lite-win64.zip`
+(built by `release-lite.yml` + `chessvlm_lite.spec`, entry point `lite.py`).
+
+Kept (the stable core, the same code and geometry as the full build):
+* board detection — `cv_board.find_board` (contour + mask passes, pattern fallback);
+* recognition — the local CNN (`CnnVision`: orientation, king recovery, last-move highlight)
+  and `LiteTracker` (one legal move at a time, castling, castling rights guessed from pieces);
+* the evaluation bar — same 0.18-square geometry, same Lichess curve, same round corners,
+  the score written inside the leading part; `--eval-bar off` hides it;
+* the best-move arrow — `arrow_style` flat blue look (`#2f7df6`); the opponent's move is
+  light blue (`#46a6dd`) and the label says `opponent:`; `--side w|b` says which colour you are;
+* Stockfish `go infinite`, streamed, stopped at `--depth` (default 18).
+
+Left out on purpose: auto-play, premoves, puzzle mode, the site's widgets (promotion chooser /
+Next button), hotkeys, tray, self-update, the arrows reader and the thought stream.
+`boardvlm/lite.py` imports only `cv_board + synth + arrow_style + think + engine` — it never
+imports `boardvlm.live` (a test checks that: no live/autoplay/premove/puzzle/site_ui/hotkeys/
+tray/updater/requests in the lite import graph).
+
+Optimisations (why it is cheaper than the full loop):
+* the board is searched **once**, then only the board area is grabbed (`grab_rect`, ~2 MB
+  instead of the 6 MB full screen), and an unchanged screen returns the same array object;
+* the cached quad is kept while the checkerboard score of the warp stays >= 0.90 — a new
+  `find_board` runs only when the board moves / gets covered (and at most every `--detect-ms`);
+* the homography is cached for the quad; the 800x800 warp is compared with the previous one
+  by `np.array_equal` (±1 rounding noise tolerated) — the CNN runs only when the picture
+  really changed, so 10 ticks on a still board = 1 detection, 1 read, 1 engine start;
+* one long-lived Stockfish process (`new_game=False`, transposition table reused between
+  moves); the search stops at `--depth` — 0 % CPU while the board waits;
+* the overlay is redrawn only when something visible changed (bar-only changes at most
+  ~25 fps); polling is 20 ms while active, 40 ms while the board is silent.
+
+Usage:
+```powershell
+python lite.py                          # screen -> CNN -> Stockfish -> the bar + the arrow
+python lite.py --region 0,0,1280,800    # only a part of the screen
+python lite.py --overlay cv2            # a normal OpenCV window (any OS)
+python lite.py --depth 16 --side b --eval-bar off
+python lite.py --once --png out.png     # one frame: print the position and the best move
+python lite.py --version                # chess-vlm lite 3.20.1-lite
+```
+
+* Tests: `tests/test_lite.py` (the import graph, one detection / one read / a move = a read,
+  a change off the board costs no read, the state: arrow colour for you / the opponent, the
+  bar left of the board, the bar maths and clamping, a mate, the Tk overlay draw and its
+  redraw short-circuit, the OpenCV bar inside its rect, castling + the highlight fallback,
+  the CLI `--version` / `--once`).
+
 ## v3.20.1 — a puzzle waits for the site's move; the eval bar has soft corners
 
 Two bugs on a RoChess (Roblox) puzzle page and one look:
@@ -696,6 +747,7 @@ python tests/test_v310.py      # puzzle sides alternate: orientation, side to mo
 python tests/test_v319.py      # CPU: max depth, adaptive polling, grabber cache, overlay throttle
 python tests/test_v320.py      # the site's widgets: promotion chooser, puzzle Next, board always found
 python tests/test_v3201.py     # puzzle waits for the site's move; rounded eval bar
+python tests/test_lite.py      # the lite build: only the eval bar + the best-move arrow
 ```
 
 `tests/test_v36.py` runs without the network (a local HTTP server) and checks the update

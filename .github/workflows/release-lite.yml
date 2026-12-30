@@ -1,0 +1,128 @@
+name: release-lite
+
+# Builds the Windows exe of chess-vlm lite (the evaluation bar + the best-move arrow, nothing
+# else) and publishes a GitHub Release.
+# Trigger: push a tag like v3.20.1-lite  (git tag v3.20.1-lite && git push origin v3.20.1-lite)
+# The tag is always v<boardvlm/version.py>-lite: one version line for both builds.
+on:
+  push:
+    tags: ["v*-lite"]
+  workflow_dispatch:
+
+permissions:
+  contents: write          # needed for GITHUB_TOKEN to create the Release
+
+concurrency:
+  group: release-lite-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  windows-exe-lite:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          python -m pip install -q -r requirements.txt pyinstaller
+
+      - name: Check tag == v<version.py>-lite
+        shell: pwsh
+        run: |
+          $ver = (Select-String -Path boardvlm/version.py -Pattern '__version__\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+          Write-Host "version.py: $ver   ref: $env:GITHUB_REF_NAME"
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and ("v$ver-lite") -ne $env:GITHUB_REF_NAME) {
+            throw "Tag $env:GITHUB_REF_NAME does not match v<version.py>-lite (v$ver-lite). Bump the version and re-tag."
+          }
+          "APP_VERSION=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+
+      - name: Check version.txt == boardvlm/version.py
+        shell: pwsh
+        run: |
+          $txt = (Get-Content version.txt -Raw).Trim()
+          Write-Host "version.txt: $txt   version.py: $env:APP_VERSION"
+          if ($txt -ne $env:APP_VERSION) { throw "version.txt ($txt) does not match boardvlm/version.py ($env:APP_VERSION)" }
+
+      - name: Download Stockfish 17.1 (Windows avx2)
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin/stockfish | Out-Null
+          $dst = "bin/stockfish/stockfish-windows-x86-64-avx2.exe"
+          if (Test-Path $dst) { Write-Host "Stockfish already in the repo"; exit 0 }
+          $url = "https://github.com/official-stockfish/Stockfish/releases/download/sf_17.1/stockfish-windows-x86-64-avx2.zip"
+          Invoke-WebRequest -Uri $url -OutFile "$env:RUNNER_TEMP/sf.zip"
+          Expand-Archive -Path "$env:RUNNER_TEMP/sf.zip" -DestinationPath "$env:RUNNER_TEMP/sf" -Force
+          $exe = Get-ChildItem "$env:RUNNER_TEMP/sf" -Recurse -Filter "stockfish-windows-x86-64-avx2.exe" | Select-Object -First 1
+          if (-not $exe) { throw "Stockfish exe not found in the archive" }
+          Copy-Item $exe.FullName $dst
+          Get-Item $dst | Select-Object Name, Length
+
+      - name: Lite tests
+        shell: pwsh
+        run: |
+          python tests/test_lite.py
+          python tests/test_v3201.py
+
+      - name: Build lite exe (PyInstaller)
+        shell: pwsh
+        run: python -m PyInstaller --noconfirm --clean chessvlm_lite.spec
+
+      - name: Smoke test the built exe
+        shell: pwsh
+        run: |
+          if (-not (Test-Path dist/ChessVLM-Lite/chessvlm-lite.exe)) { throw "chessvlm-lite.exe was not built" }
+          # the exe is a windowed app (console=False): `--version` goes to lite.log
+          # (%LOCALAPPDATA%\ChessVLM\lite.log). Start-Process -Wait is what actually waits
+          # for a GUI-subsystem exe (a plain & call returns at once and the log is still empty)
+          $log = Join-Path $env:LOCALAPPDATA "ChessVLM\lite.log"
+          if (Test-Path $log) { Remove-Item $log -Force }
+          $p = Start-Process -FilePath "dist/ChessVLM-Lite/chessvlm-lite.exe" -ArgumentList "--version" -Wait -PassThru
+          Write-Host "exit code: $($p.ExitCode)"
+          if ($p.ExitCode -ne 0) { throw "chessvlm-lite.exe --version exited with $($p.ExitCode)" }
+          $logText = ""
+          for ($i = 0; $i -lt 20; $i++) {
+            if (Test-Path $log) { $logText = Get-Content $log -Raw; if ($logText) { break } }
+            Start-Sleep -Milliseconds 200
+          }
+          Write-Host "log: $logText"
+          if ($logText -notmatch "chess-vlm lite $env:APP_VERSION-lite") {
+            throw "exe --version mismatch in lite.log: '$logText' (expected 'chess-vlm lite $env:APP_VERSION-lite')"
+          }
+          Write-Host "smoke test OK: chess-vlm lite $env:APP_VERSION-lite"
+
+      - name: Put the shortcut icon next to the exe
+        shell: pwsh
+        run: |
+          Copy-Item assets/chessvlm.ico dist/ChessVLM-Lite/ChessVLM.ico -Force
+          Get-Item dist/ChessVLM-Lite/ChessVLM.ico | Select-Object Name, Length
+
+      - name: Pack ChessVLM-Lite-win64.zip + sha256
+        shell: pwsh
+        run: |
+          Compress-Archive -Path dist/ChessVLM-Lite -DestinationPath ChessVLM-Lite-win64.zip -Force
+          $h = (Get-FileHash ChessVLM-Lite-win64.zip -Algorithm SHA256).Hash.ToLower()
+          "$h  ChessVLM-Lite-win64.zip" | Out-File ChessVLM-Lite-win64.zip.sha256 -Encoding ascii -NoNewline
+          Write-Host (Get-Content ChessVLM-Lite-win64.zip.sha256)
+          Write-Host ("zip size: {0:N0} MB" -f ((Get-Item ChessVLM-Lite-win64.zip).Length / 1MB))
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}-lite
+          name: v${{ env.APP_VERSION }} lite
+          files: |
+            ChessVLM-Lite-win64.zip
+            ChessVLM-Lite-win64.zip.sha256
+          fail_on_unmatched_files: true
+          generate_release_notes: true
+          draft: false
+          prerelease: false
