@@ -40,6 +40,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable, Iterable
@@ -652,6 +653,47 @@ def make_transport(url: str | None, *, device: str = "", log=print):
     if u.startswith(("/", "\\")) or (len(u) > 2 and u[1] == ":" and u[2] in "/\\"):
         return LocalTransport(u)
     return HttpTransport(u, device=device)
+
+
+# --------------------------------------------------------------------------- the pool (v3.24)
+class PoolError(RuntimeError):
+    """The shared pool could not be reached, or answered with something unusable."""
+
+
+class PoolClient:
+    """The other half of the shared dataset: take games OUT of the pool.
+
+    `GET <url>/pool?device=<id>&want=<n>` -> the collector answers with a gzipped shard of
+    games that were never handed to ANY device (one game - one device), so two people never
+    train on the same games.  `{"games": 0}` means the pool has nothing new for this device.
+    """
+
+    def __init__(self, url: str, *, device: str = "", timeout: float = 30.0):
+        self.url = str(url).rstrip("/")
+        self.device = str(device)
+        self.timeout = float(timeout)
+
+    def fetch(self, want: int = 40) -> tuple[list[GameRecord], dict]:
+        """Up to `want` unique pool games.  Raises PoolError on any transport problem."""
+        want = max(1, min(int(want), 500))
+        url = f"{self.url}/pool?device={quote(self.device)}&want={want}"
+        req = urllib.request.Request(url, method="GET",
+                                     headers={"User-Agent": USER_AGENT})
+        try:
+            with urllib.request.urlopen(req, timeout=self.timeout) as r:
+                ctype = str(r.headers.get("Content-Type") or "").lower()
+                left = int(r.headers.get("X-Pool-Left") or 0)
+                body = r.read()
+        except Exception as e:  # noqa: BLE001 - offline / 404 / timeout: one error type
+            raise PoolError(str(e)) from e
+        if "gzip" not in ctype:
+            return [], {"games": 0, "left": left, "total": 0}
+        try:
+            manifest, recs = unpack_shard(body)
+        except ValueError as e:
+            raise PoolError(str(e)) from e
+        return recs, {"games": len(recs), "left": left,
+                      "total": int(manifest.get("games") or len(recs))}
 
 
 # --------------------------------------------------------------------------- the manager

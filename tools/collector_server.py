@@ -9,6 +9,8 @@ The lite app uploads a gzipped shard with a plain HTTP POST (`HttpTransport`):
     200 {"new": 12, "games": 12}     stored
     409 {"new": 0, "games": 12}      everything in it was already known
     GET  /                          health + counters
+    GET  /pool?device=<id>&want=<n>  v3.24: the pool gives THIS device up to n games that
+                                     no other device ever got (one game - one device)
 
 What it does with a shard: unpacks it (`contrib.unpack_shard`), checks every game against
 its own signature index (the same "never twice" rule the app has), appends the NEW games to
@@ -23,11 +25,13 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import parse_qs, urlparse
 
 HERE = Path(__file__).resolve().parent.parent
 if str(HERE) not in sys.path:
@@ -52,6 +56,12 @@ class Collector:
         self.shards = 0
         self._last_save = 0.0
         self.bloom = self._load_index()
+        # v3.24: the pool - every unique game the collector holds, and who each game was
+        # handed to.  A game goes to exactly ONE device, so two people never train on the
+        # same games.
+        self.assign_path = self.root / "assignments.json"
+        self._assigned: dict[str, str] = self._load_assignments()
+        self._pool: list[C.GameRecord] | None = None
 
     def _load_index(self) -> C.BloomFilter:
         try:
@@ -81,15 +91,82 @@ class Collector:
                 with open(self.incoming, "a", encoding="utf-8") as f:
                     for rec in new:
                         f.write(rec.to_json() + "\n")
+                if self._pool is not None:
+                    self._pool.extend(new)          # v3.24: the pool is served from memory
                 self.total += len(new)
                 self._save_index()
             self.shards += 1
             return {"new": len(new), "games": len(records), "shard": manifest.get("shard"),
                     "total": self.total}
 
+    # -- v3.24: the shared pool -------------------------------------------------
+    def _load_assignments(self) -> dict[str, str]:
+        """{signature: device} - which device each pool game was handed to."""
+        try:
+            d = json.loads(self.assign_path.read_text(encoding="utf-8"))
+            return {str(k): str(v) for k, v in d.items()} if isinstance(d, dict) else {}
+        except Exception:  # noqa: BLE001 - a fresh collector has no assignments yet
+            return {}
+
+    def _save_assignments(self) -> None:
+        try:
+            tmp = self.assign_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self._assigned, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, self.assign_path)
+        except OSError as e:
+            self.log(f"[collector] assignments save failed: {e}")
+
+    def _load_pool(self) -> list[C.GameRecord]:
+        """Every unique game the collector holds, in the order it arrived (cached)."""
+        if self._pool is None:
+            out: list[C.GameRecord] = []
+            try:
+                for line in self.incoming.read_text(encoding="utf-8").splitlines():
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        out.append(C.GameRecord.from_json(line))
+                    except Exception:  # noqa: BLE001 - one bad line must not hide the pool
+                        continue
+            except FileNotFoundError:
+                pass
+            self._pool = out
+        return self._pool
+
+    def take_pool(self, device: str, want: int = 40) -> list[C.GameRecord]:
+        """Hand out up to `want` pool games that were never given to ANY device.
+
+        That is the whole point of the pool: a game goes to exactly one device, so the
+        training sets of two people are different games (nothing is learned twice).
+        """
+        device = str(device or "")[:64] or "unknown"
+        want = max(1, int(want))
+        with self.lock:
+            pool = self._load_pool()
+            out: list[C.GameRecord] = []
+            for rec in pool:
+                if len(out) >= want:
+                    break
+                sig = rec.signature()
+                if sig in self._assigned:
+                    continue
+                self._assigned[sig] = device
+                out.append(rec)
+            if out:
+                self._save_assignments()
+            return out
+
+    def left(self) -> int:
+        """How many pool games were never handed to any device."""
+        with self.lock:
+            return sum(1 for r in self._load_pool() if r.signature() not in self._assigned)
+
     def stats(self) -> dict:
         return {"total_games": self.total, "shards": self.shards,
-                "index_bits": self.bloom.n_bits, "index_items": self.bloom.n_items}
+                "index_bits": self.bloom.n_bits, "index_items": self.bloom.n_items,
+                "pool_games": len(self._load_pool()), "assigned": len(self._assigned),
+                "left": self.left()}
 
 
 def make_handler(collector: Collector):
@@ -111,8 +188,38 @@ def make_handler(collector: Collector):
                 pass
 
         def do_GET(self):                          # noqa: N802 - http.server's naming
-            if self.path.rstrip("/") in ("", "/health", "/stats"):
+            parsed = urlparse(self.path)
+            path = parsed.path.rstrip("/")
+            if path in ("", "/health", "/stats"):
                 self._send(200, {"ok": True, **collector.stats()})
+            elif path == "/pool":
+                # v3.24: GET /pool?device=<id>&want=<n> -> a gzipped shard of games that no
+                # other device ever got (200 application/gzip, X-Pool-Count / X-Pool-Left),
+                # or {"ok": true, "games": 0} when the pool has nothing left for you
+                q = parse_qs(parsed.query or "")
+                device = (q.get("device") or [""])[0][:64]
+                try:
+                    want = int((q.get("want") or ["40"])[0])
+                except ValueError:
+                    want = 40
+                want = max(1, min(want, 500))
+                recs = collector.take_pool(device, want)
+                if not recs:
+                    self._send(200, {"ok": True, "games": 0, "left": 0})
+                    return
+                _sid, payload = C.pack_shard(recs, device="pool", app="pool")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/gzip")
+                self.send_header("Content-Length", str(len(payload)))
+                self.send_header("X-Pool-Count", str(len(recs)))
+                self.send_header("X-Pool-Left", str(collector.left()))
+                self.end_headers()
+                try:
+                    self.wfile.write(payload)
+                except OSError:
+                    pass
+                collector.log(f"[collector] pool -> {device or 'unknown'}: {len(recs)} games "
+                              f"({collector.left()} left)")
             else:
                 self._send(404, {"ok": False, "error": "not found"})
 

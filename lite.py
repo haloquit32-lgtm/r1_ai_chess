@@ -23,6 +23,9 @@
 Keys: Esc closes the overlay window; Ctrl+C in the console stops the loop.
 v3.21: no Stockfish at all - the move, the evaluation and the thinking time come from our own
 `boardvlm.play_net` network.  No premoves, no puzzle mode, no site widgets, no hotkeys.
+v3.24: the launcher also trains the engine - "Train engine" pulls the games the shared pool
+hands to THIS device (every game goes to exactly one device, so no two people train on the
+same games) and fine-tunes our play network on them.
 v3.23: the launcher window (Play / Update + the update progress) opens first;
 v3.22: the tray glass menu (`--no-tray` turns it off), the self-update from the GitHub
 `v*-lite` releases (`--auto-update`, `--auto-restart`, `--update-check`), and the games seen
@@ -359,16 +362,39 @@ def main(argv: list[str] | None = None) -> int:
         args=(sys.argv[1:] if getattr(sys, "frozen", False) else []))
     manager.start()                       # look for a new version right away
 
+    # ---- v3.24: the engine training job (the launcher's "Train engine" button)
+    trainer = None
+    if a.contrib == "on":
+        try:
+            from boardvlm.train_lite import EngineTrainer
+            trainer = EngineTrainer(
+                url=a.contrib_url or os.environ.get("CHESSVLM_CONTRIB_URL") or "",
+                app=LITE_VERSION, log=print,
+                store=(contribution.store if contribution is not None else None))
+            print(f"[lite] engine training: {trainer.snapshot()['state']}")
+        except Exception as e:  # noqa: BLE001 - training is optional, never fatal
+            print(f"[lite] engine training off ({e})")
+            trainer = None
+
     if not a.no_launcher:
         from boardvlm import launcher as LN
-        if LN.LauncherWindow(LITE_VERSION, manager=manager, log=print).show() != "play":
+        if LN.LauncherWindow(LITE_VERSION, manager=manager, trainer=trainer,
+                             log=print).show() != "play":
             manager.stop()
-            if contribution is not None:
-                try:
-                    contribution.stop()
-                except Exception:  # noqa: BLE001
-                    pass
+            for obj in (contribution, trainer):
+                if obj is not None:
+                    try:
+                        obj.stop()
+                    except Exception:  # noqa: BLE001
+                        pass
             return 0
+        # v3.24: the engine was trained in the launcher - play with the new weights at once
+        if trainer is not None and str(trainer.snapshot().get("state") or "") == "done":
+            try:
+                brain = LiteBrain(a.weights)
+                print(f"[lite] brain: {brain.path}  (trained on this PC's pool games)")
+            except Exception as e:  # noqa: BLE001
+                print(f"[lite] could not reload the trained weights ({e})")
     # after Play the command line decides: the usual background auto-update
     manager.set_auto(download=(a.auto_update == "on"),
                      restart=(a.auto_restart == "on") and (a.auto_update == "on"))
@@ -459,7 +485,7 @@ def main(argv: list[str] | None = None) -> int:
                 collector.finish("*")     # the unfinished game is not trained on
             except Exception:  # noqa: BLE001
                 pass
-        for obj in (tray, manager, contribution):
+        for obj in (tray, manager, contribution, trainer):
             if obj is not None:
                 try:
                     obj.stop()

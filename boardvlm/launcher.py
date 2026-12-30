@@ -79,6 +79,10 @@ HEADER_H = 96
 PLAY_RECT = (PAD, 132, WIDTH - PAD, 204)         # x0, y0, x1, y1
 SLOT_RECT = (PAD, 218, WIDTH - PAD, 270)         # the update button / the progress block
 PROGRESS_BAR_Y = (246, 258)                      # the rounded track inside the slot
+# v3.24: the training slot (the "Train engine" button / its progress block) and the caption
+TRAIN_RECT = (PAD, 286, WIDTH - PAD, 336)
+TRAIN_BAR_Y = (312, 324)
+CAPTION_Y = 352
 CLOSE_RECT = (WIDTH - 46, 20, WIDTH - 20, 46)
 
 
@@ -106,14 +110,44 @@ def _status_line(snap: dict) -> str:
     return ""
 
 
-def launcher_state(snap: dict | None) -> dict:
+def _train_caption(t: dict) -> str:
+    """The one line under the Train button: what the pool has and what this PC learned."""
+    st = str(t.get("state") or "")
+    if st == "unavailable":
+        return "Shared pool is not configured (--contrib-url)"
+    if st == "done":
+        vb, va = t.get("val_before"), t.get("val_after")
+        line = f"Trained on {int(t.get('games') or 0)} games \u00b7 {int(t.get('positions') or 0)} positions"
+        if vb is not None and va is not None:
+            line += f" \u00b7 val {float(vb):.3f} \u2192 {float(va):.3f}"
+        return line
+    if st == "empty":
+        return "No new games in the pool for you right now"
+    if st == "error":
+        return ("Training failed: " + str(t.get("error") or ""))[:64]
+    parts: list[str] = []
+    left = int(t.get("left") or 0)
+    learned = int(t.get("learned") or 0)
+    if left:
+        parts.append(f"{left} games left in the pool")
+    if learned:
+        parts.append(f"you learned {learned}")
+    return " \u00b7 ".join(parts) or "The pool gives you games nobody else got"
+
+
+def launcher_state(snap: dict | None, train: dict | None = None) -> dict:
     """Everything the launcher draws, as data (pure: no Tk, the tests check every state).
 
-    Returns {state, version, latest, status, dot, play, update, progress}:
+    Returns {state, version, latest, status, dot, play, update, progress, train,
+    train_progress, pool_line}:
       play      - the label of the big button (always there);
       update    - the label of the slot button ("Update to vX" / "Restart & install vX") or
                   None when the slot is empty / holds the progress block;
-      progress  - {frac: 0..1, percent: int, line: str} while downloading, else None.
+      progress  - {frac: 0..1, percent: int, line: str} while downloading, else None;
+      train     - the label of the Train button ("Train engine") or None when there is no
+                  shared pool / the training is running (v3.24);
+      train_progress - {frac, percent, title, line} while the engine is being trained;
+      pool_line - the caption under the Train button.
     """
     snap = snap or {}
     st = str(snap.get("state") or "idle")
@@ -128,7 +162,21 @@ def launcher_state(snap: dict | None) -> dict:
         "play": "Play",
         "update": None,
         "progress": None,
+        "train": None,
+        "train_progress": None,
+        "pool_line": "",
     }
+    # v3.24: the training slot - only when a training job was given to the window
+    if train is not None:
+        tst = str(train.get("state") or "")
+        out["pool_line"] = _train_caption(train)
+        if tst in ("pulling", "training"):
+            frac = max(0.0, min(1.0, float(train.get("frac") or 0.0)))
+            out["train_progress"] = {"frac": frac, "percent": int(round(frac * 100.0)),
+                                     "title": str(train.get("title") or ""),
+                                     "line": str(train.get("line") or "")}
+        elif tst != "unavailable":
+            out["train"] = "Train engine"
     if st == "available" and latest:
         out["update"] = f"Update to v{latest}"
     elif st == "staged" and latest:
@@ -175,9 +223,12 @@ class LauncherWindow:
     `show()` blocks in the Tk main loop and returns "play" or "quit".
     """
 
-    def __init__(self, version: str, *, manager=None, log: Callable[[str], None] = print):
+    def __init__(self, version: str, *, manager=None, trainer=None,
+                 log: Callable[[str], None] = print):
         self.version = str(version)
         self.manager = manager
+        # v3.24: the "Train engine" job (boardvlm.train_lite.EngineTrainer) or None
+        self.trainer = trainer
         self.log = log
         self.root = None
         self.cv = None
@@ -294,13 +345,23 @@ class LauncherWindow:
             self.log(f"[launcher] snapshot: {e}")
             return {}
 
+    def _train_snapshot(self) -> dict | None:
+        """The training job's state, or None when the window has no trainer (v3.24)."""
+        if self.trainer is None:
+            return None
+        try:
+            return dict(self.trainer.snapshot() or {})
+        except Exception as e:  # noqa: BLE001 - a broken job must not break the window
+            self.log(f"[launcher] train snapshot: {e}")
+            return {}
+
     def _schedule(self) -> None:
         if self._closed or self.root is None:
             return
         try:
-            # 60 ms while something is moving (the download), 200 ms otherwise
-            delay = 60 if self._view.get("progress") else 200
-            self._after_id = self.root.after(delay, self._tick)
+            # 60 ms while something is moving (the download / the training), 200 ms otherwise
+            moving = bool(self._view.get("progress") or self._view.get("train_progress"))
+            self._after_id = self.root.after(60 if moving else 200, self._tick)
         except Exception:  # noqa: BLE001
             self._after_id = None
 
@@ -308,10 +369,12 @@ class LauncherWindow:
         if self._closed or self.root is None:
             return
         try:
-            view = launcher_state(self._snapshot())
+            view = launcher_state(self._snapshot(), self._train_snapshot())
+            tp = view.get("train_progress") or {}
             sig = (view["state"], view["status"], view["update"], view["version"],
-                   view["latest"], (view.get("progress") or {}).get("percent"))
-            if sig != self._sig or view.get("progress"):
+                   view["latest"], (view.get("progress") or {}).get("percent"),
+                   view.get("train"), tp.get("percent"), tp.get("title"), view.get("pool_line"))
+            if sig != self._sig or view.get("progress") or view.get("train_progress"):
                 self._view = view
                 self._sig = sig
                 self._draw()                      # the sheen moves every frame while downloading
@@ -383,6 +446,18 @@ class LauncherWindow:
         elif upd:
             self._draw_button(cv, str(upd), accent=(view.get("state") == "staged"))
 
+        # v3.24: the training slot - the Train button or the training progress, + the caption
+        tp = view.get("train_progress")
+        tl = view.get("train")
+        if tp is not None:
+            self._draw_train_progress(cv, tp)
+        elif tl:
+            self._draw_train_button(cv, str(tl))
+        cap = str(view.get("pool_line") or "")
+        if cap:
+            cv.create_text(WIDTH / 2, CAPTION_Y, text=cap, anchor="center",
+                           fill=PALETTE["muted"], font=_font(9))
+
     def _glow(self, cv, x0, y0, x1, y1, r) -> None:
         """A soft outer glow under the accent button (Tk has no alpha: dark blue rings)."""
         for i, colour in enumerate(("#0f1c30", "#122340", "#152b4e")):
@@ -429,6 +504,38 @@ class LauncherWindow:
         cv.create_text(x0, y1 + 14, text=str(prog.get("line") or ""), anchor="w",
                        fill=PALETTE["muted"], font=_font(9))
 
+    # ------------------------------------------------------------------ the train slot
+    def _draw_train_button(self, cv, label: str) -> None:
+        """The secondary button under the update slot (v3.24)."""
+        x0, y0, x1, y1 = TRAIN_RECT
+        body = PALETTE["btn_hover"] if self._hover == "train" else PALETTE["btn"]
+        _rr(cv, x0, y0, x1, y1, 14, fill=body, outline=PALETTE["btn_border"], width=1)
+        cv.create_text(WIDTH / 2, (y0 + y1) / 2, text="\u21bb  " + label,
+                       fill=PALETTE["text"], font=_font(11, "bold"))
+        self._hit["train"] = TRAIN_RECT
+
+    def _draw_train_progress(self, cv, tp: dict) -> None:
+        """The same rounded track + sheen as the update progress, inside the train slot."""
+        x0, x1 = TRAIN_RECT[0], TRAIN_RECT[2]
+        y0, y1 = TRAIN_BAR_Y
+        frac = max(0.0, min(1.0, float(tp.get("frac") or 0.0)))
+        pct = int(tp.get("percent") or 0)
+        cv.create_text(x0, y0 - 16, text=str(tp.get("title") or ""), anchor="w",
+                       fill=PALETTE["text"], font=_font(10, "bold"))
+        cv.create_text(x1, y0 - 16, text=f"{pct}%", anchor="e", fill=PALETTE["accent_hi"],
+                       font=_font(10, "bold"))
+        _rr(cv, x0, y0, x1, y1, 6, fill=PALETTE["track"], outline="")
+        fill_x1 = x0 + max(12.0, (x1 - x0) * frac)
+        _rr(cv, x0, y0, fill_x1, y1, 6, fill=PALETTE["accent"], outline="")
+        if frac > 0.0:
+            span = fill_x1 - x0
+            w = min(46.0, span)
+            phase = (time.time() * 0.9) % 1.0
+            sx0 = x0 + phase * max(1.0, span - w)
+            _rr(cv, sx0, y0 + 1, sx0 + w, y1 - 1, 5, fill=PALETTE["accent_hi"], outline="")
+        cv.create_text(x0, y1 + 14, text=str(tp.get("line") or ""), anchor="w",
+                       fill=PALETTE["muted"], font=_font(9))
+
     # ------------------------------------------------------------------ input
     def _set_hover(self, name: str | None) -> None:
         if name != self._hover:
@@ -439,7 +546,7 @@ class LauncherWindow:
                 pass
 
     def _name_at(self, x: float, y: float) -> str | None:
-        for name in ("close", "play", "update"):
+        for name in ("close", "play", "update", "train"):
             rect = self._hit.get(name)
             if rect is not None and _inside(rect, x, y):
                 return name
@@ -486,10 +593,22 @@ class LauncherWindow:
             self._click_play()
         elif pressed == "update":
             self._click_update()
+        elif pressed == "train":
+            self._click_train()
 
     # ------------------------------------------------------------------ actions
     def _click_play(self) -> None:
         self._close("play")
+
+    def _click_train(self) -> None:
+        """v3.24: start the training pass (it runs in its own thread, the bar follows it)."""
+        if self.trainer is None:
+            return
+        try:
+            if not self.trainer.start():
+                self.log("[launcher] training is already running or there is no pool")
+        except Exception as e:  # noqa: BLE001
+            self.log(f"[launcher] train: {e}")
 
     def _click_update(self) -> None:
         st = str(self._view.get("state") or "")
