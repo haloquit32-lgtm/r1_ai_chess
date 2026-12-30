@@ -8,7 +8,16 @@ from __future__ import annotations
 
 import chess
 
-from .engine import score_to_white
+
+def score_to_white(line: dict, turn: str) -> tuple[str, int]:
+    """Score relative to White: ('cp', 34) or ('mate', -3).
+
+    v3.21: a local copy of the two-line helper (same as boardvlm.engine's) so that think.py
+    does not import boardvlm.engine: the lite bundle has NO Stockfish and excludes that
+    module - a stale import here crashed the frozen exe at start-up.
+    """
+    sign = 1 if turn == "w" else -1
+    return line["score_kind"], sign * line["score"]
 
 _LANG = "en"
 

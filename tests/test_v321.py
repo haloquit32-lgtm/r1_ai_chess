@@ -297,7 +297,8 @@ def test_no_stockfish_in_the_lite_build():
         "boardvlm.human_mouse; "
         "mods = ['boardvlm.live', 'boardvlm.autoplay', 'boardvlm.premove', 'boardvlm.puzzle', "
         "'boardvlm.site_ui', 'boardvlm.hotkeys', 'boardvlm.tray', 'boardvlm.updater', "
-        "'boardvlm.arrow_reader', 'boardvlm.human_engine', 'boardvlm.pipeline', 'requests']; "
+        "'boardvlm.arrow_reader', 'boardvlm.human_engine', 'boardvlm.pipeline', "
+        "'boardvlm.engine', 'requests']; "      # engine: excluded from the lite bundle
         "print(','.join(m for m in mods if m in sys.modules))" % ROOT
     )
     out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,

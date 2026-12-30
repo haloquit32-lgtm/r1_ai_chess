@@ -77,7 +77,13 @@ jobs:
           # for a GUI-subsystem exe (a plain & call returns at once and the log is still empty)
           $log = Join-Path $env:LOCALAPPDATA "ChessVLM\lite.log"
           if (Test-Path $log) { Remove-Item $log -Force }
-          $p = Start-Process -FilePath "dist/ChessVLM-Lite/chessvlm-lite.exe" -ArgumentList "--version" -Wait -PassThru
+          # WaitForExit(ms) instead of -Wait: a windowed exe that dies on an import shows a
+          # message box and never exits - -Wait would hang the job until its 45-min timeout
+          $p = Start-Process -FilePath "dist/ChessVLM-Lite/chessvlm-lite.exe" -ArgumentList "--version" -PassThru
+          if (-not $p.WaitForExit(60000)) {
+            try { $p.Kill() } catch {}
+            throw "chessvlm-lite.exe --version did not exit in 60 s (a crash dialog? see lite.log)"
+          }
           Write-Host "exit code: $($p.ExitCode)"
           if ($p.ExitCode -ne 0) { throw "chessvlm-lite.exe --version exited with $($p.ExitCode)" }
           $logText = ""
