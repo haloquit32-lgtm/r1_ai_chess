@@ -99,6 +99,7 @@ def load_ingest(path: str | None) -> dict | None:
         ds["n"] = int(ds["y"].shape[0])
     if not all(k in ds for k in ("pieces", "flags", "y")):
         raise SystemExit("[ingest] dataset needs pieces, flags and y arrays")
+    ds.setdefault("gid", np.zeros(int(ds["n"]), dtype=np.int64))
     if "res" not in ds:
         ds["res"] = np.zeros(int(ds["n"]), np.float32)
     if "t" not in ds:
@@ -107,20 +108,21 @@ def load_ingest(path: str | None) -> dict | None:
 
 
 def augment(ds: dict, seed: int = 0) -> dict:
-    """v4.0.0: board flip augmentation (colour swap) — doubles the dataset."""
-    rng = np.random.default_rng(seed)
-    n = int(ds["n"])
-    flip = rng.random(n) < 0.5
-    pieces = ds["pieces"].copy()
-    flags = ds["flags"].copy()
-    y = ds["y"].copy()
-    for i in np.nonzero(flip)[0]:
-        pieces[i] = 13 - pieces[i]            # 1..6 <-> 7..12 (white <-> black)
-        flags[i, 0] = 1 - flags[i, 0]
-        frm, to = int(y[i]) // 64, int(y[i]) % 64
-        y[i] = (frm ^ 63) * 64 + (to ^ 63)     # rotate 180 deg: sq -> sq ^ 63
+    """Mirror ranks and swap colours, preserving move legality and castling files."""
+    flip = np.random.default_rng(seed).random(int(ds["n"])) < 0.5
     out = dict(ds)
-    out["pieces"], out["flags"], out["y"] = pieces, flags, y
+    for key in ("pieces", "flags", "y", "res"):
+        out[key] = ds[key].copy()
+    cells = ds["pieces"][flip][:, np.arange(64) ^ 56]
+    out["pieces"][flip] = np.where(cells == 0, 0, np.where(cells <= 6, cells+6, cells-6))
+    flags = out["flags"]
+    flags[flip, 0] ^= 1
+    rights = flags[flip, 1]
+    flags[flip, 1] = ((rights & 3) << 2) | (rights >> 2)
+    ep = flip & (flags[:, 2] != 0)
+    flags[ep, 2] = ((flags[ep, 2] - 1) ^ 56) + 1
+    out["y"][flip] ^= (56 * 64 + 56)
+    out["res"][flip] *= -1
     out["augmented"] = int(flip.sum())
     return out
 
@@ -189,7 +191,7 @@ def find_base_weights() -> str | None:
         if p.is_file():
             return str(p)
     try:
-        return str(PN.default_path())
+        return str(PN.PlayNet.default_path())
     except Exception:  # noqa: BLE001
         return None
 

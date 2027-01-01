@@ -75,6 +75,14 @@ class TableVision(BaseVision):
         return float(np.abs(ref - cur).max())
 
 
+if __name__ != "__main__":
+    import pytest
+
+    @pytest.fixture(scope="module")
+    def shots():
+        return make_shots()
+
+
 def make_shots():
     shots = {}
     for name, fen in POS.items():

@@ -15,6 +15,9 @@ import os
 from pathlib import Path
 
 DEFAULTS: dict = {
+    "backend": "CPU", "channel": "stable", "threats": True,
+    "arrow_colour": "#2f7df6", "arrow_thickness": 1.0, "arrow_opacity": 0.88,
+    "overlay_glow": True, "knight_l": True,
     # игра
     "autoplay": False,            # по умолчанию автоплей ВЫКЛЮЧЕН
     "move_marks": True,           # значки ходов (chess.com-стиль) — включены

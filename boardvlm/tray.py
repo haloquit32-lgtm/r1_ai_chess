@@ -83,12 +83,16 @@ class TrayIcon:
     """The notification-area icon.  `start()` is cheap and safe: it never raises."""
 
     def __init__(self, version: str, *, on_exit: Callable[[], None],
+                 on_restore=None, on_pause=None, on_resume=None,
                  on_check_update: Callable[[], None] | None = None,
                  on_open_log: Callable[[], None] | None = None,
                  on_open_folder: Callable[[], None] | None = None,
                  log: Callable[[str], None] | None = None):
         self.version = str(version)
         self.on_exit = on_exit
+        self.controls = [("restore", "Restore Launcher", on_restore),
+                         ("pause", "Pause and hide overlay", on_pause),
+                         ("resume", "Resume overlay only", on_resume)]
         self.on_check_update = on_check_update
         self.on_open_log = on_open_log
         self.on_open_folder = on_open_folder
@@ -103,6 +107,7 @@ class TrayIcon:
         items: list[tuple[str, str, Callable[[], None] | None, bool]] = [
             ("title", f"{APP_NAME} {self.version}", None, False),
         ]
+        items.extend((k, label, cb, True) for k, label, cb in self.controls if cb)
         if self.on_check_update is not None:
             items.append(("update", "Check for updates", self.on_check_update, True))
         if self.on_open_log is not None:
@@ -125,7 +130,8 @@ class TrayIcon:
         entries = []
         for key, label, cb, enabled in self.menu_spec():
             action = self._safe(key, cb) if cb is not None else None
-            entries.append(lib.MenuItem(label, action, enabled=enabled))
+            entries.append(lib.MenuItem(label, action, enabled=enabled, default=True)
+                           if key == "restore" else lib.MenuItem(label, action, enabled=enabled))
             if key == "title":
                 entries.append(lib.Menu.SEPARATOR)
         return lib.Menu(*entries)

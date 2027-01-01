@@ -67,7 +67,7 @@ def nav_items(active: str = "Main") -> list[dict]:
 
 
 def backends(active: str = "CUDA") -> list[dict]:
-    return [{"id": b, "on": b == str(active).upper()} for b in BACKENDS]
+    return [{"id": b, "on": b.casefold() == str(active).casefold()} for b in BACKENDS]
 
 
 def settings_rows(st: dict) -> list[dict]:
@@ -143,8 +143,7 @@ def export_logs_zip(dst: str | Path, folder: str | Path | None = None) -> Path:
         if base.is_dir():
             for p in sorted(base.glob("*.log")):
                 z.write(p, arcname=p.name)
-            for p in sorted(base.glob("*.json")):
-                z.write(p, arcname=p.name)
+
     return out
 
 
@@ -152,7 +151,7 @@ def export_logs_zip(dst: str | Path, folder: str | Path | None = None) -> Path:
 class LauncherR1:
     """The AI R1CHESS launcher window (Tk canvas, 1120x680)."""
 
-    def __init__(self, version: str = "4.0.0", *, master=None, sf_path: str | None = None,
+    def __init__(self, version: str = "4.0.2", *, master=None, sf_path: str | None = None,
                  log=print):
         self.version = str(version)
         self.master = master
@@ -160,11 +159,13 @@ class LauncherR1:
         self.log = log
         self.root = None
         self.cv = None
+        self.checks = None
+        self.bench_text = "Not measured"
         self.tab = "Main"
         self.result = "quit"
         self.st = ST.load()
         self.hit: dict[str, tuple[float, float, float, float]] = {}
-        self._dragging = None
+        self._drag = None
 
     # ------------------------------------------------------------------ geometry helpers
     def _rect(self, cv, x0, y0, x1, y1, r=12, fill=None, outline=None, width=1, tags=()):
@@ -198,12 +199,8 @@ class LauncherR1:
         # title bar
         cv.create_text(24, TITLE_H / 2, anchor="w", text=APP_TITLE,
                        fill=P["text"], font=("Segoe UI", 12, "bold"))
-        for i, (ch, key) in enumerate((("—", "min"), ("□", "max"), ("✕", "close"))):
-            x = W - 30 - i * 40
-            cv.create_text(x, TITLE_H / 2, text=ch, fill=P["muted"], font=("Segoe UI", 12),
-                           tags=(f"tb_{key}",))
-            cv.tag_bind(f"tb_{key}", "<Button-1>", lambda _e, k=key: self._click(f"tb_{k}"))
-            self.hit[f"tb_{key}"] = (x - 16, 8, x + 16, TITLE_H - 8)
+        cv.create_text(W - 24, 23, anchor="e", text="LOCAL  /  WINDOWS", fill=P["muted"],
+                       font=("Consolas", 10))
 
         # sidebar
         sx0, sy0, sx1, sy1 = 16, TITLE_H + 8, 16 + SIDEBAR_W, H - 18
@@ -244,6 +241,8 @@ class LauncherR1:
             self._draw_logs(cx0, cy0, cx1, cy1)
 
         # bottom bar: badge + PLAY/LAUNCH GAME (always visible, like the reference)
+        if self.checks:
+            self._button(cv, "updates", 245, H-70, 550, H-26, self.checks.label(), sub="CHECK FOR UPDATES")
         snap = snapshot(self.version, self.st)
         bx0, by0 = W - 330, H - 70
         self._rect(cv, bx0, by0, bx0 + 120, by0 + 44, 9, fill=P["panel2"], outline=P["border"])
@@ -254,39 +253,35 @@ class LauncherR1:
 
     def _draw_main(self, x0, y0, x1, y1) -> None:
         cv = self.cv
-        # the banner: a futuristic board with glowing pieces
-        self._rect(cv, x0, y0, x1, y1, 14, fill="#0a1a2c", outline=P["cyan_lo"], width=2)
-        cv.create_rectangle(x0 + 3, y0 + 3, x1 - 3, y1 - 3, fill="#0b2140", outline="")
-        # light rays
-        for i in range(6):
-            cv.create_line(x0 + 60 + i * 130, y0 + 4, x0 + 20 + i * 130, y1 - 4,
-                           fill="#123a5c", width=2)
-        # the board grid (isometric-ish trapezoid)
-        bw, bh = 560, 230
-        bcx, bcy = (x0 + x1) / 2, y0 + (y1 - y0) / 2 + 30
-        bx0, by0 = bcx - bw / 2, bcy - bh / 2
-        for r in range(8):
-            for c in range(8):
-                xa = bx0 + c * bw / 8
-                ya = by0 + r * bh / 8
-                fill = "#12395e" if (r + c) % 2 == 0 else "#0c2643"
-                cv.create_rectangle(xa, ya, xa + bw / 8, ya + bh / 8, fill=fill, outline="#1b4e75")
-        # pieces (glyphs): king in the middle glowing, a few others around
-        glyphs = [(3, 7, "♚", 34, P["cyan_hi"]), (4, 7, "♕", 28, P["text"]),
-                  (0, 7, "♖", 24, P["muted"]), (7, 7, "♖", 24, P["muted"]),
-                  (3, 0, "♟", 26, P["cyan"]), (4, 5, "♞", 26, P["text"]),
-                  (1, 5, "♝", 24, P["muted"]), (6, 5, "♝", 24, P["muted"])]
-        for c, r, g, sz, col in glyphs:
-            gx = bx0 + (c + 0.5) * bw / 8
-            gy = by0 + (r + 0.5) * bh / 8
-            cv.create_text(gx, gy, text=g, fill=col, font=("Segoe UI Symbol", sz, "bold"))
-        # banner texts
-        cv.create_text(x0 + 30, y1 - 78, anchor="w", text=CLIENT, fill=P["cyan"],
-                       font=("Segoe UI", 26, "bold"))
-        snap = snapshot(self.version, self.st)
-        cv.create_text(x0 + 30, y1 - 46, anchor="w", text=snap["subtitle"], fill=P["text"],
-                       font=("Segoe UI", 10))
-        self._rect(cv, x0 + 26, y1 - 32, x0 + 360, y1 - 14, 4, fill="#0a2f4d", outline="")
+        self._rect(cv, x0, y0, x1, y1, 14, fill="#091c30", outline=P["border"])
+        x, y = x1 - 210, y0 + 254
+        for radius in (184, 162, 140):
+            cv.create_oval(x-radius, y-radius, x+radius, y+radius,
+                           outline="#164360", width=1)
+        cv.create_arc(x-184, y-184, x+184, y+184, start=25, extent=76,
+                      style="arc", width=3, outline=P["cyan"])
+        # Faceted knight, drawn without system emoji fonts or downloaded artwork.
+        faces = [((-93,-41,-45,-90,-51,-129,-11,-105,20,-104,-21,-31),"#bdfaff"),
+                 ((-93,-41,-21,-31,-41,1,-94,19,-113,-4),"#4bd9fa"),
+                 ((20,-104,69,-65,93,18,71,94,-21,-31),"#126dbe"),
+                 ((20,-104,69,-65,-21,-31),"#279ee4"),
+                 ((-21,-31,71,94,-84,94,-66,59,-18,21),"#26bfe8"),
+                 ((-21,-31,71,94,-7,65),"#1679be"),
+                 ((-84,94,71,94,94,118,-103,118),"#95f2ff"),
+                 ((-63,-57,-40,-65,-49,-50),"#081c31")]
+        for coords, color in faces:
+            cv.create_polygon(*[v + (x if i % 2 == 0 else y) for i,v in enumerate(coords)],
+                              fill=color, outline=color)
+        left = x0 + 44
+        for dy, text, color, font in [
+            (84, "01    /    ANALYSIS WORKSPACE", P["cyan"], ("Consolas", -15)),
+            (190, "AI R1CHESS", P["text"], ("Segoe UI", -52, "bold")),
+            (252, "Chess analysis client", P["muted"], ("Segoe UI", -23)),
+            (352, "ENGINE", P["muted"], ("Consolas", -14)),
+            (385, "Stockfish  /  depth %s" % self.st.get("max_depth",28)
+             if self.sf_path else "Engine not located", P["text"], ("Segoe UI", -20))]:
+            cv.create_text(left, y0+dy, anchor="w", text=text, fill=color, font=font)
+        cv.create_line(left,y0+305,left+310,y0+305,fill=P["border"])
 
     def _draw_settings(self, x0, y0, x1, y1) -> None:
         cv = self.cv
@@ -309,10 +304,7 @@ class LauncherR1:
                        text=f"PGN key: {self.st.get('bind_pgn', 'F9')}", fill=P["cyan_hi"],
                        font=("Segoe UI", 10, "bold"))
         self.hit["bindpgn"] = (x0 + 16, y, x0 + 260, y + 34)
-        cv.create_text(x0 + 300, y + 16, anchor="w",
-                       text=f"Update channel: {str(self.st.get('channel', 'stable')).upper()}",
-                       fill=P["muted"], font=("Segoe UI", 10))
-        self.hit["channel"] = (x0 + 290, y, x0 + 520, y + 34)
+        cv.create_text(x0+300, y+16, anchor="w", text="Updates: Stable", fill=P["muted"])
 
     def _draw_engine(self, x0, y0, x1, y1) -> None:
         cv = self.cv
@@ -370,12 +362,8 @@ class LauncherR1:
         self._rect(cv, x0, y0, x1, y1, 14, fill=P["panel"], outline=P["border"], width=2)
         cv.create_text(x0 + 22, y0 + 24, anchor="w", text="Benchmark", fill=P["text"],
                        font=("Segoe UI", 15, "bold"))
-        lines = [
-            "mAP (board detector)      -   run: python train.py --benchmark",
-            "FEN accuracy              -   target 99.0 % on the validation set",
-            "Capture-to-overlay        -   target < 100 ms (poll 20 ms)",
-            "Overlay FPS               -   30-60 FPS (redraw <= 25/s by design)",
-        ]
+        lines = ["Local benchmark  /  settings serialization", self.bench_text,
+                 "Capture latency, FPS and recognition accuracy require live samples."]
         y = y0 + 62
         for ln in lines:
             cv.create_text(x0 + 24, y, anchor="w", text=ln, fill=P["muted"],
@@ -426,7 +414,8 @@ class LauncherR1:
             elif rid == "show_icons":
                 self.st["move_marks"] = not bool(self.st.get("move_marks", True))
             else:
-                self.st[rid] = not bool(self.st.get(rid, True))
+                key_name = "overlay_glow" if rid == "glow" else rid
+                self.st[key_name] = not bool(self.st.get(key_name, True))
         elif key == "bindpgn":
             self.st["bind_pgn"] = "F9" if self.st.get("bind_pgn") != "F9" else "F10"
         elif key == "channel":
@@ -444,10 +433,14 @@ class LauncherR1:
         elif key == "bench":
             try:
                 from . import benchmark as BM
-                res = BM.run_benchmark()
+                elapsed = BM.measure(lambda: json.dumps(self.st), 500)
+                self.bench_text = f"Settings JSON: {elapsed * 1000:.1f} us per call"
+                res = {"summary": self.bench_text}
                 self.log(f"[launcher] benchmark: {json.dumps(res.get('summary', {}))}")
             except Exception as e:  # noqa: BLE001
                 self.log(f"[launcher] benchmark failed: {e}")
+        elif key == "updates" and self.checks:
+            self.checks.poll(force=True)
         elif key == "play":
             ST.save(self.st)
             self.result = "play"
@@ -498,7 +491,7 @@ class LauncherR1:
         self.root = root
         root.title(APP_TITLE)
         root.configure(bg=P["bg"])
-        root.overrideredirect(True)
+        root.protocol("WM_DELETE_WINDOW", lambda: self._click("close"))
         root.geometry(f"{W}x{H}")
         try:
             sw, sh = root.winfo_screenwidth(), root.winfo_screenheight()
@@ -506,13 +499,22 @@ class LauncherR1:
         except Exception:  # noqa: BLE001
             pass
         self.cv = tk.Canvas(root, width=W, height=H, bg=P["bg"], highlightthickness=0, bd=0)
-        self.cv.pack()
+        self.cv.pack(expand=True)
         self.cv.bind("<Button-1>", self._on_press)
         self.cv.bind("<B1-Motion>", self._on_drag)
         self.cv.bind("<ButtonRelease-1>", self._on_release)
         self.cv.bind("<Motion>", self._on_move)
-        root.bind("<Escape>", lambda _e: (setattr(self, "result", "quit"), self._close()))
+        root.bind("<Escape>", lambda _e: self._click("close"))
         self._draw()
+        if self.checks:
+            def refresh(previous=None):
+                self.checks.poll()
+                status = self.checks.label()
+                if previous != status:
+                    self._draw()
+                root.after(750, refresh, status)
+            refresh()
+        root.lift()
         if standalone:
             try:
                 root.focus_force()

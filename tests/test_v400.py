@@ -255,6 +255,8 @@ def test_update_manifest_channels_sha_install_rollback():
 def test_benchmark_report_shape():
     res = BM.run_benchmark(log=None)
     assert set(res["summary"]) == {"fps", "latency_ms", "fen_accuracy", "map"}
+    assert all(value is None for value in res["pass"].values())
+    res = BM.run_benchmark({"fps": 42, "latency_ms": 52}, log=None)
     assert res["pass"]["latency"] is True and res["pass"]["fps"] is True
     with tempfile.TemporaryDirectory() as d:
         p = BM.save_report(res, Path(d) / "b.json")

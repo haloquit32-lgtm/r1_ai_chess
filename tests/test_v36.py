@@ -239,6 +239,7 @@ def test_auto_update_flow():
         with _Server(srv_dir) as srv:
             payload = _release_json(srv.url(""), digest=False)
             payload["assets"][0]["digest"] = "sha256:" + sha
+            payload["assets"][0]["size"] = (srv_dir / ASSET).stat().st_size
             (srv_dir / "latest.json").write_text(json.dumps(payload), encoding="utf-8")
             api = srv.url("latest.json")
             install = td / "apps" / "ChessVLM"
@@ -305,6 +306,7 @@ def test_update_thread():
         with _Server(srv_dir) as srv:
             payload = _release_json(srv.url(""))
             payload["assets"][0]["digest"] = "sha256:" + sha
+            payload["assets"][0]["size"] = (srv_dir / ASSET).stat().st_size
             (srv_dir / "latest.json").write_text(json.dumps(payload), encoding="utf-8")
             install = td / "apps" / "ChessVLM"
             install.mkdir(parents=True)

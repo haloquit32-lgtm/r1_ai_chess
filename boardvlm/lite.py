@@ -38,6 +38,8 @@ Optimisations:
 """
 from __future__ import annotations
 
+from .eval_bar import eval_share
+
 import math
 import sys
 import time
@@ -246,18 +248,6 @@ def bar_label_anchor(rect, share: float, flipped: bool) -> tuple[float, str]:
         cy = (y1 - (1.0 - share) * h / 2.0) if flipped else (y0 + (1.0 - share) * h / 2.0)
     return cy, ("#111111" if white else "#ffffff")
 
-
-def eval_share(info: dict | None, white_to_move: bool) -> tuple[float, str] | None:
-    """(share of white 0..1, label) from a Stockfish line: 0.5 = equal, 1.0 = white mates."""
-    if not info or "score" not in info:
-        return None
-    kind, val = score_to_white(info, "w" if white_to_move else "b")
-    if kind == "mate":
-        share = 1.0 if val > 0 else 0.0
-    else:
-        cp = max(-8000.0, min(8000.0, float(val)))
-        share = 1.0 / (1.0 + math.exp(-EVAL_BAR_K * cp))
-    return float(min(1.0, max(0.0, share))), format_score(kind, val)
 
 
 def eval_bar_radius(rect) -> float:
@@ -1112,9 +1102,15 @@ class LiteSession:
     def _eval_bar(self, info: dict | None, fen: str | None = None) -> dict | None:
         if self.eval_bar_mode == "off" or self.quad is None or self.frame is None:
             return None
-        if self.board is not None and self.board.is_checkmate():
+        if self.board is None:
+            self._bar_last = self._bar_ema = None
+            return None
+        fen = fen or self.board.fen()
+        if self._bar_last and self._bar_last.get("fen") != fen:
+            self._bar_last = self._bar_ema = None
+        if self.board.is_checkmate():
             share = 0.0 if self.board.turn else 1.0      # board.turn = the mated side
-            self._bar_last = {"share": share, "text": "mate", "at": time.time()}
+            self._bar_last = {"fen": fen, "share": share, "text": "mate", "at": time.time()}
             self._bar_ema = None
             placement = self._bar_placement()
             if placement is None:
@@ -1142,7 +1138,7 @@ class LiteSession:
                     share = prev + (share - prev) * EVAL_BAR_SMOOTH
             self._bar_ema = {"fen": fen, "share": share, "raw": float(sh[0])}
             sh = (share, label)
-            self._bar_last = {"share": round(share, 4), "text": label, "at": time.time()}
+            self._bar_last = {"fen": fen, "share": round(share, 4), "text": label, "at": time.time()}
         elif self._bar_last is not None and (time.time() - self._bar_last.get("at", 0.0)) <= EVAL_BAR_STICKY_S:
             sh = (self._bar_last["share"], self._bar_last["text"])
         if sh is None:

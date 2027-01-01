@@ -45,7 +45,7 @@ from typing import Callable
 # CHANGE THIS to your repository, e.g. "vasya/chess-vlm".  The repo must be PUBLIC:
 # the app asks the unauthenticated GitHub API (60 requests/hour per IP is plenty).
 # Can also be overridden with --repo owner/name or the env var CHESSVLM_UPDATE_REPO.
-DEFAULT_REPO = "haloquit32-lgtm/r1_ai_chess"
+DEFAULT_REPO = "haloquit32-lgtm/test"
 
 API_LATEST = "https://api.github.com/repos/{repo}/releases/latest"
 # fallback when the API is rate-limited / blocked: the plain version file on the main branch
@@ -722,13 +722,14 @@ def auto_update(current: str, *, repo: str | None = None, install_dir=None,
     wait_pid = pid if pid is not None else os.getpid()
     try:
         sha = rel.sha256 or (fetch_sha256(rel.sha_url) if rel.sha_url else None)
-        tmp_zip = Path(tempfile.gettempdir()) / f"chessvlm-{rel.version}.zip"
-        download_asset(rel.asset_url, tmp_zip, sha256=sha, timeout=max(timeout, 30.0))
-        stage = stage_update(tmp_zip, install, log=log, wait_pid=wait_pid, version=rel.version)
-        try:
-            tmp_zip.unlink()          # the unpacked copy lives in the staging folder now
-        except OSError:
-            pass
+        if not sha or not re.fullmatch(r"[0-9a-fA-F]{64}", sha):
+            raise UpdateError("Release has no usable SHA-256 checksum")
+        with tempfile.TemporaryDirectory(prefix="chessvlm-") as tmp:
+            tmp_zip = Path(tmp) / ASSET_NAME
+            download_asset(rel.asset_url, tmp_zip, sha256=sha, timeout=max(timeout, 30.0))
+            if rel.size and tmp_zip.stat().st_size != rel.size:
+                raise UpdateError("Release size mismatch")
+            stage = stage_update(tmp_zip, install, log=log, wait_pid=wait_pid, version=rel.version)
     except Exception as e:  # noqa: BLE001
         res.update(status="error", error=str(e))
         write_state({**state, "last_attempt": now, "attempted": rel.version}, sp)
@@ -791,3 +792,54 @@ def start_update_thread(current: str, *, repo: str | None = None, restart: bool 
     t = UpdateThread(current, repo=repo, restart=restart, log=log, **kw)
     t.start()
     return t
+
+
+class ReleaseChecks:
+    """One bounded background check at a time, shared by launcher and tray."""
+    def __init__(self, version, repo=None, enabled=True, check=auto_update):
+        self.version, self.repo, self.enabled = version, repo, enabled
+        self.check = check
+        self.result = None
+        self._lock = threading.Lock()
+        self._next = 0.0
+        self._worker = None
+        self._closed = False
+
+    def poll(self, force=False):
+        with self._lock:
+            if self._closed or not self.enabled or (self._worker and self._worker.is_alive()):
+                return
+            if (self.result or {}).get('status') == 'staged':
+                return
+            if not force and time.monotonic() < self._next:
+                return
+            self.result = None
+            self._worker = threading.Thread(target=self._run, daemon=True, name='release-check')
+            self._worker.start()
+
+    def _run(self):
+        try:
+            result = self.check(self.version, repo=self.repo, force=True, apply_now=False, log=print)
+        except Exception as exc:
+            result = {'status': 'error', 'error': str(exc)}
+        with self._lock:
+            self.result = result
+            self._next = time.monotonic() + (900 if result['status'] == 'error' else 21600)
+
+    def label(self):
+        if not self.enabled:
+            return 'Updates disabled'
+        result = self.result or {}
+        status = result.get('status')
+        if status == 'staged':
+            return f"v{result['version']} ready · Exit to install"
+        return {None: 'Checking / downloading...', 'up_to_date': 'Up to date',
+                'not_frozen': 'Source build · use Git'}.get(status, 'Check failed · retry')
+
+    def finish(self):
+        with self._lock:
+            self._closed = True
+            worker = self._worker
+        if worker:
+            worker.join(timeout=0.5)
+        return not worker or not worker.is_alive()

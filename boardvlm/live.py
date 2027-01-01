@@ -9,6 +9,8 @@ arrows always belong to the position that is on screen right now.
 """
 from __future__ import annotations
 
+from .eval_bar import eval_share
+
 import math
 import os
 import queue
@@ -510,18 +512,6 @@ def bar_label_anchor(rect, share: float, flipped: bool) -> tuple[float, str]:
         cy = (y1 - (1.0 - share) * h / 2.0) if flipped else (y0 + (1.0 - share) * h / 2.0)
     return cy, ("#111111" if white else "#ffffff")
 
-
-def eval_share(info: dict | None, white_to_move: bool) -> tuple[float, str] | None:
-    """(share of white 0..1, label) from a Stockfish info line: 0.5 = equal, 1.0 = white mates."""
-    if not info or "score" not in info:
-        return None
-    kind, val = score_to_white(info, "w" if white_to_move else "b")
-    if kind == "mate":
-        share = 1.0 if val > 0 else 0.0
-    else:
-        cp = max(-8000.0, min(8000.0, float(val)))
-        share = 1.0 / (1.0 + math.exp(-EVAL_BAR_K * cp))
-    return float(min(1.0, max(0.0, share))), format_score(kind, val)
 
 
 def eval_bar_rect(quad_screen, origin=(0, 0), side: str = "left") -> tuple[int, int, int, int] | None:
@@ -1338,7 +1328,7 @@ class Cv2Overlay:
         ox, oy = origin
         x0, y0, x1, y1 = (int(rect[0]) - ox, int(rect[1]) - oy, int(rect[2]) - ox, int(rect[3]) - oy)
         H, W = img.shape[:2]
-        if x0 < 1 or x1 > W - 1 or y1 > H or y0 < 0 or x1 <= x0 or y1 <= y0:
+        if x0 < 0 or x1 > W or y1 > H or y0 < 0 or x1 <= x0 or y1 <= y0:
             return
         share = min(1.0, max(0.0, float(bar.get("share", 0.5))))
         h = y1 - y0
@@ -1368,7 +1358,8 @@ class Cv2Overlay:
         boxes0 = list(state.get("boxes") or [])
         bar0 = state.get("eval_bar")
         mark0 = state.get("mark")
-        sig = (tuple((b.get("uci"), b.get("hex")) for b in boxes0), state.get("label") or "",
+        sig = (tuple(np.asarray(state.get("quad")).ravel()), tuple(state.get("origin", (0, 0))),
+               tuple(state.get("frame_offset") or (0, 0)), tuple((b.get("uci"), b.get("hex")) for b in boxes0), state.get("label") or "",
                bool(state.get("flipped")), state.get("quad") is not None,
                (round(float(bar0.get("share", 0.5)), 3), bar0.get("text"), tuple(bar0.get("rect") or ()))
                if bar0 else None,
@@ -1422,7 +1413,7 @@ class Cv2Overlay:
                 mq = np.asarray(quad, dtype=np.float32).reshape(4, 2)
                 cell = float(max(8.0, 0.5 * (np.linalg.norm(mq[1] - mq[0])
                                              + np.linalg.norm(mq[2] - mq[3])) / 8.0))
-                mx, my = square_center_screen(int(mark.get("sq")), quad, origin,
+                mx, my = square_center_screen(int(mark.get("sq")), quad, (0, 0),
                                               flipped=bool(state.get("flipped")))
                 MM.draw_badge_cv(img, mx, my, cell, str(mark.get("gid") or "good"),
                                  float(mark.get("age") or 0.0), sticky=True,
@@ -1619,7 +1610,7 @@ class TkOverlay:
         # the overlay is redrawn 30-50 times a second, most of the time nothing has changed)
         mark = state.get("mark")                      # v3.27: значок хода (анимация)
         main = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
-                quad is not None, round(scale, 3),
+                tuple(np.asarray(quad).ravel()), tuple(origin), round(scale, 3),
                 (mark.get("gid"), mark.get("sq"),
                  int(round(float(mark.get("age", 0.0)) * 30)),
                  int(round(float(mark.get("phase", 0.0)) * 30)))
@@ -3013,10 +3004,16 @@ class LiveSession:
     def _eval_bar(self, fen: str | None = None) -> dict | None:
         if self.eval_bar_mode == "off" or self.quad is None or self.frame is None:
             return None
-        if self.board is not None and self.board.is_checkmate():
+        if self.board is None:
+            self._bar_last = self._bar_ema = None
+            return None
+        fen = fen or self.board.fen()
+        if self._bar_last and self._bar_last.get("fen") != fen:
+            self._bar_last = self._bar_ema = None
+        if self.board.is_checkmate():
             # v3.2: the game is over - the bar shows the winner, not the last search
             share = 0.0 if self.board.turn else 1.0     # board.turn = the mated side
-            self._bar_last = {"share": share, "text": "mate",
+            self._bar_last = {"fen": fen, "share": share, "text": "mate",
                               "at": time.time()}
             self._bar_ema = None
             placement = self._bar_placement()
@@ -3047,7 +3044,7 @@ class LiveSession:
                     share = prev + (share - prev) * EVAL_BAR_SMOOTH
             self._bar_ema = {"fen": fen, "share": share, "raw": float(sh[0])}
             sh = (share, label)              # the bar shows the eased share, the text the score
-            self._bar_last = {"share": round(share, 4), "text": label, "at": time.time()}
+            self._bar_last = {"fen": fen, "share": round(share, 4), "text": label, "at": time.time()}
         elif self._bar_last is not None and (time.time() - self._bar_last.get("at", 0.0)) <= EVAL_BAR_STICKY_S:
             sh = (self._bar_last["share"], self._bar_last["text"])
         if sh is None:
@@ -3096,6 +3093,14 @@ class LiveSession:
 
     def _v327_observe(self, prev_board, board, status: str) -> None:
         """Новая позиция: обновить детектор партии и запомнить только что сделанный ход."""
+        if board is not None and prev_board is not None and board.fen() == prev_board.fen():
+            return
+        self._mark = self._mark_pending = None
+        if board is not None and board.board_fen() == _START_PLACEMENT:
+            self.move_history.clear()
+            self.graph = AN.EvalGraph()
+            self._v4_cache.clear()
+            self._cp_cache.clear()
         now = time.time()
         if self.game_detect:
             self.detector.observe(prev_board, board, status, now)
@@ -3218,6 +3223,8 @@ class LiveSession:
         if not static:
             self._mark_pending = None
         if self.move_history:
+            if not static:
+                self.graph.acc[self.move_history[-1]["side"]].append(acc)
             self.move_history[-1]["mark"] = gid
             self.move_history[-1]["accuracy"] = round(acc, 1)
         self.log(f"[mark] {pend['uci']} -> {gid} (loss {loss_cp:.0f} cp, "
@@ -3311,6 +3318,9 @@ class LiveSession:
     def panic_stop(self) -> None:
         """v4.0.0: the panic hotkey — hide the overlay, release the mouse, stop autoplay."""
         self._panic = True
+        with self._move_lock:
+            self._move_requests = 0
+            self._manual_pending = False
         for attr in ("premove", "autoplay_on", "play"):
             if hasattr(self, attr) and isinstance(getattr(self, attr), bool):
                 setattr(self, attr, False)
@@ -3323,6 +3333,7 @@ class LiveSession:
         self.log("[panic] overlay hidden, mouse released, autoplay stopped")
 
     def panic_resume(self) -> None:
+        self.play = False
         self._panic = False
         self.log("[panic] resumed")
 
@@ -3362,7 +3373,7 @@ class LiveSession:
             arrows_bgr.append((uci, bgr, idx))
             arrows_hex.append(hx)
         self._col_state = cur
-        if self.premove:
+        if self.premove and not self._panic:
             # v3.11: the premove is drawn as an orange arrow (it is already on the board, the
             # site will play it the moment the opponent moves)
             boxes = [{"uci": self.premove, "bgr": rgb_to_bgr(PREMOVE_RGB), "rgb": PREMOVE_RGB,
@@ -3386,9 +3397,9 @@ class LiveSession:
             "fen": fen,
             "turn": ("w" if self.board.turn else "b") if self.board is not None else None,
             "arrow_scale": self.arrow_scale,
-            "eval_bar": (None if self._panic else
+            "eval_bar": (None if self._panic or self.puzzle.on or self._covered_since else
                          self._eval_bar(fen) if self._v327_bar_ok() else None),
-            "mark": self._v327_mark_state() if (in_game and self.move_marks) else None,
+            "mark": self._v327_mark_state() if (in_game and self.move_marks and not self._panic and not self._over_text and not self.puzzle.on) else None,
             "game": self.detector.state,
             "premove": self.premove,
             "puzzle": self.puzzle.on,
@@ -3579,18 +3590,23 @@ class LiveSession:
         else:
             self._say(think.explain_move(prev, board))
         self._puzzle_observe(prev, board, status)
+        self._v327_observe(prev, board, status)
         self._start_engine_worker(board, status)
         return True, True
 
     def request_move(self) -> None:
         """Hotkey: drag the best move once. Every press = one drag (press again -> next move)."""
         with self._move_lock:
+            if self._panic:
+                return
             self._move_requests += 1
         self._say("Hotkey: playing the best move.")
 
     def _play_move(self) -> None:
         """Auto-play: drag the best move (v3.11: as soon as one is known) or premove; one
         drag per hotkey press (v3.3)."""
+        if self._panic:
+            return
         manual = False
         with self._move_lock:
             if self._move_requests > 0:
@@ -3735,6 +3751,8 @@ class LiveSession:
     # -- v3.11: premoves -------------------------------------------------------
     def toggle_autoplay(self) -> bool:
         """The autoplay bind: one press makes the moves by itself, the next one stops it."""
+        if self._panic:
+            return False
         self.play = not bool(self.play)
         msg = ("Auto-play ON: I make every move as soon as I see it"
                + (" (with safe premoves)" if self.premove_enabled else "") + ".") if self.play \
@@ -4169,6 +4187,9 @@ class LiveSession:
         return np.asarray(q, dtype=np.float32) - np.asarray(off, dtype=np.float32)
 
     def step(self) -> None:
+        if self._panic:
+            self.overlay.update({"frame": self.frame, "boxes": [], "label": ""})
+            return
         self._steps += 1
         if self.done:
             return
@@ -4363,6 +4384,7 @@ class LiveSession:
                     self.stats["local_moves"] += 1
                     self.log(f"[live] move without VLM: {status} ({mv.uci()})")
                     self._say(think.explain_move(prev_board, board))
+                    self._v327_observe(prev_board, board, status)
                     self._start_engine_worker(board, status)
                     self._pending = False
                 else:

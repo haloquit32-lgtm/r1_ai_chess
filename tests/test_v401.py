@@ -60,6 +60,7 @@ def _stub():
     s._eng_fast = {}
     s._cp_cache = {}
     s._v4_cache = {}
+    s.graph = LV.AN.EvalGraph()
     s._mark = None
     s._mark_pending = None
     s.log = lambda *a, **k: None
@@ -156,5 +157,6 @@ def test_badge_draw_functions_accept_sticky_kwarg():
     for token in ("sticky=True", "phase_s=mark.get(\"phase\")", "MM.sticky_age(",
                   "def _v327_finish", "def _v327_static", "_cp_cache"):
         assert token in lv, token
-    assert "4.0.1" in (ROOT / "version.txt").read_text(encoding="utf-8")
-    assert '__version__ = "4.0.1"' in (ROOT / "boardvlm" / "version.py").read_text(encoding="utf-8")
+    from boardvlm.version import __version__
+    assert (ROOT / "version.txt").read_text(encoding="utf-8").strip() == __version__
+    assert tuple(map(int, __version__.split("."))) >= (4, 0, 1)

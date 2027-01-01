@@ -247,7 +247,7 @@ def test_auto_update_apply_now_false():
 
     # a release with no download at all: checks the "staged, not launched" branch of auto_update
     rel = updater.Release(version="3.8.0", tag="v3.8.0", asset_url="http://x/y.zip",
-                          asset_name=updater.ASSET_NAME, sha256=None, sha_url=None)
+                          asset_name=updater.ASSET_NAME, sha256=updater.sha256_file(zp), sha_url=None)
 
     real_stage = updater.stage_update
 

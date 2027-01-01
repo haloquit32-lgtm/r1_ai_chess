@@ -327,6 +327,17 @@ def main() -> int:
     think.set_lang(getattr(a, "lang", "en"))
 
     # ---- v3.27: лаунчер — тёмная тема, галочки, Game Review ---------------------------
+    enabled = (a.update_check == "on" and not (a.once or a.diagnose or a.update_now)
+               and a.backend != "mock")
+    if enabled and updater.apply_pending(VERSION, wait_pid=os.getpid(), restart=True):
+        return 0
+    checks = updater.ReleaseChecks(VERSION, a.repo, enabled)
+    checks.poll()
+
+    def install_on_exit():
+        if checks.finish() and enabled:
+            updater.apply_pending(VERSION, wait_pid=os.getpid(), restart=True)
+
     st: dict = {}
     if a.launcher == "on" and not a.once and not a.diagnose and not a.update_now:
         try:
@@ -343,9 +354,11 @@ def main() -> int:
                 hint = None
             lf = (LF.LauncherR1(VERSION, sf_path=hint, log=print) if LFOK
                   else LF.LauncherFull(sf_path=hint, log=print))
+            lf.checks = checks
             choice = lf.show()
             st = dict(lf.st)
             if choice != "play":
+                install_on_exit()
                 return 0
         except Exception as e:  # noqa: BLE001 - лаунчер не должен мешать запуску
             print(f"[launcher] {e}", flush=True)
@@ -377,23 +390,6 @@ def main() -> int:
         st = res.get("status")
         print(f"[update] {st}" + (f" -> {res.get('version')}" if res.get("version") else ""))
         return 0 if st in ("up_to_date", "scheduled", "staged") else 1
-    # --- v3.7.1: the previous run unpacked an update but could not swap it in (the app was
-    # killed in Task Manager, the .bat died...): do it now - the .bat waits for THIS pid,
-    # the app exits at once, the folders are swapped and the new version starts ------------
-    if a.update_check == "on" and not a.once and not a.diagnose and a.backend != "mock":
-        pend = updater.apply_pending(VERSION, wait_pid=os.getpid(), restart=True)
-        if pend:
-            print(f"[update] staged version {pend.get('version') or '?'} found - installing it now",
-                  flush=True)
-            finish_process(0)
-
-    update_thread = None
-    if a.update_check == "on" and not a.once and not a.diagnose and a.backend != "mock":
-        # apply_now=False: the new version is unpacked in the background, the swap is started
-        # by this process on the way out (see the finally block below)
-        update_thread = updater.start_update_thread(VERSION, repo=a.repo, restart=a.update_restart,
-                                                    log=print, apply_now=False)
-
     engine = find_engine(a.engine)
     if engine is None:
         print(engine_help(), file=sys.stderr)
@@ -595,6 +591,10 @@ def main() -> int:
     # The overlay is frameless and click-through, so it never gets keyboard focus and Esc
     # cannot reach it: the only way out used to be Task Manager.  Now: the tray icon (click ->
     # Exit) and a global key (Ctrl+Alt+Q).
+    restore = threading.Event()
+    pause = threading.Event()
+    resume = threading.Event()
+    popup = None
     tray = None
     exit_hotkey = None
     if not a.once and not a.diagnose:
@@ -606,32 +606,19 @@ def main() -> int:
             else:
                 session.done = True
 
-        def check_updates_now() -> None:
-            """'Check for updates' in the tray menu: ask GitHub right now, in the background."""
-            def work() -> None:
-                res = updater.auto_update(VERSION, repo=a.repo, force=True,
-                                          restart=a.update_restart, log=print, apply_now=False)
-                st = res.get("status")
-                if st == "up_to_date":
-                    msg = f"You are on the latest version ({VERSION})"
-                elif st in ("staged", "scheduled"):
-                    msg = (f"Version {res.get('version')} is downloaded - it installs when you "
-                           f"exit the app (tray icon -> Exit)")
-                else:
-                    msg = f"Update check failed: {res.get('error') or st}"
-                print(f"[update] {msg}", flush=True)
-                if tray is not None:
-                    tray.notify(msg)
-            if update_thread is not None and update_thread.is_alive():
-                print("[update] a check is already running", flush=True)
-                return
-            threading.Thread(target=work, daemon=True, name="chessvlm-update-now").start()
+        def check_updates_now():
+            checks.poll(force=True)
+            if tray:
+                tray.notify(checks.label())
 
         if a.tray == "on":
             log_path = updater.state_dir() / "chessvlm.log"
             folder = updater.default_install_dir() or os.path.dirname(os.path.abspath(live.__file__))
             tray = tray_mod.TrayIcon(
                 VERSION, on_exit=request_quit, on_check_update=check_updates_now,
+                on_restore=restore.set if isinstance(overlay, live.TkOverlay) else None,
+                on_pause=pause.set if isinstance(overlay, live.TkOverlay) else None,
+                on_resume=resume.set if isinstance(overlay, live.TkOverlay) else None,
                 on_open_log=lambda: tray_mod.open_path(log_path, log=print),
                 on_open_folder=lambda: tray_mod.open_path(folder, log=print),
                 log=print)
@@ -709,9 +696,40 @@ def main() -> int:
     notified = [False]
 
     def _poll_update() -> None:
-        if notified[0] or update_thread is None:
+        nonlocal popup
+        # Tray callbacks only set events. Tk and session changes belong to the UI thread.
+        if pause.is_set():
+            pause.clear()
+            resume.clear()
+            session.panic_stop()
+        if restore.is_set():
+            restore.clear()
+            if popup is None or popup.root is None:
+                from boardvlm.launcher_r1 import LauncherR1
+                session.panic_stop()
+                overlay.canvas.delete("all")
+                overlay._sig = None
+                popup = LauncherR1(VERSION, master=overlay.root, sf_path=engine)
+                popup.checks = checks
+                popup.show()
+            else:
+                popup.root.deiconify()
+                popup.root.lift()
+        if popup is not None and popup.root is None:
+            if popup.result == "play":
+                session.move_marks = bool(popup.st["move_marks"])
+                session.eval_bar_mode = "off" if popup.st["eval_bar"] == "off" else "left"
+                session.game_detect = bool(popup.st["game_detect"])
+                session.panic_resume()
+            popup = None
+        if resume.is_set():
+            resume.clear()
+            if popup is None:
+                session.panic_resume()
+        checks.poll()
+        if notified[0]:
             return
-        r = update_thread.result
+        r = checks.result
         if not r or r.get("status") not in ("staged", "scheduled"):
             return
         notified[0] = True
@@ -747,14 +765,7 @@ def main() -> int:
                     pass
         if tray is not None:
             tray.stop()
-        if update_thread is not None:
-            update_thread.finish()
-        # unpacked during this run but not applied yet: the .bat waits for our PID and we exit
-        # at once, so the folders are swapped and the new version starts by itself
-        if a.update_check == "on" and not a.once and not a.diagnose:
-            pend = updater.apply_pending(VERSION, wait_pid=os.getpid(), restart=True)
-            if pend:
-                print(f"[update] installing {pend.get('version') or '?'} and restarting", flush=True)
+        install_on_exit()
         finish_process(0)
     return 0
 
