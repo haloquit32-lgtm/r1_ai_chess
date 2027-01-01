@@ -24,6 +24,7 @@ import numpy as np
 from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
 from . import premove, premove_verify, puzzle, site_ui
 from . import move_marks as MM, game_detect as GD, pgn_export as PGNX
+from . import tactics as TACT, openings as OPEN, analytics as AN, overlay_style as OST
 from .autoplay import click_at, drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
@@ -2024,7 +2025,7 @@ class LiveSession:
                  bot: str = "stockfish", policy=None,
                  human_guard: bool = True, human_guard_depth: int = 10, human_guard_cp: int = 80,
                  move_marks: bool = True, game_detect: bool = True,
-                 pgn_folder: str | None = None):
+                 pgn_folder: str | None = None, overlay_style: dict | None = None):
         self.grabber = grabber
         self.vision = vision
         self.sf_path = sf_path
@@ -2137,6 +2138,12 @@ class LiveSession:
         self._mark: dict | None = None
         self._mark_pending: dict | None = None
         self.pgn_folder = pgn_folder
+        # v4.0.0: overlay style, panic stop, live analytics (eval graph / opening / motifs)
+        self.style = OST.OverlayStyle.from_dict(overlay_style)
+        self._panic = False
+        self.graph = AN.EvalGraph()
+        self._v4_cache: dict = {"fen": None, "motifs": None, "opening": None, "graph_fen": None}
+        self.mouse = None
         self.puzzle_next = puzzle.parse_point(puzzle_next)   # --puzzle-next x,y (rochess)
         self.puzzle_idle_ms = int(puzzle_idle_ms)    # silent this long -> the puzzle is over
         self.puzzle_click_ms = int(puzzle_click_ms)  # pause between two clicks on Next
@@ -2724,6 +2731,7 @@ class LiveSession:
                     self.engine = dict(self._eng_pending)
                     self._rebuild_arrows(board)
                     self._v327_engine()          # v3.27: разметить сделанный ход
+                    self._v4_graph_point(board.fen() if board is not None else None)
                     self._think_engine(board)
             elif kind == "engine_dead":
                 err, fen = payload if isinstance(payload, tuple) else (str(payload), None)
@@ -3089,6 +3097,7 @@ class LiveSession:
             san = prev_board.san(mv)
         except Exception:  # noqa: BLE001
             san = mv.uci()
+        self._v4_cache["opening"] = None      # v4.0.0: пересчитать дебют
         self.move_history.append({"uci": mv.uci(), "san": san,
                                   "side": "w" if prev_board.turn == chess.WHITE else "b",
                                   "time": None})
@@ -3191,6 +3200,62 @@ class LiveSession:
             return self.in_game()
         return self.detector.state in (GD.GAME, GD.UNKNOWN) and self.in_game()
 
+    # ------------------------------------------------------------------ v4.0.0: tactics + panic
+    def _v4_motifs(self, fen: str | None) -> dict:
+        """Threats / captures / motifs of the current position (cached per FEN)."""
+        if self.board is None or not fen:
+            return {}
+        if self._v4_cache.get("fen") == fen:
+            return self._v4_cache.get("motifs") or {}
+        try:
+            m = TACT.motifs(self.board)
+        except Exception:  # noqa: BLE001 - tactics must never break the overlay
+            m = {}
+        self._v4_cache["fen"] = fen
+        self._v4_cache["motifs"] = m
+        return m
+
+    def _v4_opening(self) -> str:
+        """'C60 Ruy Lopez' for the overlay (from the move history)."""
+        if self._v4_cache.get("opening") is not None:
+            return self._v4_cache["opening"]
+        try:
+            info = OPEN.identify(self.move_history)
+            txt = OPEN.label(info)
+        except Exception:  # noqa: BLE001
+            txt = ""
+        self._v4_cache["opening"] = txt
+        return txt
+
+    def _v4_graph_point(self, fen: str | None) -> None:
+        """One eval-graph point per position (uses the engine's best line, white's view)."""
+        if self.board is None or not fen or fen == self._v4_cache.get("graph_fen"):
+            return
+        info1 = self.engine.get(1) if self.engine else None
+        cp = self._white_cp(info1, self.board)
+        if cp is None:
+            return
+        self.graph.add(cp, ply=len(self.move_history))
+        self._v4_cache["graph_fen"] = fen
+
+    def panic_stop(self) -> None:
+        """v4.0.0: the panic hotkey — hide the overlay, release the mouse, stop autoplay."""
+        self._panic = True
+        for attr in ("premove", "autoplay_on", "play"):
+            if hasattr(self, attr) and isinstance(getattr(self, attr), bool):
+                setattr(self, attr, False)
+        m = getattr(self, "mouse", None) or getattr(self, "play_mouse", None)
+        if m is not None:
+            try:
+                m.button_up()
+            except Exception:  # noqa: BLE001
+                pass
+        self.log("[panic] overlay hidden, mouse released, autoplay stopped")
+
+    def panic_resume(self) -> None:
+        self._panic = False
+        self.log("[panic] resumed")
+
     def state(self) -> dict:
         opp = self._opp_turn()
         # v3.19.1: one fen() a tick - in_game() and the eval bar's "same position" key used to
@@ -3198,6 +3263,8 @@ class LiveSession:
         fen = self.board.fen() if self.board is not None else None
         in_game = True if fen is None else fen.split(" ", 1)[0] != _START_PLACEMENT
         shown = self.arrows if (in_game and (self.opponent_arrows or not opp)) else []
+        if self._panic:
+            shown = []
         if self.hide_arrows:
             shown = []
         targets = self._target_colours(shown, opp)
@@ -3249,11 +3316,20 @@ class LiveSession:
             "fen": fen,
             "turn": ("w" if self.board.turn else "b") if self.board is not None else None,
             "arrow_scale": self.arrow_scale,
-            "eval_bar": self._eval_bar(fen) if self._v327_bar_ok() else None,
+            "eval_bar": (None if self._panic else
+                         self._eval_bar(fen) if self._v327_bar_ok() else None),
             "mark": self._v327_mark_state() if (in_game and self.move_marks) else None,
             "game": self.detector.state,
             "premove": self.premove,
             "puzzle": self.puzzle.on,
+            # ---- v4.0.0 --------------------------------------------------------
+            "panic": self._panic,
+            "motifs": self._v4_motifs(fen) if (in_game and (self.style.show_threats
+                                                             or self.style.show_icons)) else {},
+            "opening": self._v4_opening() if self.style.show_opening else "",
+            "graph": AN.sparkline(self.graph.series()) if self.style.show_graph else [],
+            "accuracy": {"w": self.graph.accuracy("w"), "b": self.graph.accuracy("b")},
+            "style": self.style.to_dict(),
         }
 
     def _detect_with_other_side(self, warp: np.ndarray,

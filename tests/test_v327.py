@@ -359,7 +359,8 @@ def test_full_build_wiring_source_level():
     block = live_src[start:start + 1200]
     assert "create_rectangle" not in block and "#111111" in block   # только тень текста
     # шкала только в своей партии, значок в состоянии
-    assert '"eval_bar": self._eval_bar(fen) if self._v327_bar_ok() else None' in live_src
+    assert "self._eval_bar(fen) if self._v327_bar_ok() else None" in live_src
+    assert '"panic": self._panic' in live_src
     assert '"mark": self._v327_mark_state()' in live_src
     assert "def export_pgn" in live_src and "def _v327_observe" in live_src
     # глубже 21: дефолт CLI 28 (сам LiveSession без аргумента сохраняет старый 20 для тестов)

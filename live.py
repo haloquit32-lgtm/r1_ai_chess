@@ -270,6 +270,8 @@ def main() -> int:
                    help="v3.27: выключить значки ходов")
     p.add_argument("--bind-pgn", default="F9",
                    help="v3.27: горячая клавиша «сохранить партию в PGN» (default F9, '' = off)")
+    p.add_argument("--bind-panic", default="ctrl+alt+x",
+                   help="v4.0.0: panic hotkey — hide the overlay, release the mouse, stop autoplay")
     p.add_argument("--launcher", choices=["on", "off"], default="on",
                    help="v3.27: лаунчер при старте (Play / Разбор партии / настройки); "
                         "off = сразу оверлей")
@@ -328,13 +330,19 @@ def main() -> int:
     st: dict = {}
     if a.launcher == "on" and not a.once and not a.diagnose and not a.update_now:
         try:
-            from boardvlm import launcher_full as LF
+            try:
+                from boardvlm import launcher_r1 as LF
+                LFOK = True
+            except Exception:  # noqa: BLE001
+                from boardvlm import launcher_full as LF
+                LFOK = False
             hint = None
             try:
                 hint = find_engine(a.engine)
             except Exception:  # noqa: BLE001
                 hint = None
-            lf = LF.LauncherFull(sf_path=hint, log=print)
+            lf = (LF.LauncherR1(VERSION, sf_path=hint, log=print) if LFOK
+                  else LF.LauncherFull(sf_path=hint, log=print))
             choice = lf.show()
             st = dict(lf.st)
             if choice != "play":
@@ -536,6 +544,9 @@ def main() -> int:
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,
         hide_arrows=a.hide_arrows,
         move_marks=a.marks, game_detect=(a.game_detect == "on"),
+        overlay_style={k: v for k, v in (st or {}).items() if k in (
+            "arrow_colour", "arrow_thickness", "arrow_opacity", "knight_l",
+            "overlay_glow", "show_bar", "show_icons")},
         bot=a.bot, policy=policy,
         human_guard=(a.human_guard != "off"), human_guard_depth=a.human_guard_depth,
     )
@@ -543,6 +554,7 @@ def main() -> int:
     # v3.3: the hotkey is registered by this process itself (no launcher); one drag per press
     hotkey = None
     pgn_key = None
+    panic_key = None
     autoplay_key = None
     if not a.once and not a.diagnose:
         try:
@@ -559,6 +571,16 @@ def main() -> int:
         except Exception as e:  # noqa: BLE001
             print(f"[bind] {e}", flush=True)
             pgn_key = None
+        # v4.0.0: panic hotkey — failsafe stop
+        panic_key = None
+        try:
+            panic_key = (GlobalHotkey(a.bind_panic, session.panic_stop, log=print)
+                         if a.bind_panic else None)
+            if panic_key is not None and not panic_key.start():
+                panic_key = None
+        except Exception as e:  # noqa: BLE001
+            print(f"[bind] {e}", flush=True)
+            panic_key = None
         # v3.11: the autoplay bind - one press and the mouse makes every move by itself
         try:
             autoplay_key = make_watcher(a.bind_autoplay, session.toggle_autoplay, log=print)
@@ -717,7 +739,7 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
         live.end_high_res_timer()
-        for obj in (hotkey, pgn_key, autoplay_key, exit_hotkey):
+        for obj in (hotkey, pgn_key, autoplay_key, exit_hotkey, panic_key):
             if obj is not None:
                 try:
                     obj.stop()

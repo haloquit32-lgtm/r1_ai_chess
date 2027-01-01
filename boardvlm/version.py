@@ -1,7 +1,3 @@
-"""Single source of truth for the app version (v3.11).
+"""Version of the app (also shown by `--version`)."""
 
-Bump this one line, commit, tag `vX.Y` and push the tag -- GitHub Actions builds the exe
-and publishes the release; the running app sees the new tag via the GitHub Releases API.
-"""
-
-__version__ = "3.27.0"
+__version__ = "4.0.0"

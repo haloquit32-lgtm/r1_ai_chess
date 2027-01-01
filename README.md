@@ -3,6 +3,54 @@
 Live assistant for chess on screen: it reads the board with a local CNN (no server),
 asks Stockfish and draws the best move as an arrow over the board.
 
+## v4.0.0 — AI R1CHESS
+
+Большой апдейт «AI R1CHESS» (структура и поведение как в референсе):
+
+**Тактика и угрозы** (`boardvlm/tactics.py`): висящие фигуры, взятия (зелёные стрелки),
+угрозы соперника (красные), мотивы Fork / Pin / Skewer / Discovered Attack / Back-Rank Mate
+/ Hanging Piece — всё на чистом python-chess, кэш по FEN.
+
+**Дебюты** (`boardvlm/openings.py`): ECO + название (Ruy Lopez, Sicilian, Queen's Gambit…) по
+истории ходов, подпись на оверлее.
+
+**Аналитика** (`boardvlm/analytics.py`): live eval-график (cp/ply + sparkline), accuracy
+обоих игроков, mistake heatmap (поля/линии), spaced repetition по зевкам, модель соперника,
+экспорт отчёта JSON.
+
+**Классификация ходов + Miss Win** (`boardvlm/move_marks.py`): 10-я иконка «Miss Win»
+(упущенный форсированный выигрыш/мат), glow/pulse только у `!!` и `!` (`pulse_scale`).
+
+**Оверлей** (`boardvlm/overlay_style.py`): L-стрелка коня (два ортогональных сегмента +
+скруглённый угол + наконечник), стиль (цвет/толщина/прозрачность/glow/шкала/иконки),
+строгий `gate()` — рисование только в подтверждённой партии, не в анализе/пазле/при низкой
+уверенности/без фокуса.
+
+**Autoplay v4** (`boardvlm/autoplay_v4.py`): legal-move guard по FEN, human-путь (Bezier,
+jitter, dwell 40–120 мс), clock-aware TimeManager (bullet/blitz/rapid/classical + остаток
+часов), Elo-симулятор окна centipawn-loss (1200–2800), post-move validation, PromotionPicker,
+panic stop (отпускает мышь и замораживает autoplay).
+
+**Лаунчер AI R1CHESS** (`boardvlm/launcher_r1.py`): тёмно-синяя/циановая sci-fi тема из
+референса — заголовок `AI R1CHESS LAUNCHER`, сайдбар `♞ AI R1CHESS` + вкладки Main /
+Settings / Engine / Benchmark / Overlay / Logs, баннер `AI R1CHESS CLIENT` с
+`VERSION 4.0.0 • SERVER ONLINE`, бейдж `Version: 4.0.0`, светящаяся кнопка
+`▶ PLAY / LAUNCH GAME`, backend-селектор (CUDA/DirectML/TensorRT/CPU), Overlay Editor,
+каналы stable/beta, экспорт логов в zip.
+
+**Обновления и модели** (`boardvlm/update_manifest.py`, `boardvlm/model_registry.py`):
+manifest JSON с каналами и SHA-256, атомарная установка с `.bak` и rollback, реестр версий
+моделей с метриками и откатом.
+
+**Пайплайн обучения** (`train.py`): `python train.py --dry-run` →
+ingest → augment (flip) → train (numpy finetune) → evaluate (top-1/value MAE) →
+export ONNX (если есть torch) → swap в реестр моделей; `--rollback` откатывает.
+
+**Бенчмарк** (`boardvlm/benchmark.py`): latency / FPS / FEN accuracy цели, JSON-отчёт.
+
+**Failsafe**: `--bind-panic` (default `ctrl+alt+x`) — мгновенно скрывает оверлей, отпускает
+кнопку мыши и останавливает autoplay; шкала/значки/стрелки не рисуются вне активной партии.
+
 ## v3.27.0 — значки ходов как на chess.com, Game Review, лаунчер, «своя партия»
 
 **Разметка ходов.** Каждый твой ход получает значок рядом с фигурой (анимация: значок

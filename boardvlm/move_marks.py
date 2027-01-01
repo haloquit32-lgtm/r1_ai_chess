@@ -39,9 +39,12 @@ BK = "book"
 IN = "inaccuracy"
 MI = "mistake"
 BL = "blunder"
+MS = "miss"                      # v4.0.0: Miss Win — упущенный форсированный выигрыш/мат
 
 #: order matters: the review counts them in this order, the legend is drawn in this order
 ORDER = (BR, GR, BE, EX, GO, BK, IN, MI, BL)
+#: v4.0.0: chess.com classes + Miss Win (the 10th icon the reference shows)
+ALL_ORDER = ORDER + (MS,)
 
 #: id -> (glyph, colour, russian, english)   colours = chess.com's own
 CATEGORIES: dict[str, tuple[str, str, str, str]] = {
@@ -54,7 +57,12 @@ CATEGORIES: dict[str, tuple[str, str, str, str]] = {
     IN: ("?!", "#f7c045", "Неточность", "Inaccuracy"),
     MI: ("?",  "#e58f2a", "Ошибка", "Mistake"),
     BL: ("??", "#ca3431", "Зевок", "Blunder"),
+    # v4.0.0: Miss Win — a forced mate / forced win was available and was not played
+    MS: ("✖", "#a06cff", "Упущенный выигрыш", "Miss Win"),
 }
+
+#: v4.0.0: pulse/glow animation only for these classes (per the spec: !! and !)
+PULSE_CLASSES = frozenset((BR, GR))
 
 #: how big / how long the badge lives (seconds) — the same for every class
 BADGE_LIFE_S = 1.5
@@ -105,12 +113,15 @@ class MoveEval:
     was_winning: bool = False     # before the move the mover was clearly winning
     still_winning: bool = False   # after the move the mover is still clearly winning
     is_mate: bool = False         # the move delivers mate
+    missed_win: bool = False      # v4.0.0: a forced win/mate was available and was missed
 
 
 def classify(ev: MoveEval) -> str:
     """chess.com's classification of one move from its eval numbers."""
     if ev.is_book:
         return BK
+    if ev.missed_win:
+        return MS
     if ev.is_best:
         if ev.is_sacrifice and (ev.still_winning or ev.is_mate):
             return BR
@@ -200,6 +211,8 @@ def draw_badge_tk(canvas, cx: float, cy: float, cell: float, gid: str, age_s: fl
         return []
     glyph, colour, _ru, _en = category(gid)
     scale, alpha, rise = badge_frame(age_s, life_s)
+    if pulsed(gid):
+        scale *= pulse_scale(age_s)
     r = badge_radius(cell) * scale
     x, y = badge_center(cx, cy, cell, scale, rise)
     fill = blend_hex(colour, bg, alpha)
@@ -226,6 +239,8 @@ def draw_badge_cv(img, cx: float, cy: float, cell: float, gid: str, age_s: float
         return False
     glyph, colour, _ru, _en = category(gid)
     scale, alpha, rise = badge_frame(age_s, life_s)
+    if pulsed(gid):
+        scale *= pulse_scale(age_s)
     r = max(3, int(round(badge_radius(cell) * scale)))
     x, y = (int(round(v)) for v in badge_center(cx, cy, cell, scale, rise))
     h, w = img.shape[:2]
@@ -250,10 +265,22 @@ def draw_badge_cv(img, cx: float, cy: float, cell: float, gid: str, age_s: float
     return True
 
 
-def legend_rows(lang: str = "ru") -> list[tuple[str, str, str]]:
+def pulsed(gid: str) -> bool:
+    """v4.0.0: pulse/glow animation is only for Brilliant and Great (chess.com behaviour)."""
+    return str(gid) in PULSE_CLASSES
+
+
+def pulse_scale(age_s: float, period_s: float = 0.55) -> float:
+    """Glow pulse multiplier for !! and !: 1.0 .. 1.12 .. 1.0."""
+    import math as _m
+    return 1.0 + 0.12 * (0.5 - 0.5 * _m.cos(2.0 * _m.pi * max(0.0, float(age_s)) / period_s))
+
+
+def legend_rows(lang: str = "ru", include_miss: bool = False) -> list[tuple[str, str, str]]:
     """The legend of the review window: (id, glyph, label) in the chess.com order."""
     out = []
-    for gid in ORDER:
+    order = ALL_ORDER if include_miss else ORDER
+    for gid in order:
         glyph, _colour, ru, en = CATEGORIES[gid]
         out.append((gid, glyph, ru if str(lang).lower().startswith("ru") else en))
     return out

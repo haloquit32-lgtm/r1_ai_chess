@@ -29,3 +29,6 @@ tests/out/
 diag_*.png
 *.zip
 *.part
+# v3.27/v4: локальные модели и PGN
+models/
+pgn/
