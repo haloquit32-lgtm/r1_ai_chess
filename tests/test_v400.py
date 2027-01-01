@@ -307,5 +307,6 @@ def test_v4_live_wiring_source_level():
                   "def _v4_graph_point", '"panic": self._panic', '"opening": self._v4_opening()',
                   '"graph": AN.sparkline', "self.style = OST.OverlayStyle"):
         assert token in lv, token
-    assert "4.0.0" in (ROOT / "version.txt").read_text(encoding="utf-8")
-    assert '__version__ = "4.0.0"' in (ROOT / "boardvlm" / "version.py").read_text(encoding="utf-8")
+    # v4.0.1: the exact patch version moves on — the file just has to stay in the 4.0.x line
+    assert (ROOT / "version.txt").read_text(encoding="utf-8").strip().startswith("4.0.")
+    assert '__version__ = "4.0.' in (ROOT / "boardvlm" / "version.py").read_text(encoding="utf-8")

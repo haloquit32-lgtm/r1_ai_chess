@@ -1372,7 +1372,9 @@ class Cv2Overlay:
                bool(state.get("flipped")), state.get("quad") is not None,
                (round(float(bar0.get("share", 0.5)), 3), bar0.get("text"), tuple(bar0.get("rect") or ()))
                if bar0 else None,
-               (mark0.get("gid"), mark0.get("sq"), int(round(float(mark0.get("age", 0.0)) * 30)))
+               (mark0.get("gid"), mark0.get("sq"),
+                int(round(float(mark0.get("age", 0.0)) * 30)),
+                int(round(float(mark0.get("phase", 0.0)) * 30)))
                if mark0 else None)
         if sig == getattr(self, "_sig", None):
             try:
@@ -1423,7 +1425,8 @@ class Cv2Overlay:
                 mx, my = square_center_screen(int(mark.get("sq")), quad, origin,
                                               flipped=bool(state.get("flipped")))
                 MM.draw_badge_cv(img, mx, my, cell, str(mark.get("gid") or "good"),
-                                 float(mark.get("age") or 0.0))
+                                 float(mark.get("age") or 0.0), sticky=True,
+                                 phase_s=mark.get("phase"))
             except Exception:  # noqa: BLE001
                 pass
         h, w = img.shape[:2]
@@ -1617,7 +1620,9 @@ class TkOverlay:
         mark = state.get("mark")                      # v3.27: значок хода (анимация)
         main = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
                 quad is not None, round(scale, 3),
-                (mark.get("gid"), mark.get("sq"), int(round(float(mark.get("age", 0.0)) * 30)))
+                (mark.get("gid"), mark.get("sq"),
+                 int(round(float(mark.get("age", 0.0)) * 30)),
+                 int(round(float(mark.get("phase", 0.0)) * 30)))
                 if mark else None)
         key = (main, (round(float(bar["share"]), 3), bar.get("text"), tuple(bar["rect"]))
                if bar else None)
@@ -1667,7 +1672,8 @@ class TkOverlay:
             cx, cy = square_center_screen(sq, quad, origin, flipped=flipped)
             cell = self._cell_from_quad(quad, origin)
             MM.draw_badge_tk(c, cx, cy, cell, str(mark.get("gid") or "good"),
-                             float(mark.get("age") or 0.0), tag="move_mark")
+                             float(mark.get("age") or 0.0), tag="move_mark", sticky=True,
+                             phase_s=mark.get("phase"))
         except Exception:  # noqa: BLE001 - значок никогда не должен ломать отрисовку
             pass
 
@@ -2137,6 +2143,7 @@ class LiveSession:
         self.move_history: list[dict] = []
         self._mark: dict | None = None
         self._mark_pending: dict | None = None
+        self._cp_cache: dict[str, float] = {}     # v4.0.1: оценка позиции по FEN (для значка)
         self.pgn_folder = pgn_folder
         # v4.0.0: overlay style, panic stop, live analytics (eval graph / opening / motifs)
         self.style = OST.OverlayStyle.from_dict(overlay_style)
@@ -2716,6 +2723,23 @@ class LiveSession:
                     self._eng_fast[mpv] = info
                     if self._eng_fast_at is None:
                         self._eng_fast_at = time.time()
+                    # v4.0.1: значок хода — как только движок дал осмысленную оценку,
+                    # и запомнить оценку позиции для следующего хода
+                    if mpv == 1:
+                        try:
+                            cp_w = self._white_cp(info, board)
+                            if cp_w is not None:
+                                cache = getattr(self, "_cp_cache", None)
+                                if cache is None:
+                                    cache = self._cp_cache = {}
+                                cache[board.fen()] = float(cp_w)
+                                if len(cache) > 16:
+                                    for k in list(cache)[:-8]:
+                                        cache.pop(k, None)
+                        except Exception:  # noqa: BLE001
+                            pass
+                        if self._mark_pending is not None and depth >= 6:
+                            self._v327_engine()
                 if depth < self.min_depth:
                     continue        # too shallow to show: wait for a reliable best move
                 if depth > self._eng_depth:
@@ -3091,7 +3115,9 @@ class LiveSession:
         except Exception:  # noqa: BLE001
             mv = None
         if mv is None:
+            # v4.0.1: доска сменилась не ходом (новая партия / сброс) — значок убираем
             self._mark_pending = None
+            self._mark = None
             return
         try:
             san = prev_board.san(mv)
@@ -3103,11 +3129,20 @@ class LiveSession:
                                   "time": None})
         if not self.move_marks:
             return
-        info1 = self.engine.get(1) if self.engine else None
+        info1 = (self.engine.get(1) if self.engine else None)
+        if info1 is None and getattr(self, "_eng_fast", None):
+            info1 = self._eng_fast.get(1)          # v4.0.1: мелкая линия тоже годится
         cp_white = self._white_cp(info1, prev_board)
+        static = False
         if cp_white is None:
-            self._mark_pending = None       # движок не успел оценить позицию до хода
-            return
+            cp_white = getattr(self, "_cp_cache", {}).get(prev_board.fen())
+        if cp_white is None:
+            # v4.0.1: движок не успел оценить позицию до хода — статическая оценка, чтобы
+            # значок всё равно появился (потом её заменит настоящая оценка движка)
+            mover_white = prev_board.turn == chess.WHITE
+            qe = float(premove.quick_eval(prev_board, "w" if mover_white else "b"))
+            cp_white = qe if mover_white else -qe
+            static = True
         pv = (info1.get("pv") or []) if info1 else []
         self._mark_pending = {
             "uci": mv.uci(), "sq": int(mv.to_square),
@@ -3115,22 +3150,45 @@ class LiveSession:
             "cp_before_white": float(cp_white),
             "prev": prev_board.copy(stack=False), "board": board.copy(stack=False),
             "at": now, "ply": len(self.move_history),
+            "static": bool(static),
         }
+        if static:
+            self._v327_static(self._mark_pending)
 
     def _v327_engine(self) -> None:
         """Пришла оценка новой позиции — поставить значок на сделанный ход."""
         pend = self._mark_pending
         if pend is None or not self.move_marks:
             return
-        info1 = self.engine.get(1) if self.engine else None
+        if time.time() - float(pend.get("at") or 0.0) > 5.0:
+            self._mark_pending = None               # v4.0.1: слишком старая заявка
+            return
+        info1 = (self.engine.get(1) if self.engine else None)
+        if info1 is None and getattr(self, "_eng_fast", None):
+            info1 = self._eng_fast.get(1)
         if not info1:
             return
         depth = int(info1.get("depth", 0) or 0)
-        if depth < max(2, int(self.min_depth or 2)):
+        if depth < 6:
             return                                  # слишком мелко, подождём ещё
         cp_after_white = self._white_cp(info1, pend["board"])
         if cp_after_white is None:
             return
+        self._v327_finish(pend, cp_after_white)
+
+    def _v327_static(self, pend: dict) -> None:
+        """v4.0.1: значок без движка — статическая оценка (material + piece-square)."""
+        try:
+            mover_white = pend["prev"].turn == chess.WHITE
+            side = "w" if mover_white else "b"
+            m_after = float(premove.quick_eval(pend["board"], side))
+            cp_after_white = m_after if mover_white else -m_after
+            self._v327_finish(pend, cp_after_white, static=True)
+        except Exception:  # noqa: BLE001 - значок никогда не должен ломать цикл
+            pass
+
+    def _v327_finish(self, pend: dict, cp_after_white: float, static: bool = False) -> None:
+        """Посчитать потерю/accuracy хода и выставить значок (общий код для движка и статики)."""
         mover_white = pend["prev"].turn == chess.WHITE
         f = 1.0 if mover_white else -1.0
         m_before = pend["cp_before_white"] * f
@@ -3139,23 +3197,31 @@ class LiveSession:
         w_after = MM.win_prob(m_after)
         win_loss = max(0.0, w_before - w_after)
         loss_cp = max(0.0, m_before - m_after)
-        is_best = bool(pend["best"]) and pend["uci"] == pend["best"]
+        is_best = bool(pend.get("best")) and pend["uci"] == pend.get("best")
         is_book = is_best and int(pend.get("ply", 99)) <= 8
         mat_before = self._material(pend["prev"]) * f
         mat_after = self._material(pend["board"]) * f
         sacrifice = bool(is_best and (mat_before - mat_after) >= 2 and m_after >= 250.0)
+        was_winning = m_before >= 250.0
+        still_winning = m_after >= 250.0
+        # v4.0.0: Miss Win — был форсированный выигрыш (или мат) и упущен
+        missed_win = bool((not is_best) and w_before >= 0.90 and w_after <= 0.60
+                          and win_loss >= 0.25)
         ev = MM.MoveEval(loss_cp=loss_cp, win_loss=win_loss, is_best=is_best, is_book=is_book,
-                         is_sacrifice=sacrifice, was_winning=m_before >= 250.0,
-                         still_winning=m_after >= 250.0)
+                         is_sacrifice=sacrifice, was_winning=was_winning,
+                         still_winning=still_winning, missed_win=missed_win)
         gid = MM.classify(ev)
         acc = MM.accuracy(w_before, w_after)
         self._mark = {"gid": gid, "uci": pend["uci"], "sq": int(pend["sq"]),
-                      "at": time.time(), "accuracy": round(acc, 1)}
-        self._mark_pending = None
+                      "at": float(pend.get("at") or time.time()),
+                      "accuracy": round(acc, 1), "static": bool(static)}
+        if not static:
+            self._mark_pending = None
         if self.move_history:
             self.move_history[-1]["mark"] = gid
             self.move_history[-1]["accuracy"] = round(acc, 1)
-        self.log(f"[mark] {pend['uci']} -> {gid} (loss {loss_cp:.0f} cp, accuracy {acc:.0f}%)")
+        self.log(f"[mark] {pend['uci']} -> {gid} (loss {loss_cp:.0f} cp, "
+                 f"accuracy {acc:.0f}%{', static' if static else ''})")
 
     def export_pgn(self, path: str | None = None) -> str:
         """v3.27: сохранить сыгранную партию в PGN (горячая клавиша / кнопка лаунчера)."""
@@ -3185,14 +3251,18 @@ class LiveSession:
         return self.detector.state in (GD.GAME, GD.UNKNOWN)
 
     def _v327_mark_state(self) -> dict | None:
+        """v4.0.1: значок хода висит у фигуры до следующего хода (а не 1.5 секунды)."""
         m = self._mark
         if m is None:
             return None
-        age = time.time() - float(m.get("at") or 0.0)
-        if not MM.badge_alive(age):
+        age = max(0.0, time.time() - float(m.get("at") or 0.0))
+        if not MM.badge_alive(age, sticky=True):
             return None
-        return {"gid": m["gid"], "uci": m.get("uci"), "sq": int(m["sq"]),
-                "age": round(float(age), 3)}
+        gid = str(m.get("gid") or "good")
+        disp, phase = MM.sticky_age(age, gid)
+        return {"gid": gid, "uci": m.get("uci"), "sq": int(m["sq"]),
+                "age": round(float(disp), 3), "phase": round(float(phase), 3),
+                "sticky": True}
 
     def your_game(self) -> bool:
         """v3.27: идёт ли ИМЕННО МОЯ партия (не анализ, не видео, не задача)."""

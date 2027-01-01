@@ -241,5 +241,7 @@ def test_manifest_matches_the_bundled_file_with_the_tc_model():
     h = hashlib.sha256(BUNDLED.read_bytes()).hexdigest()
     assert man["sha256"] == h
     assert man["size"] == BUNDLED.stat().st_size
-    assert man["version"] == "play-net-2"
+    # v4.0.1: the weights were finetuned again (play-net-3) — the manifest must match the
+    # shipped file whatever the current generation is
+    assert str(man["version"]).startswith("play-net-")
     assert int(man["games"]) > 100000               # 125k партий, а не 3k

@@ -232,13 +232,20 @@ def cross_entropy(params: dict, x: np.ndarray, y: np.ndarray) -> float:
 
 
 def loss_and_grads(params: dict, x: np.ndarray, y: np.ndarray, v_tgt: np.ndarray,
-                   t_tgt: np.ndarray, lam_v: float = 0.5, lam_t: float = 0.15, tc=None):
-    """The same loss the full trainer uses: CE (policy) + MSE (value) + MSE (time)."""
+                   t_tgt: np.ndarray, lam_v: float = 0.5, lam_t: float = 0.15, tc=None,
+                   legal: np.ndarray | None = None):
+    """The same loss the full trainer uses: CE (policy) + MSE (value) + MSE (time).
+
+    legal: (B, 4096) bool — маска ЛЕГАЛЬНЫХ ходов (v3.26.1).  None = как раньше: CE по всем
+    4096 выходам (и тогда треть массы уходит на невозможные ходы).
+    """
     B = x.shape[0]
     p = params
     h1 = np.maximum(x @ p["W1"] + p["b1"], 0.0)
     h2 = np.maximum(h1 @ p["W2"] + p["b2"], 0.0)
     logits = h2 @ p["W3"] + p["b3"]
+    if legal is not None:
+        logits = np.where(legal, logits, -1e9)      # v3.26.1: только легальные ходы
     vpre = (h2 @ p["Wv"] + p["bv"]).reshape(-1)
     value = np.tanh(vpre)
     tcm = _tc_mat(tc, B)
@@ -360,7 +367,11 @@ def finetune(base_path, ds: dict, out_path, *, epochs: int = 2, lr: float = 3e-4
 
     x_all = PN.encode_packed(ds["pieces"], ds["flags"])
     y_all = ds["y"].astype(np.int64)
-    _, v_all, _ = forward(params, x_all)
+    # v4.0.1: the value pass in chunks — a full logits tensor for 100k+ positions is ~1.6 GB
+    v_all = np.empty(int(x_all.shape[0]), np.float32)
+    for i0 in range(0, int(x_all.shape[0]), 2048):
+        _, v_chunk, _ = forward(params, x_all[i0:i0 + 2048])
+        v_all[i0:i0 + 2048] = v_chunk
     v_target = np.where(np.isnan(ds["res"]), np.nan, mix * ds["res"] + (1.0 - mix) * v_all)
 
     x_tr, y_tr = x_all[train_mask], y_all[train_mask]

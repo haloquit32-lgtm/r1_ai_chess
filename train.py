@@ -90,6 +90,11 @@ def load_ingest(path: str | None) -> dict | None:
         raise SystemExit(f"[ingest] dataset not found: {p}")
     d = np.load(p, allow_pickle=False)
     ds = {k: d[k] for k in d.files}
+    # v4.0.1: the cached datasets (data/tc_cache*.npz) keep their arrays under train_*
+    if "pieces" not in ds and "train_pieces" in ds:
+        for k in list(ds):
+            if k.startswith("train_") and k[6:] not in ds:
+                ds[k[6:]] = ds[k]
     if "n" not in ds and "y" in ds:
         ds["n"] = int(ds["y"].shape[0])
     if not all(k in ds for k in ("pieces", "flags", "y")):
@@ -194,6 +199,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--data", default=None, help="npz dataset from ingest")
     ap.add_argument("--synthetic", type=int, default=0, help="build N random positions")
     ap.add_argument("--weights", default=None, help="base npz weights")
+    ap.add_argument("--max-positions", type=int, default=0,
+                    help="take only the first N positions of the dataset (0 = all)")
     ap.add_argument("--out-dir", default=str(HERE / "models"), help="where to put the new model")
     ap.add_argument("--epochs", type=int, default=2)
     ap.add_argument("--dry-run", action="store_true", help="tiny run, no swap")
@@ -224,6 +231,13 @@ def main(argv: list[str] | None = None) -> int:
         log(f"[ingest] synthetic dataset: {ds['n']} positions")
     else:
         log(f"[ingest] dataset: {ds['n']} positions from {a.data}")
+    if a.max_positions and int(ds["n"]) > int(a.max_positions):
+        keep = int(a.max_positions)
+        for k in ("pieces", "flags", "y", "res", "t", "tc", "gid"):
+            if k in ds and hasattr(ds[k], "shape") and ds[k].shape[:1] == (int(ds["n"]),):
+                ds[k] = ds[k][:keep]
+        ds["n"] = keep
+        log(f"[ingest] capped to {keep} positions")
     ds = augment(ds, seed=1)
     log(f"[augment] flipped {ds.get('augmented', 0)} positions")
 

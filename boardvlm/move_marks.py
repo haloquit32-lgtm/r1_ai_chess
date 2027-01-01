@@ -68,6 +68,8 @@ PULSE_CLASSES = frozenset((BR, GR))
 BADGE_LIFE_S = 1.5
 BADGE_RADIUS_FRAC = 0.24          # of one square
 BADGE_RISE_PX_FRAC = 0.10         # of one square: the badge floats up while fading
+STICKY_POP_S = 0.22               # v4.0.1: pop-in of a sticky badge (stays until next move)
+PULSE_PERIOD_S = 0.55             # v4.0.1: glow/pulse loop of !! and !
 
 WIN_K = 0.00368208                # the eval-bar win-probability curve (same everywhere)
 
@@ -154,17 +156,24 @@ def _ease_out_back(t: float, s: float = 1.70158) -> float:
     return 1.0 + (s + 1.0) * t * t * t + s * t * t
 
 
-def badge_frame(age_s: float, life_s: float = BADGE_LIFE_S) -> tuple[float, float, float]:
+def badge_frame(age_s: float, life_s: float = BADGE_LIFE_S,
+                sticky: bool = False) -> tuple[float, float, float]:
     """(scale, alpha, rise_frac) of the badge at `age_s` seconds after the move.
 
     pop:     scale 0.55 -> 1.0 with a tiny overshoot (~1.06) in the first 220 ms;
     fade:    alpha is 1 for the first 70 % of the life, then linearly to 0;
     float:   the badge rises by ~10 % of a square over the whole life.
+
+    v4.0.1 `sticky=True`: the badge does NOT fade and does NOT float away — it pops in and
+    stays next to the piece until the next move replaces it (chess.com behaviour).
     """
-    life = max(0.05, float(life_s))
-    t = max(0.0, min(1.0, float(age_s) / life))
-    pop_t = min(1.0, float(age_s) / 0.22)
+    age = max(0.0, float(age_s))
+    pop_t = min(1.0, age / STICKY_POP_S)
     scale = 0.55 + 0.45 * _ease_out_back(pop_t)
+    if sticky:
+        return float(scale), 1.0, 0.0
+    life = max(0.05, float(life_s))
+    t = max(0.0, min(1.0, age / life))
     if t <= 0.70:
         alpha = 1.0
     else:
@@ -172,9 +181,23 @@ def badge_frame(age_s: float, life_s: float = BADGE_LIFE_S) -> tuple[float, floa
     return float(scale), float(alpha), float(t)
 
 
-def badge_alive(age_s: float, life_s: float = BADGE_LIFE_S) -> bool:
-    """Is the badge still on screen?"""
+def badge_alive(age_s: float, life_s: float = BADGE_LIFE_S, sticky: bool = False) -> bool:
+    """Is the badge still on screen?  `sticky=True`: alive until the next move."""
+    if sticky:
+        return float(age_s) >= 0.0
     return 0.0 <= float(age_s) < max(0.05, float(life_s))
+
+
+def sticky_age(age_s: float, gid: str = "") -> tuple[float, float]:
+    """v4.0.1: the (age, phase) pair the overlays use for a sticky badge.
+
+    Non-pulsing classes freeze right after the pop (so the overlay stops redrawing); the
+    pulsing ones (!! and !) loop the glow phase instead.
+    """
+    age = max(0.0, float(age_s))
+    if pulsed(gid):
+        return STICKY_POP_S + (age % PULSE_PERIOD_S), age % PULSE_PERIOD_S
+    return min(age, STICKY_POP_S + 0.03), 0.0
 
 
 def blend_hex(colour: str, bg: tuple[int, int, int], alpha: float) -> str:
@@ -205,14 +228,15 @@ def badge_center(cx: float, cy: float, cell: float, scale: float, rise_frac: flo
 
 def draw_badge_tk(canvas, cx: float, cy: float, cell: float, gid: str, age_s: float,
                   *, life_s: float = BADGE_LIFE_S, bg: tuple[int, int, int] = (48, 46, 43),
-                  tag: str = "move_mark") -> list[int]:
+                  tag: str = "move_mark", sticky: bool = False,
+                  phase_s: float | None = None) -> list[int]:
     """Draw the animated badge on a Tk canvas.  Returns the canvas item ids (may be empty)."""
-    if not badge_alive(age_s, life_s):
+    if not badge_alive(age_s, life_s, sticky):
         return []
     glyph, colour, _ru, _en = category(gid)
-    scale, alpha, rise = badge_frame(age_s, life_s)
+    scale, alpha, rise = badge_frame(age_s, life_s, sticky)
     if pulsed(gid):
-        scale *= pulse_scale(age_s)
+        scale *= pulse_scale(age_s if phase_s is None else phase_s)
     r = badge_radius(cell) * scale
     x, y = badge_center(cx, cy, cell, scale, rise)
     fill = blend_hex(colour, bg, alpha)
@@ -228,19 +252,20 @@ def draw_badge_tk(canvas, cx: float, cy: float, cell: float, gid: str, age_s: fl
 
 
 def draw_badge_cv(img, cx: float, cy: float, cell: float, gid: str, age_s: float,
-                  *, life_s: float = BADGE_LIFE_S) -> bool:
+                  *, life_s: float = BADGE_LIFE_S, sticky: bool = False,
+                  phase_s: float | None = None) -> bool:
     """Draw the animated badge straight onto a BGR frame (OpenCV overlay).  True if drawn."""
     import numpy as np
     try:
         import cv2
     except Exception:  # noqa: BLE001 - cv2 overlay is optional
         return False
-    if not badge_alive(age_s, life_s):
+    if not badge_alive(age_s, life_s, sticky):
         return False
     glyph, colour, _ru, _en = category(gid)
-    scale, alpha, rise = badge_frame(age_s, life_s)
+    scale, alpha, rise = badge_frame(age_s, life_s, sticky)
     if pulsed(gid):
-        scale *= pulse_scale(age_s)
+        scale *= pulse_scale(age_s if phase_s is None else phase_s)
     r = max(3, int(round(badge_radius(cell) * scale)))
     x, y = (int(round(v)) for v in badge_center(cx, cy, cell, scale, rise))
     h, w = img.shape[:2]

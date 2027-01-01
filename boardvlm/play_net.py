@@ -88,10 +88,11 @@ def repertoire_moves(board: chess.Board) -> frozenset[str] | None:
         if d4 is not None and d4.piece_type == chess.PAWN and d4.color == chess.WHITE:
             return REPERTOIRE_BLACK_VS_D4
         return None
-    # the Goering Gambit: white's 3.d4 and then 4.c3
-    if ply == 3 and board.turn == chess.WHITE and _goering_ready(board):
+    # the Goering Gambit: white's 3.d4 and then 4.c3 (v4.0.1: ply is the number of
+    # half-moves already made — 4 after 1.e4 e5 2.Nf3 Nc6, 6 after 3.d4 exd4)
+    if ply == 4 and board.turn == chess.WHITE and _goering_ready(board):
         return REPERTOIRE_GORING
-    if ply == 5 and board.turn == chess.WHITE and _goering_after_exd4(board):
+    if ply == 6 and board.turn == chess.WHITE and _goering_after_exd4(board):
         return REPERTOIRE_GORING_2
     return None
 
@@ -140,6 +141,53 @@ def pack_board(board: chess.Board) -> tuple[np.ndarray, np.ndarray]:
     flags = np.array([1 if board.turn == chess.WHITE else 0, bits,
                       (board.ep_square + 1) if board.ep_square is not None else 0, 0], np.uint8)
     return pieces, flags
+
+
+_PLACE = "PNBRQKpnbrqk"          # 1..6 белые P N B R Q K, 7..12 чёрные p n b r q k
+
+
+def unpack_board(pieces: np.ndarray, flags: np.ndarray) -> chess.Board:
+    """v3.26.1: обратно из (pieces, flags) в шахматную доску.
+
+    Нужна, чтобы во время обучения получить список ЛЕГАЛЬНЫХ ходов для маски политики:
+    без неё треть вероятностной массы сети уходила на невозможные ходы.
+    """
+    rows: list[str] = []
+    for r in range(7, -1, -1):
+        row = ""
+        empty = 0
+        for f in range(8):
+            v = int(pieces[r * 8 + f])
+            if v == 0:
+                empty += 1
+                continue
+            if empty:
+                row += str(empty)
+                empty = 0
+            row += _PLACE[v - 1]
+        if empty:
+            row += str(empty)
+        rows.append(row)
+    placement = "/".join(rows)
+    turn = "w" if int(flags[0]) == 1 else "b"
+    bits = int(flags[1])
+    cast = ""
+    if bits & 1:
+        cast += "K"
+    if bits & 2:
+        cast += "Q"
+    if bits & 4:
+        cast += "k"
+    if bits & 8:
+        cast += "q"
+    ep = int(flags[2]) - 1
+    ep_sq = chess.square_name(ep) if 0 <= ep < 64 else "-"
+    return chess.Board(f"{placement} {turn} {cast or '-'} {ep_sq} 0 1")
+
+
+def legal_indices(board: chess.Board) -> list[int]:
+    """v3.26.1: индексы легальных ходов позиции (уникальные, по возрастанию)."""
+    return sorted({move_index(mv) for mv in board.legal_moves})
 
 
 def encode_tc(time_class: str | None = None, base_s: float = 0.0) -> np.ndarray:
