@@ -23,6 +23,7 @@ import numpy as np
 
 from . import arrow_reader, arrow_style, cv_board, fen_utils, synth, think
 from . import premove, premove_verify, puzzle, site_ui
+from . import move_marks as MM, game_detect as GD, pgn_export as PGNX
 from .autoplay import click_at, drag_move, left_button_down, make_mouse
 from .engine import EngineError, Stockfish, format_score, score_to_white
 from .pipeline import Recognition, recognize
@@ -1365,10 +1366,13 @@ class Cv2Overlay:
         # (the Tk overlay has had this short-circuit since v3.7; this one redrew every tick)
         boxes0 = list(state.get("boxes") or [])
         bar0 = state.get("eval_bar")
+        mark0 = state.get("mark")
         sig = (tuple((b.get("uci"), b.get("hex")) for b in boxes0), state.get("label") or "",
                bool(state.get("flipped")), state.get("quad") is not None,
                (round(float(bar0.get("share", 0.5)), 3), bar0.get("text"), tuple(bar0.get("rect") or ()))
-               if bar0 else None)
+               if bar0 else None,
+               (mark0.get("gid"), mark0.get("sq"), int(round(float(mark0.get("age", 0.0)) * 30)))
+               if mark0 else None)
         if sig == getattr(self, "_sig", None):
             try:
                 cv2.waitKey(1)          # the window still has to answer (Esc / the X button)
@@ -1390,7 +1394,7 @@ class Cv2Overlay:
         label = state.get("label") or ""
         # v3.9: the frame is copied only when something is drawn on it (a 1080p copy is ~6 MB);
         # with no arrows, no bar and no label the frame itself is shown
-        need_copy = bool(boxes or (bar and quad is not None) or label)
+        need_copy = bool(boxes or (bar and quad is not None) or label or state.get("mark"))
         img = frame.copy() if need_copy else frame
         if quad is not None and not boxes and state.get("arrows_bgr"):
             img = draw_arrows(frame, quad, state.get("arrows_bgr", []), origin=(0, 0),
@@ -1409,6 +1413,18 @@ class Cv2Overlay:
         if label:
             cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 0, 0), 4, cv2.LINE_AA)
             cv2.putText(img, label, (12, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 1, cv2.LINE_AA)
+        mark = state.get("mark")
+        if mark and quad is not None:
+            try:
+                mq = np.asarray(quad, dtype=np.float32).reshape(4, 2)
+                cell = float(max(8.0, 0.5 * (np.linalg.norm(mq[1] - mq[0])
+                                             + np.linalg.norm(mq[2] - mq[3])) / 8.0))
+                mx, my = square_center_screen(int(mark.get("sq")), quad, origin,
+                                              flipped=bool(state.get("flipped")))
+                MM.draw_badge_cv(img, mx, my, cell, str(mark.get("gid") or "good"),
+                                 float(mark.get("age") or 0.0))
+            except Exception:  # noqa: BLE001
+                pass
         h, w = img.shape[:2]
         if w > self.max_width:
             img = cv2.resize(img, (self.max_width, int(h * self.max_width / w)))
@@ -1577,13 +1593,13 @@ class TkOverlay:
                 anchor = "nw"
         else:
             tx, ty, anchor = int(origin[0]) + 20, int(origin[1]) + 20, "nw"
-        text_id = c.create_text(tx, ty, text=label, anchor=anchor, fill="#ffffff",
-                                font=("Segoe UI", 13, "bold"))
-        bbox = c.bbox(text_id)
-        if bbox:
-            rect = c.create_rectangle(bbox[0] - 6, bbox[1] - 2, bbox[2] + 6, bbox[3] + 2,
-                                      fill="#111111", outline="")
-            c.tag_lower(rect, text_id)
+        font = ("Segoe UI", 13, "bold")
+        # v3.27: никакой чёрной заливки — только мягкая тень-контур (2 смещённых текста)
+        for dx, dy, col in ((1, 2, "#111111"), (-1, 1, "#111111"), (1, 0, "#111111")):
+            c.create_text(tx + dx, ty + dy, text=label, anchor=anchor, fill=col,
+                          font=font, tags=("label_shadow",))
+        c.create_text(tx, ty, text=label, anchor=anchor, fill="#ffffff", font=font,
+                      tags=("label_text",))
 
     def update(self, state: dict) -> None:
         c = self.canvas
@@ -1597,8 +1613,11 @@ class TkOverlay:
         label = state.get("label")
         # the same picture as last frame -> do not touch the canvas at all (this is the hot path:
         # the overlay is redrawn 30-50 times a second, most of the time nothing has changed)
+        mark = state.get("mark")                      # v3.27: значок хода (анимация)
         main = (tuple((b.get("uci"), b.get("hex")) for b in boxes), label, flipped,
-                quad is not None, round(scale, 3))
+                quad is not None, round(scale, 3),
+                (mark.get("gid"), mark.get("sq"), int(round(float(mark.get("age", 0.0)) * 30)))
+                if mark else None)
         key = (main, (round(float(bar["share"]), 3), bar.get("text"), tuple(bar["rect"]))
                if bar else None)
         if key == self._sig:
@@ -1627,6 +1646,29 @@ class TkOverlay:
             self._draw_eval_bar(c, bar, flipped)
         if label:
             self._draw_label(c, label, quad, origin)
+        if mark and quad is not None:
+            self._draw_mark(c, mark, quad, origin, flipped)
+
+    @staticmethod
+    def _cell_from_quad(quad, origin=(0, 0)) -> float:
+        """Размер клетки (px) по четырём углам доски."""
+        try:
+            q = np.asarray(quad, dtype=np.float32).reshape(4, 2)
+            side = 0.5 * (np.linalg.norm(q[1] - q[0]) + np.linalg.norm(q[2] - q[3]))
+            return float(max(8.0, side / 8.0))
+        except Exception:  # noqa: BLE001
+            return 40.0
+
+    def _draw_mark(self, c, mark: dict, quad, origin, flipped: bool) -> None:
+        """v3.27: анимированный значок хода у только что перемещённой фигуры."""
+        try:
+            sq = int(mark.get("sq"))
+            cx, cy = square_center_screen(sq, quad, origin, flipped=flipped)
+            cell = self._cell_from_quad(quad, origin)
+            MM.draw_badge_tk(c, cx, cy, cell, str(mark.get("gid") or "good"),
+                             float(mark.get("age") or 0.0), tag="move_mark")
+        except Exception:  # noqa: BLE001 - значок никогда не должен ломать отрисовку
+            pass
 
     # -- loop ------------------------------------------------------------
     def attach(self, session) -> None:
@@ -1980,7 +2022,9 @@ class LiveSession:
                  arrow_scale: float | None = None, eval_bar=True,
                  hide_arrows: bool = False,
                  bot: str = "stockfish", policy=None,
-                 human_guard: bool = True, human_guard_depth: int = 10, human_guard_cp: int = 80):
+                 human_guard: bool = True, human_guard_depth: int = 10, human_guard_cp: int = 80,
+                 move_marks: bool = True, game_detect: bool = True,
+                 pgn_folder: str | None = None):
         self.grabber = grabber
         self.vision = vision
         self.sf_path = sf_path
@@ -2085,6 +2129,14 @@ class LiveSession:
                                  if (premove and verify_premoves and sf_path) else None)
         # ---- v3.18: puzzles (a puzzle is not a game) ---------------------------------------
         self.puzzle = puzzle.PuzzleMode(puzzle_mode)   # --puzzle auto|on|off
+        # v3.27: значки ходов (chess.com-стиль), детектор «своя партия» и история для PGN
+        self.move_marks = bool(move_marks)
+        self.game_detect = bool(game_detect)
+        self.detector = GD.GameDetector()
+        self.move_history: list[dict] = []
+        self._mark: dict | None = None
+        self._mark_pending: dict | None = None
+        self.pgn_folder = pgn_folder
         self.puzzle_next = puzzle.parse_point(puzzle_next)   # --puzzle-next x,y (rochess)
         self.puzzle_idle_ms = int(puzzle_idle_ms)    # silent this long -> the puzzle is over
         self.puzzle_click_ms = int(puzzle_click_ms)  # pause between two clicks on Next
@@ -2611,9 +2663,11 @@ class LiveSession:
                     self._pending = False
                     continue
                 self.rec = rec
+                prev_board = self.board           # v3.27: до замены — для разметки хода
                 self.board = board
                 self._note_board_change()
                 self._puzzle_observe(getattr(self, "_rewind_prev", None), board, status)
+                self._v327_observe(prev_board, board, status)
                 if self.premove and (board is None or board.board_fen() != prev_place):
                     self._clear_premove("a new position was read")
                 self._arrow_cand = None
@@ -2669,6 +2723,7 @@ class LiveSession:
                         self._eng_first_at = time.time()
                     self.engine = dict(self._eng_pending)
                     self._rebuild_arrows(board)
+                    self._v327_engine()          # v3.27: разметить сделанный ход
                     self._think_engine(board)
             elif kind == "engine_dead":
                 err, fen = payload if isinstance(payload, tuple) else (str(payload), None)
@@ -2982,6 +3037,160 @@ class LiveSession:
             return True          # no board yet: nothing to hide (arrows are empty anyway)
         return b.board_fen() != _START_PLACEMENT
 
+    # ------------------------------------------------------------------ v3.27: разметка ходов
+    @staticmethod
+    def _white_cp(info: dict | None, board: chess.Board | None) -> float | None:
+        """Оценка позиции в сантипешках с точки зрения БЕЛЫХ (None — движок молчит)."""
+        if not info or board is None:
+            return None
+        kind = str(info.get("score_kind") or "cp")
+        try:
+            val = float(info.get("score") or 0.0)
+        except (TypeError, ValueError):
+            return None
+        sign = 1.0 if board.turn == chess.WHITE else -1.0
+        if kind.startswith("mate"):
+            return sign * MM.cp_after_mate(int(val) if val else 0)
+        return sign * val
+
+    @staticmethod
+    def _material(board: chess.Board) -> int:
+        vals = {chess.PAWN: 1, chess.KNIGHT: 3, chess.BISHOP: 3, chess.ROOK: 5, chess.QUEEN: 9}
+        total = 0
+        for pc in board.piece_map().values():
+            v = vals.get(pc.piece_type, 0)
+            total += v if pc.color == chess.WHITE else -v
+        return total
+
+    def _v327_observe(self, prev_board, board, status: str) -> None:
+        """Новая позиция: обновить детектор партии и запомнить только что сделанный ход."""
+        now = time.time()
+        if self.game_detect:
+            self.detector.observe(prev_board, board, status, now)
+            if self.puzzle.on:
+                self.detector.on_puzzle()
+        if board is None or prev_board is None:
+            return
+        mv = None
+        try:
+            target = board.board_fen()
+            for m in prev_board.legal_moves:
+                b = prev_board.copy(stack=False)
+                b.push(m)
+                if b.board_fen() == target:
+                    mv = m
+                    break
+        except Exception:  # noqa: BLE001
+            mv = None
+        if mv is None:
+            self._mark_pending = None
+            return
+        try:
+            san = prev_board.san(mv)
+        except Exception:  # noqa: BLE001
+            san = mv.uci()
+        self.move_history.append({"uci": mv.uci(), "san": san,
+                                  "side": "w" if prev_board.turn == chess.WHITE else "b",
+                                  "time": None})
+        if not self.move_marks:
+            return
+        info1 = self.engine.get(1) if self.engine else None
+        cp_white = self._white_cp(info1, prev_board)
+        if cp_white is None:
+            self._mark_pending = None       # движок не успел оценить позицию до хода
+            return
+        pv = (info1.get("pv") or []) if info1 else []
+        self._mark_pending = {
+            "uci": mv.uci(), "sq": int(mv.to_square),
+            "best": str(pv[0]) if pv else "",
+            "cp_before_white": float(cp_white),
+            "prev": prev_board.copy(stack=False), "board": board.copy(stack=False),
+            "at": now, "ply": len(self.move_history),
+        }
+
+    def _v327_engine(self) -> None:
+        """Пришла оценка новой позиции — поставить значок на сделанный ход."""
+        pend = self._mark_pending
+        if pend is None or not self.move_marks:
+            return
+        info1 = self.engine.get(1) if self.engine else None
+        if not info1:
+            return
+        depth = int(info1.get("depth", 0) or 0)
+        if depth < max(2, int(self.min_depth or 2)):
+            return                                  # слишком мелко, подождём ещё
+        cp_after_white = self._white_cp(info1, pend["board"])
+        if cp_after_white is None:
+            return
+        mover_white = pend["prev"].turn == chess.WHITE
+        f = 1.0 if mover_white else -1.0
+        m_before = pend["cp_before_white"] * f
+        m_after = cp_after_white * f
+        w_before = MM.win_prob(m_before)
+        w_after = MM.win_prob(m_after)
+        win_loss = max(0.0, w_before - w_after)
+        loss_cp = max(0.0, m_before - m_after)
+        is_best = bool(pend["best"]) and pend["uci"] == pend["best"]
+        is_book = is_best and int(pend.get("ply", 99)) <= 8
+        mat_before = self._material(pend["prev"]) * f
+        mat_after = self._material(pend["board"]) * f
+        sacrifice = bool(is_best and (mat_before - mat_after) >= 2 and m_after >= 250.0)
+        ev = MM.MoveEval(loss_cp=loss_cp, win_loss=win_loss, is_best=is_best, is_book=is_book,
+                         is_sacrifice=sacrifice, was_winning=m_before >= 250.0,
+                         still_winning=m_after >= 250.0)
+        gid = MM.classify(ev)
+        acc = MM.accuracy(w_before, w_after)
+        self._mark = {"gid": gid, "uci": pend["uci"], "sq": int(pend["sq"]),
+                      "at": time.time(), "accuracy": round(acc, 1)}
+        self._mark_pending = None
+        if self.move_history:
+            self.move_history[-1]["mark"] = gid
+            self.move_history[-1]["accuracy"] = round(acc, 1)
+        self.log(f"[mark] {pend['uci']} -> {gid} (loss {loss_cp:.0f} cp, accuracy {acc:.0f}%)")
+
+    def export_pgn(self, path: str | None = None) -> str:
+        """v3.27: сохранить сыгранную партию в PGN (горячая клавиша / кнопка лаунчера)."""
+        text = PGNX.build_pgn(self.move_history, result="*")
+        if not text:
+            self.log("[pgn] пока нечего сохранять: ходов ещё нет")
+            return ""
+        try:
+            if path:
+                from pathlib import Path
+                out = Path(path)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                out.write_text(text, encoding="utf-8")
+            else:
+                out = PGNX.save_pgn(text, folder=self.pgn_folder)
+        except Exception as e:  # noqa: BLE001 - I/O не должен ронять цикл
+            self.log(f"[pgn] не удалось сохранить: {e}")
+            return ""
+        self.log(f"[pgn] партия сохранена: {out}")
+        self._say(f"PGN saved: {out}")
+        return str(out)
+
+    def _v327_bar_ok(self) -> bool:
+        """Шкала оценки: только когда идёт партия (в анализе её показывает сам сайт)."""
+        if not self.game_detect:
+            return True
+        return self.detector.state in (GD.GAME, GD.UNKNOWN)
+
+    def _v327_mark_state(self) -> dict | None:
+        m = self._mark
+        if m is None:
+            return None
+        age = time.time() - float(m.get("at") or 0.0)
+        if not MM.badge_alive(age):
+            return None
+        return {"gid": m["gid"], "uci": m.get("uci"), "sq": int(m["sq"]),
+                "age": round(float(age), 3)}
+
+    def your_game(self) -> bool:
+        """v3.27: идёт ли ИМЕННО МОЯ партия (не анализ, не видео, не задача)."""
+        if not self.game_detect:
+            return self.in_game()
+        return self.detector.state in (GD.GAME, GD.UNKNOWN) and self.in_game()
+
     def state(self) -> dict:
         opp = self._opp_turn()
         # v3.19.1: one fen() a tick - in_game() and the eval bar's "same position" key used to
@@ -3040,7 +3249,9 @@ class LiveSession:
             "fen": fen,
             "turn": ("w" if self.board.turn else "b") if self.board is not None else None,
             "arrow_scale": self.arrow_scale,
-            "eval_bar": self._eval_bar(fen),
+            "eval_bar": self._eval_bar(fen) if self._v327_bar_ok() else None,
+            "mark": self._v327_mark_state() if (in_game and self.move_marks) else None,
+            "game": self.detector.state,
             "premove": self.premove,
             "puzzle": self.puzzle.on,
         }

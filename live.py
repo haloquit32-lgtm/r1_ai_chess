@@ -172,8 +172,8 @@ def main() -> int:
     p.add_argument("--min-depth", type=int, default=12,
                    help="show a move only after Stockfish reaches this depth (default 12: "
                         "the first arrow is already the right move)")
-    p.add_argument("--max-depth", type=int, default=20,
-                   help="stop the search at this depth (default 20, 0 = search forever). "
+    p.add_argument("--max-depth", type=int, default=28,
+                   help="stop the search at this depth (default 28, 0 = search forever). "
                         "v3.19: go infinite kept the CPU at 200-400%% for the whole game; "
                         "depth 20 is reached in about a second and then the engine idles "
                         "at 0%% until the next position")
@@ -263,6 +263,19 @@ def main() -> int:
                         "default 800 ms; the retry budget is 5 attempts, restored after 6 s)")
     p.add_argument("--hide-arrows", action="store_true",
                    help="start with the hint arrows hidden")
+    # ---- v3.27: разметка ходов, PGN по клавише, «своя партия» --------------------
+    p.add_argument("--marks", dest="marks", action="store_true", default=True,
+                   help="v3.27: знaчки ходов как на chess.com (по умолчанию ВКЛ)")
+    p.add_argument("--no-marks", dest="marks", action="store_false",
+                   help="v3.27: выключить значки ходов")
+    p.add_argument("--bind-pgn", default="F9",
+                   help="v3.27: горячая клавиша «сохранить партию в PGN» (default F9, '' = off)")
+    p.add_argument("--launcher", choices=["on", "off"], default="on",
+                   help="v3.27: лаунчер при старте (Play / Разбор партии / настройки); "
+                        "off = сразу оверлей")
+    p.add_argument("--game-detect", choices=["on", "off"], default="on",
+                   help="v3.27: не цеплять чужие доски (видео/анализ): оценка и значки только "
+                        "в своей партии (default on)")
     p.add_argument("--turn", choices=["w", "b"], default=None, help="side to move on the FIRST frame")
     p.add_argument("--castling", default="-",
                    help="castling rights for the first frame, e.g. KQkq; '-' (default) = guess "
@@ -310,6 +323,45 @@ def main() -> int:
         # v3.9: a search on 4 threads reaches depth 12 sooner than on 2
         a.threads = max(2, min(4, os.cpu_count() or 2))
     think.set_lang(getattr(a, "lang", "en"))
+
+    # ---- v3.27: лаунчер — тёмная тема, галочки, Game Review ---------------------------
+    st: dict = {}
+    if a.launcher == "on" and not a.once and not a.diagnose and not a.update_now:
+        try:
+            from boardvlm import launcher_full as LF
+            hint = None
+            try:
+                hint = find_engine(a.engine)
+            except Exception:  # noqa: BLE001
+                hint = None
+            lf = LF.LauncherFull(sf_path=hint, log=print)
+            choice = lf.show()
+            st = dict(lf.st)
+            if choice != "play":
+                return 0
+        except Exception as e:  # noqa: BLE001 - лаунчер не должен мешать запуску
+            print(f"[launcher] {e}", flush=True)
+    if not st:
+        try:
+            from boardvlm import settings as ST
+            st = ST.load()
+        except Exception:  # noqa: BLE001
+            st = {}
+    if st and not a.once and not a.diagnose:
+        # настройки из лаунчера применяются к сессии (всё включено, кроме autoplay)
+        try:
+            if int(st.get("max_depth") or 0) > 0:
+                a.max_depth = int(st["max_depth"])
+            a.marks = bool(st.get("move_marks", a.marks))
+            a.eval_bar = str(st.get("eval_bar") or a.eval_bar)
+            a.puzzle = str(st.get("puzzle") or a.puzzle)
+            if st.get("bind_pgn"):
+                a.bind_pgn = str(st["bind_pgn"])
+            a.game_detect = "on" if st.get("game_detect", True) else "off"
+            if st.get("autoplay"):
+                a.play = True
+        except Exception as e:  # noqa: BLE001
+            print(f"[settings] {e}", flush=True)
 
     # --- v3.6: --update-now is a standalone command, no engine/screen needed ---
     if a.update_now:
@@ -483,12 +535,14 @@ def main() -> int:
         think=not a.no_think,
         arrow_scale=a.arrow_scale, eval_bar=a.eval_bar,
         hide_arrows=a.hide_arrows,
+        move_marks=a.marks, game_detect=(a.game_detect == "on"),
         bot=a.bot, policy=policy,
         human_guard=(a.human_guard != "off"), human_guard_depth=a.human_guard_depth,
     )
 
     # v3.3: the hotkey is registered by this process itself (no launcher); one drag per press
     hotkey = None
+    pgn_key = None
     autoplay_key = None
     if not a.once and not a.diagnose:
         try:
@@ -497,6 +551,14 @@ def main() -> int:
                 session.hotkey = hotkey
         except Exception as e:  # noqa: BLE001
             print(f"[bind] {e}", flush=True)
+        # v3.27: одна клавиша — и партия сохранена в PGN
+        try:
+            pgn_key = GlobalHotkey(a.bind_pgn, session.export_pgn, log=print) if a.bind_pgn else None
+            if pgn_key is not None and not pgn_key.start():
+                pgn_key = None
+        except Exception as e:  # noqa: BLE001
+            print(f"[bind] {e}", flush=True)
+            pgn_key = None
         # v3.11: the autoplay bind - one press and the mouse makes every move by itself
         try:
             autoplay_key = make_watcher(a.bind_autoplay, session.toggle_autoplay, log=print)
@@ -597,6 +659,8 @@ def main() -> int:
         a.arrow_scale, a.eval_bar))
     if hotkey is not None and getattr(hotkey, "active", False):
         print("  hotkey %s: press -> the mouse drags the best move once; press again -> the next move" % a.bind_play)
+    if pgn_key is not None and getattr(pgn_key, "active", False):
+        print("  hotkey %s: press -> save the game to a PGN file (pgn/ folder)" % a.bind_pgn)
     if autoplay_key is not None and getattr(autoplay_key, "active", False):
         print("  autoplay %s: press -> the mouse starts making every move by itself; press again -> off"
               % a.bind_autoplay)
@@ -653,7 +717,7 @@ def main() -> int:
         except Exception:  # noqa: BLE001
             pass
         live.end_high_res_timer()
-        for obj in (hotkey, autoplay_key, exit_hotkey):
+        for obj in (hotkey, pgn_key, autoplay_key, exit_hotkey):
             if obj is not None:
                 try:
                     obj.stop()
